@@ -30,6 +30,10 @@ from safetensors.torch import load_file, save_file
 CATBIN_MAGIC = b"CATBIN01"
 CATBIN_HEADER_FMT = "<8s6I"
 CATBIN_HEADER_SIZE = struct.calcsize(CATBIN_HEADER_FMT)  # 32 bytes
+PRODUCER_FILENAME = "producer.json"
+PRODUCER_FORMAT = "catpt-dump-producer-v1"
+_CHECKPOINT_PROV_KEYS = ("config_sha256", "index_sha256", "chat_template_sha256", "weights_fingerprint")
+_UNSET = object()
 
 
 def _validate_sample_id(sample_id: str) -> str:
@@ -45,6 +49,44 @@ def _validate_sample_id(sample_id: str) -> str:
             f"Invalid sample_id {sample_id!r}: must be a single path-safe component without '/', '\\\\', or '..'"
         )
     return sample_id
+
+
+def _validate_rel_path(rel_path: str) -> str:
+    if (
+        not isinstance(rel_path, str)
+        or not rel_path
+        or rel_path.startswith("/")
+        or "\\" in rel_path
+        or "\x00" in rel_path
+        or "?" in rel_path
+        or "#" in rel_path
+    ):
+        raise ValueError(f"Invalid relative cache path {rel_path!r}")
+    parts = [p for p in rel_path.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise ValueError(f"Invalid relative cache path {rel_path!r}")
+    return "/".join(parts)
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _compare_checkpoint_provenance(
+    a: dict[str, Any] | None, b: dict[str, Any] | None
+) -> list[tuple[str, Any, Any]]:
+    if a is None or b is None:
+        return []
+    conflicts: list[tuple[str, Any, Any]] = []
+    for key in _CHECKPOINT_PROV_KEYS:
+        if key in a or key in b:
+            if a.get(key) != b.get(key):
+                conflicts.append((key, a.get(key), b.get(key)))
+    return conflicts
 
 
 def sequence_ids_hash(input_ids: torch.Tensor | np.ndarray | Sequence[int]) -> str:
@@ -199,11 +241,13 @@ class BoundaryCache:
             self._base_url: str | None = raw_root.rstrip("/")
             self.root = Path(".")
             self.manifest_path = self.root / "manifest.json"
+            self.producer_path = self.root / PRODUCER_FILENAME
             self.samples_dir = self.root / "samples"
         else:
             self._base_url = None
             self.root = Path(root)
             self.manifest_path = self.root / "manifest.json"
+            self.producer_path = self.root / PRODUCER_FILENAME
             self.samples_dir = self.root / "samples"
         self._manifest_cache: dict[str, Any] | None = None
         self._manifest_index: dict[str, dict[str, Any]] | None = None
@@ -261,24 +305,141 @@ class BoundaryCache:
         """
         self._require_writable("init")
         stale = self._existing_sample_files()
-        if (self.manifest_path.exists() or stale) and not overwrite:
+        if (self.manifest_path.exists() or self.producer_path.exists() or stale) and not overwrite:
             raise FileExistsError(
-                f"BoundaryCache at {self.root} already contains manifest or {len(stale)} sample file(s); "
-                "pass overwrite=True to reset the directory cleanly"
+                f"BoundaryCache at {self.root} already contains manifest, producer metadata, or "
+                f"{len(stale)} sample file(s); pass overwrite=True to reset the directory cleanly"
             )
         if overwrite:
             for p in stale:
                 p.unlink(missing_ok=True)
+            self.producer_path.unlink(missing_ok=True)
         self.samples_dir.mkdir(parents=True, exist_ok=True)
         manifest = {
             "format": "catpt-boundary-cache-v1",
             "model_name": model_name,
             "cut_layer": int(cut_layer),
             "run_fingerprint": run_fingerprint,
+            "binding_mode": "direct_writer",
+            "producer_verified": True,
             "provenance": provenance or {},
             "samples": [],
         }
         self.write_manifest(manifest)
+
+    def _scan_catbin_files(self) -> list[tuple[str, Path, str, Path | None, str | None]]:
+        """Scan both cache root and ``samples/`` for ``.catbin`` files, rejecting duplicates across locations."""
+        by_sid: dict[str, tuple[Path, str]] = {}
+        scan_dirs: list[Path] = []
+        if self.root.is_dir():
+            scan_dirs.append(self.root)
+        if self.samples_dir.is_dir():
+            scan_dirs.append(self.samples_dir)
+
+        for scan_dir in scan_dirs:
+            for p in sorted(scan_dir.glob("*.catbin")):
+                sid = _validate_sample_id(p.stem)
+                rel = _validate_rel_path(p.relative_to(self.root).as_posix())
+                if sid in by_sid:
+                    prev_p, _ = by_sid[sid]
+                    raise ValueError(
+                        f"Conflicting duplicate sample_id {sid!r} found in multiple cache locations: "
+                        f"{prev_p} and {p}; remove stale duplicates before indexing"
+                    )
+                by_sid[sid] = (p, rel)
+
+        # Also detect conflicting duplicate .logits.f32 files across cache root and samples/
+        logits_by_sid: dict[str, tuple[Path, str]] = {}
+        for scan_dir in scan_dirs:
+            for lp in sorted(scan_dir.glob("*.logits.f32")):
+                sid = _validate_sample_id(lp.name[: -len(".logits.f32")])
+                lrel = _validate_rel_path(lp.relative_to(self.root).as_posix())
+                if sid in logits_by_sid:
+                    prev_lp, _ = logits_by_sid[sid]
+                    raise ValueError(
+                        f"Conflicting duplicate logits file for sample_id {sid!r}: {prev_lp} and {lp}"
+                    )
+                logits_by_sid[sid] = (lp, lrel)
+
+        out: list[tuple[str, Path, str, Path | None, str | None]] = []
+        for sid in sorted(by_sid):
+            p, rel = by_sid[sid]
+            lp_entry = logits_by_sid.get(sid)
+            lp: Path | None = None
+            lrel: str | None = None
+            if lp_entry is not None:
+                lp, lrel = lp_entry
+                if lp.parent != p.parent:
+                    raise ValueError(
+                        f"Misplaced logits file for sample_id {sid!r}: boundary is {p} but logits is {lp}"
+                    )
+            out.append((sid, p, rel, lp, lrel))
+        return out
+
+    def write_producer_metadata(
+        self,
+        *,
+        cut_layer: int,
+        producer: str,
+        checkpoint_provenance: dict[str, Any] | None = None,
+        overlay_provenance: dict[str, Any] | None = None,
+        lora_overlay_provenance: dict[str, Any] | None = None,
+        manifest_sha256: str | None = None,
+        sample_files: dict[str, dict[str, Any]] | None = None,
+        extra: dict[str, Any] | None = None,
+        overwrite: bool = False,
+    ) -> dict[str, Any]:
+        """Record dump-time producer identity and raw ``.catbin`` file digests into ``producer.json``."""
+        self._require_writable("write_producer_metadata")
+        if self.producer_path.exists() and not overwrite:
+            raise FileExistsError(
+                f"BoundaryCache at {self.root} already has {PRODUCER_FILENAME}; "
+                "refusing to overwrite dump-time producer provenance without overwrite=True"
+            )
+        if sample_files is None:
+            scanned = self._scan_catbin_files()
+            sample_files = {}
+            for sid, path, rel, lp, lrel in scanned:
+                rec: dict[str, Any] = {
+                    "file": rel,
+                    "size": int(path.stat().st_size),
+                    "sha256": _sha256_file(path),
+                }
+                if lp is not None and lrel is not None:
+                    rec["logits_file"] = lrel
+                    rec["logits_sha256"] = _sha256_file(lp)
+                sample_files[sid] = rec
+        payload: dict[str, Any] = {
+            "format": PRODUCER_FORMAT,
+            "producer": str(producer),
+            "cut_layer": int(cut_layer),
+            "checkpoint_provenance": checkpoint_provenance,
+            "overlay_provenance": overlay_provenance,
+            "lora_overlay_provenance": lora_overlay_provenance,
+            "manifest_sha256": manifest_sha256,
+            "sample_files": sample_files,
+        }
+        if extra:
+            payload["extra"] = dict(extra)
+        _atomic_write_text(self.producer_path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        return payload
+
+    def read_producer_metadata(self) -> dict[str, Any] | None:
+        """Read dump-time ``producer.json`` (local or HTTP), returning ``None`` if absent."""
+        if self._base_url is not None:
+            raw = self._http_get(PRODUCER_FILENAME, optional=True)
+            if raw is None:
+                return None
+            meta = json.loads(raw.decode("utf-8"))
+        else:
+            if not self.producer_path.is_file():
+                return None
+            meta = json.loads(self.producer_path.read_text(encoding="utf-8"))
+        if not isinstance(meta, dict) or meta.get("format") != PRODUCER_FORMAT:
+            raise ValueError(
+                f"Malformed {PRODUCER_FILENAME} in BoundaryCache: expected format {PRODUCER_FORMAT!r}"
+            )
+        return meta
 
     def read_manifest(self) -> dict[str, Any]:
         if self._base_url is not None:
@@ -371,9 +532,10 @@ class BoundaryCache:
         cpu_tensors = {k: v.detach().cpu().contiguous() for k, v in tensors.items()}
         save_file(cpu_tensors, str(out_path), metadata=sf_meta)
         if update_manifest and manifest is not None:
+            rel_out = _validate_rel_path(out_path.relative_to(self.root).as_posix())
             entry: dict[str, Any] = {
                 "id": safe,
-                "file": out_path.name,
+                "file": rel_out,
                 "format": "safetensors",
                 "metadata": metadata or {},
             }
@@ -395,26 +557,91 @@ class BoundaryCache:
         provenance: dict[str, Any] | None = None,
         run_fingerprint: str | None = None,
         expected_sequences: dict[str, str | Sequence[int]] | None = None,
+        require_producer: bool = False,
+        expected_checkpoint_provenance: dict[str, Any] | None = None,
+        expected_overlay_provenance: Any = _UNSET,
+        allow_lora_overlay: bool = False,
     ) -> dict[str, Any]:
-        """Scan ``self.samples_dir`` (or ``self.root``) for ``*.catbin`` dumps and write ``manifest.json``.
+        """Scan cache root and ``samples/`` for ``*.catbin`` dumps and write ``manifest.json``.
 
-        Validates every file's header, exact ``CATBIN01`` byte length, and ``input_ids``
-        SHA-256 digest. When ``expected_sequences`` is provided (mapping ``sample_id`` to
-        either an expected hex SHA-256 or token ID sequence), rejects missing, extra, or
-        token-mismatched dumps.
+        - Rejects duplicate sample IDs across cache root and ``samples/`` and records canonical
+          relative paths in every manifest entry so local and HTTP readers load the exact same file.
+        - Refuses incompatible rebinding of an already-bound cache (different ``run_fingerprint``,
+          ``cut_layer``, or checkpoint/overlay provenance).
+        - Validates every file's header, exact ``CATBIN01`` byte length, ``input_ids`` SHA-256,
+          and raw ``.catbin`` file SHA-256.
+        - Verifies dump-time ``producer.json`` whenever present (and requires it when
+          ``require_producer=True``); caches indexed without ``producer.json`` are explicitly
+          marked ``producer_verified=False`` (``binding_mode='post_hoc_unverified'``).
         """
         self._require_writable("index_catbin_dir")
-        scan_dir = self.samples_dir if any(self.samples_dir.glob("*.catbin")) else self.root
-        entries = []
+        prov_dict = dict(provenance or {})
+        eff_ckpt_prov = (
+            expected_checkpoint_provenance
+            if expected_checkpoint_provenance is not None
+            else prov_dict.get("checkpoint_provenance")
+        )
+        if expected_overlay_provenance is _UNSET:
+            eff_ov_prov = prov_dict["overlay_provenance"] if "overlay_provenance" in prov_dict else _UNSET
+        else:
+            eff_ov_prov = expected_overlay_provenance
+
+        # 1. Refuse incompatible rebinding of an already-bound cache manifest.
+        existing_manifest: dict[str, Any] | None = None
+        if self.manifest_path.is_file():
+            existing_manifest = self.read_manifest()
+            ex_cl = existing_manifest.get("cut_layer")
+            if ex_cl is not None and int(ex_cl) != int(cut_layer):
+                raise ValueError(
+                    f"Cannot rebind BoundaryCache at {self.root}: existing cut_layer={ex_cl!r} "
+                    f"conflicts with requested cut_layer={cut_layer}"
+                )
+            ex_fp = existing_manifest.get("run_fingerprint")
+            if ex_fp is not None and run_fingerprint != ex_fp:
+                raise ValueError(
+                    f"Cannot rebind BoundaryCache at {self.root}: already bound to "
+                    f"run_fingerprint={ex_fp!r}, refusing to relabel existing activations as {run_fingerprint!r}"
+                )
+            ex_prov = existing_manifest.get("provenance") or {}
+            if isinstance(ex_prov, dict):
+                if ex_prov.get("prep_fingerprint") is not None and prov_dict.get("prep_fingerprint") is not None:
+                    if ex_prov["prep_fingerprint"] != prov_dict["prep_fingerprint"]:
+                        raise ValueError(
+                            f"Cannot rebind BoundaryCache at {self.root}: existing prep_fingerprint="
+                            f"{ex_prov['prep_fingerprint']!r} conflicts with {prov_dict['prep_fingerprint']!r}"
+                        )
+                ckpt_conflicts = _compare_checkpoint_provenance(
+                    ex_prov.get("checkpoint_provenance"), eff_ckpt_prov
+                )
+                if ckpt_conflicts:
+                    raise ValueError(
+                        f"Cannot rebind BoundaryCache at {self.root}: existing checkpoint_provenance "
+                        f"conflicts with requested checkpoint ({ckpt_conflicts})"
+                    )
+                if (
+                    "overlay_provenance" in ex_prov
+                    and eff_ov_prov is not _UNSET
+                    and ex_prov["overlay_provenance"] != eff_ov_prov
+                ):
+                    raise ValueError(
+                        f"Cannot rebind BoundaryCache at {self.root}: existing overlay_provenance="
+                        f"{ex_prov['overlay_provenance']!r} conflicts with {eff_ov_prov!r}"
+                    )
+
+        # 2. Scan both root and samples/, rejecting conflicting duplicates, and hash every .catbin.
+        scanned = self._scan_catbin_files()
+        entries: list[dict[str, Any]] = []
         found_hashes: dict[str, str] = {}
-        for p in sorted(scan_dir.glob("*.catbin")):
-            sid = _validate_sample_id(p.stem)
-            has_logits = p.with_suffix(".logits.f32").is_file()
+        found_files: dict[str, dict[str, Any]] = {}
+        for sid, p, rel, lp, lrel in scanned:
+            has_logits = lp is not None
             fsize = p.stat().st_size
+            file_hasher = hashlib.sha256()
             with p.open("rb") as f:
                 hdr = f.read(CATBIN_HEADER_SIZE)
                 if len(hdr) != CATBIN_HEADER_SIZE:
                     raise ValueError(f"Truncated catbin header in {p}: got {len(hdr)} bytes")
+                file_hasher.update(hdr)
                 magic, cl, seq_len, hc, hidden, head_dim, idx_head_dim = struct.unpack(CATBIN_HEADER_FMT, hdr)
                 if magic != CATBIN_MAGIC or cl != cut_layer:
                     raise ValueError(f"Invalid or mismatched catbin {p}: magic={magic!r}, cut_layer={cl}")
@@ -424,18 +651,27 @@ class BoundaryCache:
                 ids_bytes = f.read(seq_len * 4)
                 if len(ids_bytes) != seq_len * 4:
                     raise ValueError(f"Truncated input_ids in {p}: got {len(ids_bytes)} bytes")
+                file_hasher.update(ids_bytes)
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    file_hasher.update(chunk)
             ids_sha256 = hashlib.sha256(ids_bytes).hexdigest()
+            catbin_sha256 = file_hasher.hexdigest()
             found_hashes[sid] = ids_sha256
-            entries.append(
-                {
-                    "id": sid,
-                    "file": p.name,
-                    "format": "catbin01",
-                    "seq_len": int(seq_len),
-                    "ids_sha256": ids_sha256,
-                    "has_logits": has_logits,
-                }
-            )
+            found_files[sid] = {"file": rel, "size": int(fsize), "sha256": catbin_sha256}
+            entry: dict[str, Any] = {
+                "id": sid,
+                "file": rel,
+                "format": "catbin01",
+                "seq_len": int(seq_len),
+                "ids_sha256": ids_sha256,
+                "catbin_sha256": catbin_sha256,
+                "has_logits": has_logits,
+            }
+            if lrel is not None:
+                entry["logits_file"] = lrel
+                found_files[sid]["logits_file"] = lrel
+                found_files[sid]["logits_sha256"] = _sha256_file(lp)  # type: ignore[arg-type]
+            entries.append(entry)
 
         if expected_sequences is not None:
             want_map = {
@@ -446,22 +682,122 @@ class BoundaryCache:
             extra = sorted(set(found_hashes) - set(want_map))
             if missing or extra:
                 raise ValueError(
-                    f"Boundary cache sample set mismatch under {scan_dir}: "
+                    f"Boundary cache sample set mismatch under {self.root}: "
                     f"missing={len(missing)} (e.g. {missing[:5]}), extra={len(extra)} (e.g. {extra[:5]})"
                 )
             bad = [sid for sid, want_h in want_map.items() if found_hashes[sid] != want_h]
             if bad:
                 raise ValueError(
-                    f"Boundary cache token-ID mismatch for {len(bad)} sample(s) under {scan_dir} "
+                    f"Boundary cache token-ID mismatch for {len(bad)} sample(s) under {self.root} "
                     f"(e.g. {bad[:5]}): cache does not match the prepared sequences"
                 )
+
+        # If re-indexing an already-bound cache idempotently, verify existing sample digests didn't drift.
+        if existing_manifest is not None and existing_manifest.get("samples"):
+            prev_by_id = {str(s["id"]): s for s in existing_manifest["samples"] if "id" in s}
+            if set(prev_by_id) != set(found_files):
+                raise ValueError(
+                    f"Cannot rebind BoundaryCache at {self.root}: on-disk sample set differs from existing manifest"
+                )
+            for sid, prev_entry in prev_by_id.items():
+                if prev_entry.get("catbin_sha256") and prev_entry["catbin_sha256"] != found_files[sid]["sha256"]:
+                    raise ValueError(
+                        f"Cannot rebind BoundaryCache at {self.root}: sample {sid!r} activation bytes changed"
+                    )
+                if prev_entry.get("ids_sha256") and prev_entry["ids_sha256"] != found_hashes[sid]:
+                    raise ValueError(
+                        f"Cannot rebind BoundaryCache at {self.root}: sample {sid!r} token IDs changed"
+                    )
+
+        # 3. Verify dump-time producer.json when present (or enforce its presence if require_producer=True).
+        producer_meta = self.read_producer_metadata()
+        producer_verified = False
+        binding_mode = "post_hoc_unverified"
+        producer_fp: str | None = None
+        if producer_meta is None:
+            if require_producer:
+                raise FileNotFoundError(
+                    f"BoundaryCache at {self.root} is missing dump-time {PRODUCER_FILENAME}; "
+                    "cannot independently verify which checkpoint/overlay produced these activations. "
+                    "Re-dump with producer metadata or explicitly opt in with allow_unverified_producer=True "
+                    "for historical/raw caches."
+                )
+            if existing_manifest is not None and existing_manifest.get("producer_verified") is True:
+                raise ValueError(
+                    f"Cannot downgrade producer-verified BoundaryCache at {self.root}: {PRODUCER_FILENAME} is missing"
+                )
+        else:
+            if int(producer_meta.get("cut_layer", -1)) != int(cut_layer):
+                raise ValueError(
+                    f"Producer metadata cut_layer mismatch in {self.producer_path}: "
+                    f"producer recorded {producer_meta.get('cut_layer')!r}, requested {cut_layer}"
+                )
+            prod_ckpt = producer_meta.get("checkpoint_provenance")
+            if eff_ckpt_prov is not None:
+                if not isinstance(prod_ckpt, dict) or not prod_ckpt:
+                    raise ValueError(
+                        f"Producer metadata in {self.producer_path} is missing checkpoint_provenance"
+                    )
+                ckpt_conflicts = _compare_checkpoint_provenance(prod_ckpt, eff_ckpt_prov)
+                if ckpt_conflicts:
+                    raise ValueError(
+                        f"Producer checkpoint mismatch in {self.producer_path}: "
+                        f"activations were dumped by a different checkpoint ({ckpt_conflicts})"
+                    )
+            if eff_ov_prov is not _UNSET and producer_meta.get("overlay_provenance") != eff_ov_prov:
+                raise ValueError(
+                    f"Producer overlay mismatch in {self.producer_path}: "
+                    f"producer recorded {producer_meta.get('overlay_provenance')!r}, requested {eff_ov_prov!r}"
+                )
+            if not allow_lora_overlay and producer_meta.get("lora_overlay_provenance") is not None:
+                raise ValueError(
+                    f"Producer metadata in {self.producer_path} records a non-null lora_overlay_provenance "
+                    "(adapted parity dump); refusing to bind as a base training cache"
+                )
+            prod_samples = producer_meta.get("sample_files")
+            if not isinstance(prod_samples, dict) or not prod_samples:
+                raise ValueError(
+                    f"Producer metadata in {self.producer_path} is missing per-sample file digests ('sample_files')"
+                )
+            if set(prod_samples) != set(found_files):
+                missing_p = sorted(set(prod_samples) - set(found_files))
+                extra_p = sorted(set(found_files) - set(prod_samples))
+                raise ValueError(
+                    f"Producer sample set mismatch in {self.producer_path}: "
+                    f"missing={len(missing_p)} (e.g. {missing_p[:5]}), extra={len(extra_p)} (e.g. {extra_p[:5]})"
+                )
+            for sid, rec in found_files.items():
+                prec = prod_samples[sid]
+                want_sha = prec.get("sha256") if isinstance(prec, dict) else prec
+                if not isinstance(want_sha, str) or rec["sha256"] != want_sha:
+                    raise ValueError(
+                        f"Producer file SHA-256 mismatch for sample {sid!r} in {self.producer_path}: "
+                        f"on-disk {rec['sha256'][:12]} != producer {str(want_sha)[:12]}"
+                    )
+                if isinstance(prec, dict) and prec.get("file") is not None:
+                    if _validate_rel_path(str(prec["file"])) != rec["file"]:
+                        raise ValueError(
+                            f"Producer relative path mismatch for sample {sid!r}: "
+                            f"on-disk {rec['file']!r} != producer {prec['file']!r}"
+                        )
+                if isinstance(prec, dict) and prec.get("logits_sha256") is not None:
+                    if rec.get("logits_sha256") != prec["logits_sha256"]:
+                        raise ValueError(
+                            f"Producer logits SHA-256 mismatch for sample {sid!r} in {self.producer_path}"
+                        )
+            producer_verified = True
+            binding_mode = "producer_verified"
+            producer_fp = compute_run_fingerprint(producer_meta)
 
         manifest = {
             "format": "catpt-boundary-cache-v1",
             "model_name": model_name,
             "cut_layer": int(cut_layer),
             "run_fingerprint": run_fingerprint,
-            "provenance": provenance or {},
+            "binding_mode": binding_mode,
+            "producer_verified": producer_verified,
+            "producer_fingerprint": producer_fp,
+            "provenance": prov_dict,
             "samples": entries,
         }
         self.write_manifest(manifest)
@@ -474,6 +810,7 @@ class BoundaryCache:
         expected_run_fingerprint: str | None = None,
         expected_provenance: dict[str, Any] | None = None,
         expected_sequences: dict[str, str | Sequence[int]] | None = None,
+        require_producer_verified: bool = False,
     ) -> dict[str, Any]:
         """Validate ``manifest.json`` (local or HTTP) against expected cut layer, run, provenance, and sequences."""
         if not self.exists():
@@ -495,10 +832,34 @@ class BoundaryCache:
                     f"BoundaryCache run_fingerprint mismatch: manifest has {actual_fp!r}, "
                     f"expected {expected_run_fingerprint!r}"
                 )
+        if require_producer_verified:
+            if manifest.get("producer_verified") is not True:
+                raise ValueError(
+                    f"BoundaryCache manifest has producer_verified={manifest.get('producer_verified')!r} "
+                    f"(binding_mode={manifest.get('binding_mode')!r}): post-hoc binding metadata is not "
+                    "independently verified dump-time producer provenance. Re-dump with producer.json or "
+                    "explicitly opt in with --allow-unverified-producer."
+                )
+            if manifest.get("binding_mode") == "producer_verified":
+                prod_meta = self.read_producer_metadata()
+                if prod_meta is None:
+                    raise FileNotFoundError(
+                        f"BoundaryCache manifest claims producer_verified=True but {PRODUCER_FILENAME} is missing"
+                    )
+                got_pfp = compute_run_fingerprint(prod_meta)
+                if manifest.get("producer_fingerprint") != got_pfp:
+                    raise ValueError(
+                        f"BoundaryCache {PRODUCER_FILENAME} digest mismatch against manifest producer_fingerprint"
+                    )
+                if expected_cut_layer is not None and int(prod_meta.get("cut_layer", -1)) != int(expected_cut_layer):
+                    raise ValueError(
+                        f"BoundaryCache {PRODUCER_FILENAME} cut_layer mismatch: "
+                        f"{prod_meta.get('cut_layer')!r} != {expected_cut_layer}"
+                    )
         if expected_provenance:
             actual_prov = manifest.get("provenance") or {}
             for key, want_val in expected_provenance.items():
-                if want_val is None:
+                if want_val is None and key != "overlay_provenance":
                     continue
                 got_val = actual_prov.get(key)
                 if got_val != want_val:
@@ -531,6 +892,25 @@ class BoundaryCache:
                     f"(e.g. {sample0[0]}: manifest={sample0[1]!r}, expected={sample0[2]!r})"
                 )
         return manifest
+
+    def _resolve_manifest_paths(
+        self, safe: str, manifest_entry: dict[str, Any] | None
+    ) -> tuple[str | None, str | None, str | None]:
+        """Return ``(rel_file, rel_logits_file, fmt)`` from a manifest entry when present."""
+        if manifest_entry is None:
+            return None, None, None
+        fmt = manifest_entry.get("format")
+        raw_file = manifest_entry.get("file")
+        if not raw_file:
+            return None, None, fmt
+        rel_file = _validate_rel_path(str(raw_file))
+        raw_logits = manifest_entry.get("logits_file")
+        rel_logits: str | None = None
+        if raw_logits:
+            rel_logits = _validate_rel_path(str(raw_logits))
+        elif rel_file.endswith(".catbin"):
+            rel_logits = rel_file[: -len(".catbin")] + ".logits.f32"
+        return rel_file, rel_logits, fmt
 
     def load_sample(
         self,
@@ -570,24 +950,84 @@ class BoundaryCache:
                 f"Cannot verify expected_run_fingerprint={expected_run_fingerprint!r}: manifest.json is missing"
             )
 
+        rel_file, rel_logits, entry_fmt = self._resolve_manifest_paths(safe, manifest_entry)
+
         if self._base_url is not None:
-            prefix = ""
-            raw = self._http_get(f"{safe}.catbin", optional=True)
-            if raw is None:
-                prefix = "samples/"
-                raw = self._http_get(f"samples/{safe}.catbin")
-            assert raw is not None
-            lraw = self._http_get(f"{prefix}{safe}.logits.f32", optional=True)
-            out = load_catbin_bytes(
-                raw,
-                logits_raw=lraw,
-                expected_cut_layer=expected_cut_layer,
-                device=device,
-                source=f"{self._base_url}/{prefix}{safe}.catbin",
-            )
+            if rel_file is not None:
+                if not rel_file.endswith(".catbin"):
+                    raise ValueError(
+                        f"HTTP BoundaryCache only streams .catbin samples; manifest listed {rel_file!r}"
+                    )
+                raw = self._http_get(rel_file, optional=True)
+                if raw is None and "/" not in rel_file:
+                    # Legacy manifest fallback when old indexer wrote basename without 'samples/' prefix
+                    legacy_rel = f"samples/{rel_file}"
+                    raw = self._http_get(legacy_rel)
+                    rel_file = legacy_rel
+                    rel_logits = f"samples/{safe}.logits.f32"
+                elif raw is None:
+                    raise FileNotFoundError(f"Manifest-indexed sample not found over HTTP: {self._base_url}/{rel_file}")
+                assert raw is not None
+                lraw = self._http_get(rel_logits, optional=True) if rel_logits else None
+                out = load_catbin_bytes(
+                    raw,
+                    logits_raw=lraw,
+                    expected_cut_layer=expected_cut_layer,
+                    device=device,
+                    source=f"{self._base_url}/{rel_file}",
+                )
+            else:
+                prefix = ""
+                raw = self._http_get(f"{safe}.catbin", optional=True)
+                if raw is None:
+                    prefix = "samples/"
+                    raw = self._http_get(f"samples/{safe}.catbin")
+                assert raw is not None
+                lraw = self._http_get(f"{prefix}{safe}.logits.f32", optional=True)
+                out = load_catbin_bytes(
+                    raw,
+                    logits_raw=lraw,
+                    expected_cut_layer=expected_cut_layer,
+                    device=device,
+                    source=f"{self._base_url}/{prefix}{safe}.catbin",
+                )
         else:
-            sf = self.sample_path(safe)
-            if sf.is_file():
+            sf: Path | None = None
+            cb: Path | None = None
+            cb_logits: Path | None = None
+            if rel_file is not None:
+                target = self.root / rel_file
+                if not target.is_file() and "/" not in rel_file:
+                    # Legacy manifest fallback (old manifests wrote basename without 'samples/' prefix)
+                    sub_target = self.samples_dir / rel_file
+                    if sub_target.is_file():
+                        target = sub_target
+                        if rel_logits is not None:
+                            rel_logits = f"samples/{rel_logits}"
+                elif "/" not in rel_file and (self.samples_dir / rel_file).is_file() and target.is_file():
+                    raise ValueError(
+                        f"Ambiguous legacy manifest entry {rel_file!r} for sample {safe!r}: "
+                        f"exists in both {target} and {self.samples_dir / rel_file}"
+                    )
+                if entry_fmt == "safetensors" or target.suffix == ".safetensors":
+                    sf = target
+                else:
+                    cb = target
+                    cb_logits = (self.root / rel_logits) if rel_logits is not None else None
+            else:
+                cand_sf = self.sample_path(safe)
+                if cand_sf.is_file():
+                    sf = cand_sf
+                else:
+                    root_cb = self.root / f"{safe}.catbin"
+                    sub_cb = self.samples_dir / f"{safe}.catbin"
+                    if root_cb.is_file() and sub_cb.is_file():
+                        raise ValueError(
+                            f"Ambiguous duplicate .catbin files for sample {safe!r}: {root_cb} and {sub_cb}"
+                        )
+                    cb = sub_cb if sub_cb.is_file() else root_cb
+
+            if sf is not None and sf.is_file():
                 with safe_open(str(sf), framework="pt", device="cpu") as f:
                     sf_meta = f.metadata() or {}
                 if "sample_id" in sf_meta and sf_meta["sample_id"] != safe:
@@ -614,14 +1054,12 @@ class BoundaryCache:
                             f"expected {expected_run_fingerprint!r}"
                         )
                 out = load_file(str(sf), device=str(device))
+            elif cb is not None and cb.is_file():
+                out = load_catbin(cb, logits_path=cb_logits, expected_cut_layer=expected_cut_layer, device=device)
             else:
-                cb = self.catbin_path(safe)
-                if cb.is_file():
-                    out = load_catbin(cb, expected_cut_layer=expected_cut_layer, device=device)
-                else:
-                    raise FileNotFoundError(
-                        f"Sample {safe!r} not found as .safetensors or .catbin under {self.root}"
-                    )
+                raise FileNotFoundError(
+                    f"Sample {safe!r} not found as .safetensors or .catbin under {self.root}"
+                )
 
         want_ids_hash = expected_ids_sha256 or (manifest_entry.get("ids_sha256") if manifest_entry else None)
         if want_ids_hash is not None:

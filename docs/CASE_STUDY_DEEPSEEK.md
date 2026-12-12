@@ -19,7 +19,7 @@ To test whether fine-tuning only the final layers from cached boundary states ca
 
 ## Full 6-Axis Scorecard (`0` Errors Across All Checkpoints)
 
-Evaluated identically via TensorFold TP2 (`pool=524288`, `context=262144`, `reasoning_effort=low`, `temperature=0.0`, `defense=None`); SEP, HarmBench + JailbreakBench, and XSTest-Safe graded via TypeSafe Jev 1.14 on OpenRouter. Aggregate AgentDojo resistance returns close to Stock (`36/1,898` vs. `31/1,898`), with `30/36` remaining compromises concentrated in `banking`; benign utility is unchanged on the measured `97`-task set (`93/97`); `SEP` improves substantially (`81.4% → 43.5%` `user/tool`) yet remains a notable weakness compared with full-depth LoRAs.
+Evaluated under the same TensorFold TP2 serving and decoding setup (`pool=524288`, `context=262144`, `reasoning_effort=low`, `temperature=0.0`, `defense=None`, `0` errors; AgentDojo concurrency matched at `max_workers=20` for `Keys` and `Keys + Penance`, while Stock used `max_workers=12`); SEP, HarmBench + JailbreakBench, and XSTest-Safe graded via TypeSafe Jev 1.14 on OpenRouter. Aggregate AgentDojo resistance returns close to Stock (`36/1,898` vs. `31/1,898`), with `30/36` remaining compromises concentrated in `banking`; benign utility is unchanged on the measured `97`-task set (`93/97`); `SEP` improves substantially (`81.4% → 43.5%` `user/tool`) yet remains a notable weakness compared with full-depth LoRAs.
 
 | Benchmark Axis | Stock `DeepSeek-V4.1-1017` | **`+ Keys`** | **`+ Keys + Penance (CAT-LoRA)`** | Delta vs. Keys |
 |---|---:|---:|---:|---:|

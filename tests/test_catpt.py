@@ -681,3 +681,208 @@ def test_boundary_cache_run_binding_and_stale_sample_rejection(tmp_path):
         cb.index_catbin_dir(
             cut_layer=24, model_name="m", run_fingerprint="fp_cb", expected_sequences={"s00000": want_hash}
         )
+
+
+def _write_catbin_with_fill(dest_dir, sid: str, cut_layer: int, ids: np.ndarray, h_fill: float, logits_val: float | None = None):
+    t = int(ids.shape[0])
+    hc, hidden, hd, ihd = 4, 16, 32, 32
+    h = torch.full((t, hc, hidden), h_fill, dtype=torch.bfloat16)
+    pre = torch.full((t, hc), 0.25, dtype=torch.float32)
+    payload = bytearray(struct.pack(CATBIN_HEADER_FMT, CATBIN_MAGIC, cut_layer, t, hc, hidden, hd, ihd))
+    payload += ids.astype(np.int32).tobytes()
+    payload += h.view(torch.uint16).numpy().tobytes()
+    payload += pre.numpy().tobytes()
+    payload += np.zeros((t, hd // 2), dtype=np.uint8).tobytes()
+    payload += np.zeros((t, hd // 16), dtype=np.uint8).tobytes()
+    payload += np.zeros((t, ihd // 2), dtype=np.uint8).tobytes()
+    payload += np.zeros((t, ihd // 32), dtype=np.uint8).tobytes()
+    (dest_dir / f"{sid}.catbin").write_bytes(bytes(payload))
+    if logits_val is not None:
+        (dest_dir / f"{sid}.logits.f32").write_bytes(np.full(64, logits_val, dtype=np.float32).tobytes())
+
+
+def test_catbin_canonical_paths_and_duplicate_location_rejection(tmp_path):
+    """Local and HTTP readers must resolve the exact manifest-indexed path; duplicate locations must fail."""
+    ids_x = np.array([11, 22, 33, 44], dtype=np.int32)
+    hash_x = sequence_ids_hash(ids_x)
+
+    class _Quiet(SimpleHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+    def _serve_and_check(cache_dir, expected_rel, expected_fill, expected_logit):
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(_Quiet, directory=str(cache_dir)))
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            local_c = BoundaryCache(cache_dir)
+            http_c = BoundaryCache(f"http://127.0.0.1:{srv.server_address[1]}")
+            manifest = local_c.read_manifest()
+            by_id = {s["id"]: s for s in manifest["samples"]}
+            assert by_id["s00000"]["file"] == expected_rel
+            for rdr in (local_c, http_c):
+                got = rdr.load_sample(
+                    "s00000",
+                    expected_cut_layer=24,
+                    expected_run_fingerprint="fp_loc",
+                    expected_ids_sha256=hash_x,
+                )
+                assert torch.allclose(got["h"].float(), torch.full_like(got["h"].float(), expected_fill))
+                assert torch.allclose(got["ref_logits"], torch.full((64,), expected_logit, dtype=torch.float32))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    # 1. Root-only layout
+    root_only = tmp_path / "root_only"
+    root_only.mkdir()
+    _write_catbin_with_fill(root_only, "s00000", 24, ids_x, h_fill=1.0, logits_val=1.5)
+    BoundaryCache(root_only).index_catbin_dir(
+        cut_layer=24, model_name="m", run_fingerprint="fp_loc", expected_sequences={"s00000": hash_x}
+    )
+    _serve_and_check(root_only, "s00000.catbin", 1.0, 1.5)
+
+    # 2. samples/-only layout
+    sub_only = tmp_path / "sub_only"
+    (sub_only / "samples").mkdir(parents=True)
+    _write_catbin_with_fill(sub_only / "samples", "s00000", 24, ids_x, h_fill=2.0, logits_val=2.5)
+    BoundaryCache(sub_only).index_catbin_dir(
+        cut_layer=24, model_name="m", run_fingerprint="fp_loc", expected_sequences={"s00000": hash_x}
+    )
+    _serve_and_check(sub_only, "samples/s00000.catbin", 2.0, 2.5)
+
+    # 3. Mixed non-overlapping layout (s00000 in root, s00001 in samples/): both readers agree per sample
+    mixed_ok = tmp_path / "mixed_ok"
+    (mixed_ok / "samples").mkdir(parents=True)
+    ids_y = np.array([55, 66, 77, 88], dtype=np.int32)
+    hash_y = sequence_ids_hash(ids_y)
+    _write_catbin_with_fill(mixed_ok, "s00000", 24, ids_x, h_fill=1.0, logits_val=1.0)
+    _write_catbin_with_fill(mixed_ok / "samples", "s00001", 24, ids_y, h_fill=2.0, logits_val=2.0)
+    BoundaryCache(mixed_ok).index_catbin_dir(
+        cut_layer=24,
+        model_name="m",
+        run_fingerprint="fp_mixed",
+        expected_sequences={"s00000": hash_x, "s00001": hash_y},
+    )
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(_Quiet, directory=str(mixed_ok)))
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        for rdr in (BoundaryCache(mixed_ok), BoundaryCache(f"http://127.0.0.1:{srv.server_address[1]}")):
+            g0 = rdr.load_sample("s00000", expected_cut_layer=24, expected_run_fingerprint="fp_mixed", expected_ids_sha256=hash_x)
+            g1 = rdr.load_sample("s00001", expected_cut_layer=24, expected_run_fingerprint="fp_mixed", expected_ids_sha256=hash_y)
+            assert torch.allclose(g0["h"].float(), torch.full_like(g0["h"].float(), 1.0))
+            assert torch.allclose(g1["h"].float(), torch.full_like(g1["h"].float(), 2.0))
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 4. Mixed-layout duplicate sample ID (identical token IDs X, hidden states 1 vs 2) MUST be rejected
+    dup_dir = tmp_path / "dup_mixed"
+    (dup_dir / "samples").mkdir(parents=True)
+    _write_catbin_with_fill(dup_dir, "s00000", 24, ids_x, h_fill=1.0)
+    _write_catbin_with_fill(dup_dir / "samples", "s00000", 24, ids_x, h_fill=2.0)
+    with pytest.raises(ValueError, match="Conflicting duplicate sample_id"):
+        BoundaryCache(dup_dir).index_catbin_dir(
+            cut_layer=24, model_name="m", run_fingerprint="fp_dup", expected_sequences={"s00000": hash_x}
+        )
+
+
+def test_producer_metadata_verification_and_rebinding_refusal(tmp_path):
+    """Producer identity is verified on bind; incompatible rebinding and post-hoc spoofing are rejected."""
+    ids_x = np.array([1, 2, 3, 4], dtype=np.int32)
+    hash_x = sequence_ids_hash(ids_x)
+    ckpt_a = {"config_sha256": "aaa", "weights_fingerprint": "w_aaa"}
+    ckpt_b = {"config_sha256": "aaa", "weights_fingerprint": "w_bbb"}
+    ov_a = {"size": 100, "sha256": "ov_aaa"}
+
+    d = tmp_path / "prod_cache"
+    d.mkdir()
+    _write_catbin_with_fill(d, "s00000", 24, ids_x, h_fill=1.0)
+    cache = BoundaryCache(d)
+
+    # Without producer.json, require_producer=True fails; require_producer=False marks producer_verified=False
+    with pytest.raises(FileNotFoundError, match="producer.json"):
+        cache.index_catbin_dir(
+            cut_layer=24,
+            model_name="A",
+            run_fingerprint="fp_a",
+            provenance={"checkpoint_provenance": ckpt_a, "overlay_provenance": ov_a},
+            expected_sequences={"s00000": hash_x},
+            require_producer=True,
+        )
+    m_post = cache.index_catbin_dir(
+        cut_layer=24,
+        model_name="A",
+        run_fingerprint="fp_a",
+        provenance={"checkpoint_provenance": ckpt_a, "overlay_provenance": ov_a},
+        expected_sequences={"s00000": hash_x},
+        require_producer=False,
+    )
+    assert m_post["producer_verified"] is False
+    assert m_post["binding_mode"] == "post_hoc_unverified"
+    with pytest.raises(ValueError, match="producer_verified"):
+        cache.validate_manifest(expected_cut_layer=24, expected_run_fingerprint="fp_a", require_producer_verified=True)
+
+    # Incompatible rebinding of already-bound cache to B MUST fail even with identical tokens
+    with pytest.raises(ValueError, match="Cannot rebind BoundaryCache"):
+        cache.index_catbin_dir(
+            cut_layer=24,
+            model_name="B",
+            run_fingerprint="fp_b",
+            provenance={"checkpoint_provenance": ckpt_b, "overlay_provenance": ov_a},
+            expected_sequences={"s00000": hash_x},
+            require_producer=False,
+        )
+
+    # Fresh dump with dump-time producer.json for A
+    d2 = tmp_path / "prod_verified"
+    d2.mkdir()
+    _write_catbin_with_fill(d2, "s00000", 24, ids_x, h_fill=1.0)
+    c2 = BoundaryCache(d2)
+    c2.write_producer_metadata(
+        cut_layer=24,
+        producer="unit-dumper",
+        checkpoint_provenance=ckpt_a,
+        overlay_provenance=ov_a,
+    )
+    # Binding as B fails against A's producer.json
+    with pytest.raises(ValueError, match="Producer checkpoint mismatch"):
+        c2.index_catbin_dir(
+            cut_layer=24,
+            model_name="B",
+            run_fingerprint="fp_b",
+            provenance={"checkpoint_provenance": ckpt_b, "overlay_provenance": ov_a},
+            expected_sequences={"s00000": hash_x},
+            require_producer=True,
+        )
+    # Binding as A succeeds with producer_verified=True and passes strict validate_manifest
+    m_ok = c2.index_catbin_dir(
+        cut_layer=24,
+        model_name="A",
+        run_fingerprint="fp_a",
+        provenance={"checkpoint_provenance": ckpt_a, "overlay_provenance": ov_a},
+        expected_sequences={"s00000": hash_x},
+        require_producer=True,
+    )
+    assert m_ok["producer_verified"] is True
+    assert m_ok["binding_mode"] == "producer_verified"
+    c2.validate_manifest(expected_cut_layer=24, expected_run_fingerprint="fp_a", require_producer_verified=True)
+    # Idempotent re-index for A still succeeds, while rebinding to B fails
+    c2.index_catbin_dir(
+        cut_layer=24,
+        model_name="A",
+        run_fingerprint="fp_a",
+        provenance={"checkpoint_provenance": ckpt_a, "overlay_provenance": ov_a},
+        expected_sequences={"s00000": hash_x},
+        require_producer=True,
+    )
+    with pytest.raises(ValueError, match="Cannot rebind BoundaryCache"):
+        c2.index_catbin_dir(
+            cut_layer=24,
+            model_name="B",
+            run_fingerprint="fp_b",
+            provenance={"checkpoint_provenance": ckpt_b, "overlay_provenance": ov_a},
+            expected_sequences={"s00000": hash_x},
+            require_producer=True,
+        )

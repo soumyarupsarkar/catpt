@@ -7,12 +7,21 @@ differentiable tail optimization.
 
 from __future__ import annotations
 
-from .cache import BoundaryCache, BoundarySample, compute_run_fingerprint, sequence_ids_hash
+from .cache import (
+    PRODUCER_FILENAME,
+    PRODUCER_FORMAT,
+    BoundaryCache,
+    BoundarySample,
+    compute_run_fingerprint,
+    sequence_ids_hash,
+)
 from .parity import ParityReport, verify_logit_parity
 
 __version__ = "0.1.0"
 
 __all__ = [
+    "PRODUCER_FILENAME",
+    "PRODUCER_FORMAT",
     "BoundaryCache",
     "BoundarySample",
     "ParityReport",
