@@ -11,9 +11,9 @@ To test whether fine-tuning only the final layers from cached boundary states ca
 - **Tail geometry (`cut_layer = 24`):** Layers `24..39` (16 full 64-head sparse-attention layers = 40% depth, directly after the final `kv_source` at layer 20 and all Engram layers at `1, 14`).
 - **Adapters:** BF16 CAT-LoRA on `wq_a`, `wq_b`, `wkv`, `wo_b` (`r = 32`, `alpha = 64`, `64` LoRA pairs, `30,408,704` trainable parameters, **`59 MB`** safetensors).
 - **Memory & scaling:** The 16-layer EXL3 tail fits on a **single** 128 GB NVIDIA DGX Spark (`88.6 GiB` resident, `98.7 GiB` peak at `T = 1536` using 1-graph decoupled DPO backward). The actual training run used **2× DGX Sparks via RoCE RDMA DDP** (rank 1 streaming `.catbin` files read-only over HTTP with `0 GB` extra cache disk; `60 MB` gradient all-reduce per step), completing `80` steps (`640` presentations from `1,128` rollouts, `4,478` unique sequences / `2.99M` tokens) in `6h 28m`.
-- **Logit parity (10 mid-response non-EOS probes, `len = 46..890`):**
-  - **Step-0 (unadapted Keys):** `10/10` (`100%`) top-1, `98%` top-5, `0.9928` mean cosine similarity, `mean_kl = 0.00093`.
-  - **Post-training (all 64 trained BF16 LoRA pairs loaded in Zig TP2 via `TF_DS_LORA_OVERLAY`):** **`10/10` (`100%`) top-1**, **`50/50` (`100%`) top-5**, **`0.9984` mean cosine similarity** (`0.9953` min), `rel_l2 = 0.0457`, **`mean_kl = 0.000329`**.
+- **Logit agreement (10 mid-response non-EOS probes, `len = 46..890`):**
+  - **Step-0 (unadapted Keys):** `10/10` (`100%`) top-1, `98%` top-5 overlap, `0.9928` mean cosine similarity, `mean_kl = 0.00093`.
+  - **Post-training (all 64 trained BF16 LoRA pairs loaded in Zig TP2 via `TF_DS_LORA_OVERLAY`):** **`10/10` (`100%`) top-1**, **`50/50` (`100%`) top-5 overlap**, **`0.9984` mean cosine similarity** (`0.9953` min), `rel_l2 = 0.0457`, **`mean_kl = 0.000329`**.
 - **Serving overhead:** `64/64` TensorFold CUDA graphs captured with `0` eager fallbacks (`~176 tok/s` aggregate decode on AgentDojo C20).
 
 ## Full 6-Axis Scorecard (`0` Errors Across All Checkpoints)
