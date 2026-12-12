@@ -333,6 +333,21 @@ class SafetensorsShardReader:
             header = json.loads(fh.read(hdr_len))
         header.pop("__metadata__", None)
         base_off = 8 + hdr_len
+        if is_overlay:
+            # Clear superseded base codebook markers (.mul1 / .mcg) for any EXL3 tensor
+            # prefix replaced by this overlay so codebook() reflects the overlay's encoding
+            # (including implicit 3inst overlays that carry neither .mul1 nor .mcg).
+            replaced_prefixes: set[str] = set()
+            for name in header:
+                if name.endswith(".trellis"):
+                    replaced_prefixes.add(name[: -len(".trellis")])
+                elif name.endswith(".mul1"):
+                    replaced_prefixes.add(name[: -len(".mul1")])
+                elif name.endswith(".mcg"):
+                    replaced_prefixes.add(name[: -len(".mcg")])
+            for prefix in replaced_prefixes:
+                self.entries.pop(f"{prefix}.mul1", None)
+                self.entries.pop(f"{prefix}.mcg", None)
         for name, meta in header.items():
             self.entries[name] = (path, base_off, meta)
             if is_overlay:
@@ -373,9 +388,13 @@ class SafetensorsShardReader:
         return t.to(dtype) if dtype is not None else t
 
     def codebook(self, prefix: str) -> str:
-        if f"{prefix}.mul1" in self.entries:
+        has_mul1 = f"{prefix}.mul1" in self.entries
+        has_mcg = f"{prefix}.mcg" in self.entries
+        if has_mul1 and has_mcg:
+            raise ValueError(f"Ambiguous EXL3 codebook markers for {prefix!r}: both .mul1 and .mcg are present")
+        if has_mul1:
             return "mul1"
-        if f"{prefix}.mcg" in self.entries:
+        if has_mcg:
             return "mcg"
         return "3inst"
 

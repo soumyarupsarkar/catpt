@@ -12,8 +12,11 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from catpt.cache import BoundaryCache, CATBIN_HEADER_FMT, CATBIN_MAGIC
+from safetensors.torch import save_file
+
+from catpt.cache import BoundaryCache, CATBIN_HEADER_FMT, CATBIN_MAGIC, sequence_ids_hash
 from catpt.exl3 import (
+    SafetensorsShardReader,
     bits_from_trellis_shape,
     codebook_np,
     dequant_exl3,
@@ -468,3 +471,213 @@ def test_exl3_mixed_codebook_buckets_and_invalid_chunk_size():
     moe.chunk_size = -1
     with pytest.raises(ValueError, match="chunk_size must be positive"):
         moe(x, pick, wts)
+
+
+def test_exl3_overlay_codebook_replacement(tmp_path):
+    """Overlays switching EXL3 codebooks (.mul1 -> .mcg or implicit 3inst) must clear stale markers."""
+    torch.manual_seed(23)
+    base_dir = tmp_path / "base"
+    base_dir.mkdir()
+    prefix = "model.layers.0.self_attn.wo_b"
+    base_tr = torch.randint(-32768, 32767, (8, 8, 32), dtype=torch.int16)
+    base_suh = torch.randn(128, dtype=torch.float16) * 0.25
+    base_svh = torch.randn(128, dtype=torch.float16) * 0.25
+    save_file(
+        {
+            f"{prefix}.trellis": base_tr,
+            f"{prefix}.suh": base_suh,
+            f"{prefix}.svh": base_svh,
+            f"{prefix}.mul1": torch.ones(1, dtype=torch.uint32),
+        },
+        str(base_dir / "model.safetensors"),
+    )
+
+    ov_tr = torch.randint(-32768, 32767, (8, 8, 32), dtype=torch.int16)
+    ov_suh = torch.randn(128, dtype=torch.float16) * 0.25
+    ov_svh = torch.randn(128, dtype=torch.float16) * 0.25
+
+    # Case 1: Base uses .mul1, overlay replaces tensor with .mcg
+    ov_mcg = tmp_path / "overlay_mcg.safetensors"
+    save_file(
+        {
+            f"{prefix}.trellis": ov_tr,
+            f"{prefix}.suh": ov_suh,
+            f"{prefix}.svh": ov_svh,
+            f"{prefix}.mcg": torch.ones(1, dtype=torch.uint32),
+        },
+        str(ov_mcg),
+    )
+    reader_mcg = SafetensorsShardReader(base_dir, overlay_file=ov_mcg)
+    assert reader_mcg.codebook(prefix) == "mcg"
+    got_mcg = reader_mcg.dequant_linear(prefix, device="cpu", out_dtype=torch.float32)
+    want_mcg = dequant_exl3(ov_tr, ov_suh, ov_svh, "mcg", out_dtype=torch.float32)
+    wrong_mul1 = dequant_exl3(ov_tr, ov_suh, ov_svh, "mul1", out_dtype=torch.float32)
+    assert torch.allclose(got_mcg, want_mcg, atol=1e-5, rtol=1e-5)
+    assert not torch.allclose(got_mcg, wrong_mul1, atol=1e-3)
+
+    # Case 2: Base uses .mul1, overlay replaces tensor with implicit 3inst (no marker)
+    ov_3inst = tmp_path / "overlay_3inst.safetensors"
+    save_file(
+        {
+            f"{prefix}.trellis": ov_tr,
+            f"{prefix}.suh": ov_suh,
+            f"{prefix}.svh": ov_svh,
+        },
+        str(ov_3inst),
+    )
+    reader_3inst = SafetensorsShardReader(base_dir, overlay_file=ov_3inst)
+    assert reader_3inst.codebook(prefix) == "3inst"
+    got_3inst = reader_3inst.dequant_linear(prefix, device="cpu", out_dtype=torch.float32)
+    want_3inst = dequant_exl3(ov_tr, ov_suh, ov_svh, "3inst", out_dtype=torch.float32)
+    assert torch.allclose(got_3inst, want_3inst, atol=1e-5, rtol=1e-5)
+    assert not torch.allclose(got_3inst, wrong_mul1, atol=1e-3)
+
+    # Case 3: Ambiguous overlay carrying both .mul1 and .mcg raises clearly
+    ov_bad = tmp_path / "overlay_ambiguous.safetensors"
+    save_file(
+        {
+            f"{prefix}.trellis": ov_tr,
+            f"{prefix}.suh": ov_suh,
+            f"{prefix}.svh": ov_svh,
+            f"{prefix}.mul1": torch.ones(1, dtype=torch.uint32),
+            f"{prefix}.mcg": torch.ones(1, dtype=torch.uint32),
+        },
+        str(ov_bad),
+    )
+    reader_bad = SafetensorsShardReader(base_dir, overlay_file=ov_bad)
+    with pytest.raises(ValueError, match="Ambiguous EXL3 codebook markers"):
+        reader_bad.codebook(prefix)
+
+
+def test_boundary_cache_run_binding_and_stale_sample_rejection(tmp_path):
+    """Cache reuse across different runs/models or stale/orphan samples must be rejected (local + HTTP)."""
+    cache_dir = tmp_path / "cache"
+    ids_a = torch.tensor([1, 2, 3, 4], dtype=torch.long)
+    ids_b = torch.tensor([9, 8, 7, 6], dtype=torch.long)
+
+    # 1. Initialize for model A and save s00000
+    c_a = BoundaryCache(cache_dir)
+    c_a.init(cut_layer=24, model_name="model_A", run_fingerprint="fp_model_a", provenance={"model": "A"})
+    c_a.save_sample("s00000", {"h": torch.randn(4, 8, dtype=torch.bfloat16), "input_ids": ids_a})
+    stale_copy = tmp_path / "stale_s00000.safetensors"
+    stale_copy.write_bytes((cache_dir / "samples" / "s00000.safetensors").read_bytes())
+
+    # 2. Reinitializing same directory without overwrite=True must fail
+    with pytest.raises(FileExistsError, match="overwrite=True"):
+        BoundaryCache(cache_dir).init(cut_layer=24, model_name="model_B", run_fingerprint="fp_model_b")
+
+    # 3. Reinitializing with overwrite=True removes stale s00000
+    c_b = BoundaryCache(cache_dir)
+    c_b.init(
+        cut_layer=24,
+        model_name="model_B",
+        run_fingerprint="fp_model_b",
+        provenance={"model": "B"},
+        overwrite=True,
+    )
+    assert not (cache_dir / "samples" / "s00000.safetensors").exists()
+    with pytest.raises(KeyError, match="not listed in BoundaryCache manifest"):
+        c_b.load_sample("s00000")
+
+    # 4. Even if an orphan s00000 file exists on disk, unindexed loads fail
+    (cache_dir / "samples" / "s00000.safetensors").write_bytes(stale_copy.read_bytes())
+    with pytest.raises(KeyError, match="not listed in BoundaryCache manifest"):
+        c_b.load_sample("s00000")
+
+    # 5. Save valid sample under model B and validate fingerprint/token-ID checks locally
+    c_b.save_sample("s00000", {"h": torch.randn(4, 8, dtype=torch.bfloat16), "input_ids": ids_b})
+    hash_b = sequence_ids_hash(ids_b)
+
+    reader = BoundaryCache(cache_dir)
+    reader.validate_manifest(
+        expected_cut_layer=24,
+        expected_run_fingerprint="fp_model_b",
+        expected_provenance={"model": "B"},
+        expected_sequences={"s00000": hash_b},
+    )
+    with pytest.raises(ValueError, match="run_fingerprint mismatch"):
+        reader.validate_manifest(expected_cut_layer=24, expected_run_fingerprint="fp_model_a")
+    with pytest.raises(ValueError, match="sequence hash mismatch"):
+        reader.validate_manifest(expected_cut_layer=24, expected_sequences={"s00000": sequence_ids_hash(ids_a)})
+    with pytest.raises(ValueError, match="run_fingerprint mismatch"):
+        reader.load_sample("s00000", expected_cut_layer=24, expected_run_fingerprint="fp_model_a")
+    with pytest.raises(ValueError, match="token-ID hash mismatch"):
+        reader.load_sample("s00000", expected_cut_layer=24, expected_ids_sha256=sequence_ids_hash(ids_a))
+    loaded = reader.load_sample(
+        "s00000",
+        expected_cut_layer=24,
+        expected_run_fingerprint="fp_model_b",
+        expected_ids_sha256=hash_b,
+    )
+    assert torch.equal(loaded["input_ids"], ids_b)
+
+    # 6. index_catbin_dir validates exact expected_sequences (rejects missing, extra, or wrong tokens)
+    #    and enforces manifest + per-sample checks over BOTH local FS and HTTP streaming
+    cb_dir = tmp_path / "catbin_bound"
+    cb_dir.mkdir()
+    ids_np, *_ = _write_synthetic_catbin(cb_dir, "s00000", cut_layer=24, t=4)
+    want_hash = sequence_ids_hash(ids_np)
+
+    cb = BoundaryCache(cb_dir)
+    with pytest.raises(ValueError, match="token-ID mismatch"):
+        cb.index_catbin_dir(
+            cut_layer=24, model_name="m", run_fingerprint="fp_cb", expected_sequences={"s00000": "0" * 64}
+        )
+    with pytest.raises(ValueError, match="sample set mismatch"):
+        cb.index_catbin_dir(
+            cut_layer=24,
+            model_name="m",
+            run_fingerprint="fp_cb",
+            expected_sequences={"s00000": want_hash, "s00001": want_hash},
+        )
+    manifest = cb.index_catbin_dir(
+        cut_layer=24, model_name="m", run_fingerprint="fp_cb", expected_sequences={"s00000": want_hash}
+    )
+    assert manifest["run_fingerprint"] == "fp_cb"
+    by_id = {s["id"]: s for s in manifest["samples"]}
+    assert by_id["s00000"]["ids_sha256"] == want_hash
+
+    class _Quiet(SimpleHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(_Quiet, directory=str(cb_dir)))
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        http_cb = BoundaryCache(f"http://127.0.0.1:{srv.server_address[1]}")
+        for rdr in (BoundaryCache(cb_dir), http_cb):
+            rdr.validate_manifest(
+                expected_cut_layer=24,
+                expected_run_fingerprint="fp_cb",
+                expected_sequences={"s00000": want_hash},
+            )
+            with pytest.raises(ValueError, match="run_fingerprint mismatch"):
+                rdr.validate_manifest(expected_cut_layer=24, expected_run_fingerprint="fp_wrong")
+            with pytest.raises(ValueError, match="sequence hash mismatch"):
+                rdr.validate_manifest(expected_cut_layer=24, expected_sequences={"s00000": "0" * 64})
+            with pytest.raises(ValueError, match="run_fingerprint mismatch"):
+                rdr.load_sample("s00000", expected_cut_layer=24, expected_run_fingerprint="fp_wrong")
+            with pytest.raises(ValueError, match="token-ID hash mismatch"):
+                rdr.load_sample("s00000", expected_cut_layer=24, expected_ids_sha256="0" * 64)
+            out_cb = rdr.load_sample(
+                "s00000",
+                expected_cut_layer=24,
+                expected_run_fingerprint="fp_cb",
+                expected_ids_sha256=want_hash,
+            )
+            assert torch.equal(out_cb["input_ids"], torch.from_numpy(ids_np).to(torch.long))
+
+        # Drop an unexpected extra .catbin file: rejected both as orphan load (local+HTTP) and on re-index
+        _write_synthetic_catbin(cb_dir, "s99999", cut_layer=24, t=4)
+        for rdr in (BoundaryCache(cb_dir), http_cb):
+            with pytest.raises(KeyError, match="not listed in BoundaryCache manifest"):
+                rdr.load_sample("s99999")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    with pytest.raises(ValueError, match="sample set mismatch"):
+        cb.index_catbin_dir(
+            cut_layer=24, model_name="m", run_fingerprint="fp_cb", expected_sequences={"s00000": want_hash}
+        )
