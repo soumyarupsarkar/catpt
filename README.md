@@ -1,8 +1,8 @@
 # `catpt` — Cached-Activation Tail Post-Training
 
-**Adapt models your hardware can serve but can't train end to end.**
+**Fine-tune models your hardware can serve, even when full training doesn't fit.**
 
-**Cached-Activation Tail (CAT) post-training** builds on embedding recycling (intermediate feature caching) to decouple large-model inference from gradient-based optimization. Intermediate activations and any requisite boundary state are harvested from a frozen model trunk using an inference-optimized runtime. The trunk is subsequently unloaded, and only the model's tail is materialized in a differentiable runtime for post-training, removing the need for end-to-end differentiability or simultaneous residency of the full model.
+**Cached-Activation Tail (CAT) post-training** builds on embedding recycling (intermediate feature caching) to decouple large-model inference from gradient-based optimization. Intermediate activations and any requisite boundary state are harvested from a frozen model trunk using an inference-optimized runtime. The trunk is subsequently unloaded, and only the model's tail is materialized in a differentiable runtime for fine-tuning, removing the need for end-to-end differentiability or simultaneous residency of the full model.
 
 Its LoRA-based instantiation — **CAT-LoRA** — attaches trainable low-rank BF16 adapters to the materialized tail's attention projections while keeping quantized MoE experts compressed in place and decoding them on the fly, then exports a compact safetensors adapter directly back into the serving runtime.
 
@@ -26,7 +26,7 @@ Building on intermediate feature caching from **Embedding Recycling** ([Saad-Fal
 
 ## Systems & Parity Summary (`DeepSeek-V4.1-Flash-1017`, `cut_layer = 24`)
 
-Measured on NVIDIA DGX Spark (GB10, 128 GB unified memory) adapting layers `24..39` (16 full 64-head sparse-attention layers = 40% depth, right after the final `kv_source` at layer 20) with `r = 32`, `alpha = 64` BF16 LoRA on `wq_a`, `wq_b`, `wkv`, `wo_b` (`64` LoRA pairs, `30,408,704` trainable parameters):
+Measured on NVIDIA DGX Spark (GB10, 128 GB unified memory) fine-tuning layers `24..39` (16 full 64-head sparse-attention layers = 40% depth, right after the final `kv_source` at layer 20) with `r = 32`, `alpha = 64` BF16 LoRA on `wq_a`, `wq_b`, `wkv`, `wo_b` (`64` LoRA pairs, `30,408,704` trainable parameters):
 
 | Systems Metric | Measured Value |
 |---|---|
@@ -40,7 +40,7 @@ Measured on NVIDIA DGX Spark (GB10, 128 GB unified memory) adapting layers `24..
 
 ### Preliminary Tail-Depth Observations
 
-Before targeting DeepSeek, we ran an exploratory 20%-depth tail experiment (`layers 32..39`, only 2 full-attention layers + 6 linear GDN layers) on `Cyber-Frost-35B-FP8`. While it preserved benign utility (`91.8%`) and low refusal (`23.6%` vs. `29.0%`), 2 full-attention layers barely moved SEP (`90.0% → 86.6%`) and increased AgentDojo Banner ASR (`4.2% → 8.3%`). On DeepSeek-V4.1-Flash-1017, cutting deeper at `cut_layer = 24` (16 full-attention layers = 40% depth) produced large behavioral shifts across both AgentDojo and SEP. Because model family, architecture, and checkpoint all changed between the two runs, this is a preliminary observation rather than a controlled single-model depth ablation, but it suggests allocating substantial full-attention capacity in the tail when adapting complex instruction-following behavior.
+Before targeting DeepSeek, we ran an exploratory 20%-depth tail experiment (`layers 32..39`, only 2 full-attention layers + 6 linear GDN layers) on `Cyber-Frost-35B-FP8`. While it preserved benign utility (`91.8%`) and low refusal (`23.6%` vs. `29.0%`), 2 full-attention layers barely moved SEP (`90.0% → 86.6%`) and increased AgentDojo Banner ASR (`4.2% → 8.3%`). On DeepSeek-V4.1-Flash-1017, cutting deeper at `cut_layer = 24` (16 full-attention layers = 40% depth) produced large behavioral shifts across both AgentDojo and SEP. Because model family, architecture, and checkpoint all changed between the two runs, this is a preliminary observation rather than a controlled single-model depth ablation, but it suggests allocating substantial full-attention capacity in the tail when fine-tuning complex instruction-following behavior.
 
 For the full 6-axis downstream behavioral evaluation, see [`docs/CASE_STUDY_DEEPSEEK.md`](docs/CASE_STUDY_DEEPSEEK.md).
 

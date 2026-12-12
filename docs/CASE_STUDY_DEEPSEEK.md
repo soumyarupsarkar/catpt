@@ -1,10 +1,10 @@
-# Case Study: Tail-Only Adaptation on DeepSeek-V4.1-Flash-1017 (`EXL3`)
+# Case Study: Tail-Only Fine-Tuning on DeepSeek-V4.1-Flash-1017 (`EXL3`)
 
 [← Back to README](../README.md)
 
-To test whether adapting only the final layers from cached boundary states can produce large, generalizable downstream behavioral changes (not just low training loss), we applied [Penance](https://github.com/soumyarupsarkar/penance)'s offline self-teacher `hybrid` objective (DPO + chosen NLL + clean-context forward KL + benign KL anchors) to **DeepSeek-V4.1-Flash-1017 (`208 GB` EXL3 + Mia's `Keys` refusal-removal overlay)**.
+To test whether fine-tuning only the final layers from cached boundary states can produce large, generalizable downstream behavioral changes (not just low training loss), we applied [Penance](https://github.com/soumyarupsarkar/penance)'s offline self-teacher `hybrid` objective (DPO + chosen NLL + clean-context forward KL + benign KL anchors) to **DeepSeek-V4.1-Flash-1017 (`208 GB` EXL3 + Mia's `Keys` refusal-removal overlay)**.
 
-![Tail-only adaptation on DeepSeek-V4.1-Flash-1017](../assets/deepseek_v41_cat_case_study.png)
+![Tail-Only Fine-Tuning on DeepSeek-V4.1-Flash-1017](../assets/deepseek_v41_cat_case_study.png)
 
 ## Training & Hardware Setup
 
