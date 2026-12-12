@@ -66,7 +66,7 @@ catpt/
 │   └── mia/
 │       └── 0090-dsv41-lora-serving.patch      # Drop-in serving patch for Mia's zig/patches/
 ├── docs/CASE_STUDY_DEEPSEEK.md                 # Full 6-axis DeepSeek-V4.1-Flash-1017 case study
-├── tests/test_catpt.py                         # Standalone unit tests (15 tests covering EXL3, cache, parity, MoE, LoRA)
+├── tests/test_catpt.py                         # Standalone unit tests (16 tests covering EXL3, cache, parity, MoE, LoRA)
 └── assets/                                     # Architecture diagram & case-study figures
 ```
 
@@ -74,7 +74,7 @@ catpt/
 
 ```bash
 pip install -e ".[dev]"
-pytest -v   # runs the 15 standalone unit tests (no checkpoint required)
+pytest -v   # runs the 16 standalone unit tests (no checkpoint required)
 ```
 
 ### TensorFold Serving & Training Patches

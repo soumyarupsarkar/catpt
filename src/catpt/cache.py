@@ -138,10 +138,19 @@ def load_catbin_bytes(
     *,
     logits_raw: bytes | None = None,
     expected_cut_layer: int | None = None,
+    expected_catbin_sha256: str | None = None,
+    expected_logits_sha256: str | None = None,
     device: str | torch.device = "cpu",
     source: str = "<bytes>",
 ) -> dict[str, torch.Tensor]:
     """Parse ``CATBIN01`` bytes (and optional ``.logits.f32`` bytes) into PyTorch tensors."""
+    if expected_catbin_sha256 is not None:
+        actual_sha = hashlib.sha256(raw).hexdigest()
+        if actual_sha != expected_catbin_sha256:
+            raise ValueError(
+                f"CATBIN SHA-256 mismatch in {source}: "
+                f"got {actual_sha[:12]}, expected {expected_catbin_sha256[:12]}"
+            )
     if len(raw) < CATBIN_HEADER_SIZE:
         raise ValueError(f"Truncated catbin data: {source}")
     magic, cut_layer, t, hc, hidden, head_dim, idx_head_dim = struct.unpack_from(CATBIN_HEADER_FMT, raw, 0)
@@ -189,6 +198,19 @@ def load_catbin_bytes(
         "idx_scales_20": idx_scales,
     }
 
+    if expected_logits_sha256 is not None:
+        if logits_raw is None:
+            raise FileNotFoundError(
+                f"Reference logits sidecar missing for {source} "
+                f"(expected SHA-256 {expected_logits_sha256[:12]})"
+            )
+        actual_lsha = hashlib.sha256(logits_raw).hexdigest()
+        if actual_lsha != expected_logits_sha256:
+            raise ValueError(
+                f"Reference logits SHA-256 mismatch for {source}: "
+                f"got {actual_lsha[:12]}, expected {expected_logits_sha256[:12]}"
+            )
+
     if logits_raw is not None:
         larr = np.frombuffer(logits_raw, dtype=np.float32).copy()
         out["ref_logits"] = torch.from_numpy(larr)
@@ -204,6 +226,8 @@ def load_catbin(
     *,
     logits_path: str | Path | None = None,
     expected_cut_layer: int | None = None,
+    expected_catbin_sha256: str | None = None,
+    expected_logits_sha256: str | None = None,
     device: str | torch.device = "cpu",
 ) -> dict[str, torch.Tensor]:
     """Read a ``CATBIN01`` boundary file (and optional ``.logits.f32``) into PyTorch tensors."""
@@ -218,6 +242,8 @@ def load_catbin(
         raw,
         logits_raw=lraw,
         expected_cut_layer=expected_cut_layer,
+        expected_catbin_sha256=expected_catbin_sha256,
+        expected_logits_sha256=expected_logits_sha256,
         device=device,
         source=str(path),
     )
@@ -668,9 +694,11 @@ class BoundaryCache:
                 "has_logits": has_logits,
             }
             if lrel is not None:
+                logits_sha256 = _sha256_file(lp)  # type: ignore[arg-type]
                 entry["logits_file"] = lrel
+                entry["logits_sha256"] = logits_sha256
                 found_files[sid]["logits_file"] = lrel
-                found_files[sid]["logits_sha256"] = _sha256_file(lp)  # type: ignore[arg-type]
+                found_files[sid]["logits_sha256"] = logits_sha256
             entries.append(entry)
 
         if expected_sequences is not None:
@@ -703,6 +731,10 @@ class BoundaryCache:
                 if prev_entry.get("catbin_sha256") and prev_entry["catbin_sha256"] != found_files[sid]["sha256"]:
                     raise ValueError(
                         f"Cannot rebind BoundaryCache at {self.root}: sample {sid!r} activation bytes changed"
+                    )
+                if prev_entry.get("logits_sha256") and prev_entry["logits_sha256"] != found_files[sid].get("logits_sha256"):
+                    raise ValueError(
+                        f"Cannot rebind BoundaryCache at {self.root}: sample {sid!r} reference logits changed"
                     )
                 if prev_entry.get("ids_sha256") and prev_entry["ids_sha256"] != found_hashes[sid]:
                     raise ValueError(
@@ -840,7 +872,8 @@ class BoundaryCache:
                     "independently verified dump-time producer provenance. Re-dump with producer.json or "
                     "explicitly opt in with --allow-unverified-producer."
                 )
-            if manifest.get("binding_mode") == "producer_verified":
+            bmode = manifest.get("binding_mode")
+            if bmode == "producer_verified":
                 prod_meta = self.read_producer_metadata()
                 if prod_meta is None:
                     raise FileNotFoundError(
@@ -856,6 +889,46 @@ class BoundaryCache:
                         f"BoundaryCache {PRODUCER_FILENAME} cut_layer mismatch: "
                         f"{prod_meta.get('cut_layer')!r} != {expected_cut_layer}"
                     )
+                prod_samples = prod_meta.get("sample_files")
+                if not isinstance(prod_samples, dict) or not prod_samples:
+                    raise ValueError(
+                        f"BoundaryCache {PRODUCER_FILENAME} is missing per-sample digests ('sample_files')"
+                    )
+                by_id = self._manifest_index or {}
+                if set(by_id) != set(prod_samples):
+                    raise ValueError(
+                        f"BoundaryCache manifest sample set does not match {PRODUCER_FILENAME} sample_files"
+                    )
+                for sid, prec in prod_samples.items():
+                    entry = by_id[sid]
+                    want_sha = prec.get("sha256") if isinstance(prec, dict) else prec
+                    if not isinstance(want_sha, str) or entry.get("catbin_sha256") != want_sha:
+                        raise ValueError(
+                            f"BoundaryCache manifest catbin_sha256 mismatch against {PRODUCER_FILENAME} "
+                            f"for sample {sid!r}"
+                        )
+                    if isinstance(prec, dict) and prec.get("file") is not None:
+                        raw_mf = entry.get("file")
+                        if not raw_mf or _validate_rel_path(str(raw_mf)) != _validate_rel_path(str(prec["file"])):
+                            raise ValueError(
+                                f"BoundaryCache manifest file path mismatch against {PRODUCER_FILENAME} "
+                                f"for sample {sid!r}"
+                            )
+                    if isinstance(prec, dict) and prec.get("logits_sha256") is not None:
+                        if entry.get("logits_sha256") != prec["logits_sha256"]:
+                            raise ValueError(
+                                f"BoundaryCache manifest logits_sha256 mismatch against {PRODUCER_FILENAME} "
+                                f"for sample {sid!r}"
+                            )
+            elif bmode == "direct_writer":
+                if any(s.get("format") == "catbin01" for s in manifest.get("samples", [])):
+                    raise ValueError(
+                        "BoundaryCache manifest uses binding_mode='direct_writer' with catbin01 samples"
+                    )
+            else:
+                raise ValueError(
+                    f"BoundaryCache manifest has unsupported producer-verified binding_mode={bmode!r}"
+                )
         if expected_provenance:
             actual_prov = manifest.get("provenance") or {}
             for key, want_val in expected_provenance.items():
@@ -919,6 +992,8 @@ class BoundaryCache:
         expected_cut_layer: int | None = None,
         expected_run_fingerprint: str | None = None,
         expected_ids_sha256: str | None = None,
+        expected_catbin_sha256: str | None = None,
+        expected_logits_sha256: str | None = None,
         require_in_manifest: bool = True,
         device: str | torch.device = "cpu",
     ) -> dict[str, torch.Tensor]:
@@ -950,6 +1025,38 @@ class BoundaryCache:
                 f"Cannot verify expected_run_fingerprint={expected_run_fingerprint!r}: manifest.json is missing"
             )
 
+        want_catbin_sha256 = expected_catbin_sha256
+        if want_catbin_sha256 is None and manifest_entry is not None:
+            raw_csha = manifest_entry.get("catbin_sha256")
+            if raw_csha is not None:
+                want_catbin_sha256 = str(raw_csha)
+        elif (
+            want_catbin_sha256 is not None
+            and manifest_entry is not None
+            and manifest_entry.get("catbin_sha256") is not None
+            and str(manifest_entry["catbin_sha256"]) != want_catbin_sha256
+        ):
+            raise ValueError(
+                f"BoundaryCache manifest catbin_sha256 mismatch for {safe!r}: "
+                f"manifest has {str(manifest_entry['catbin_sha256'])[:12]}, expected {want_catbin_sha256[:12]}"
+            )
+
+        want_logits_sha256 = expected_logits_sha256
+        if want_logits_sha256 is None and manifest_entry is not None:
+            raw_lsha = manifest_entry.get("logits_sha256")
+            if raw_lsha is not None:
+                want_logits_sha256 = str(raw_lsha)
+        elif (
+            want_logits_sha256 is not None
+            and manifest_entry is not None
+            and manifest_entry.get("logits_sha256") is not None
+            and str(manifest_entry["logits_sha256"]) != want_logits_sha256
+        ):
+            raise ValueError(
+                f"BoundaryCache manifest logits_sha256 mismatch for {safe!r}: "
+                f"manifest has {str(manifest_entry['logits_sha256'])[:12]}, expected {want_logits_sha256[:12]}"
+            )
+
         rel_file, rel_logits, entry_fmt = self._resolve_manifest_paths(safe, manifest_entry)
 
         if self._base_url is not None:
@@ -973,6 +1080,8 @@ class BoundaryCache:
                     raw,
                     logits_raw=lraw,
                     expected_cut_layer=expected_cut_layer,
+                    expected_catbin_sha256=want_catbin_sha256,
+                    expected_logits_sha256=want_logits_sha256,
                     device=device,
                     source=f"{self._base_url}/{rel_file}",
                 )
@@ -988,6 +1097,8 @@ class BoundaryCache:
                     raw,
                     logits_raw=lraw,
                     expected_cut_layer=expected_cut_layer,
+                    expected_catbin_sha256=want_catbin_sha256,
+                    expected_logits_sha256=want_logits_sha256,
                     device=device,
                     source=f"{self._base_url}/{prefix}{safe}.catbin",
                 )
@@ -1055,7 +1166,14 @@ class BoundaryCache:
                         )
                 out = load_file(str(sf), device=str(device))
             elif cb is not None and cb.is_file():
-                out = load_catbin(cb, logits_path=cb_logits, expected_cut_layer=expected_cut_layer, device=device)
+                out = load_catbin(
+                    cb,
+                    logits_path=cb_logits,
+                    expected_cut_layer=expected_cut_layer,
+                    expected_catbin_sha256=want_catbin_sha256,
+                    expected_logits_sha256=want_logits_sha256,
+                    device=device,
+                )
             else:
                 raise FileNotFoundError(
                     f"Sample {safe!r} not found as .safetensors or .catbin under {self.root}"

@@ -886,3 +886,134 @@ def test_producer_metadata_verification_and_rebinding_refusal(tmp_path):
             expected_sequences={"s00000": hash_x},
             require_producer=True,
         )
+
+
+def test_load_sample_verifies_consumed_catbin_and_logits_digests_local_and_http(tmp_path):
+    """Ordinary local & HTTP load_sample must reject tampered activations or ref logits against recorded SHA-256s."""
+    import json
+
+    ids_x = np.array([7, 8, 9, 10], dtype=np.int32)
+    hash_x = sequence_ids_hash(ids_x)
+    ckpt_a = {"config_sha256": "aaa", "weights_fingerprint": "w_aaa"}
+    ov_a = {"size": 100, "sha256": "ov_aaa"}
+
+    d = tmp_path / "integrity_cache"
+    d.mkdir()
+    _write_catbin_with_fill(d, "s00000", 24, ids_x, h_fill=1.0, logits_val=1.5)
+    orig_catbin = (d / "s00000.catbin").read_bytes()
+    orig_logits = (d / "s00000.logits.f32").read_bytes()
+
+    local_cache = BoundaryCache(d)
+    local_cache.write_producer_metadata(
+        cut_layer=24,
+        producer="unit-dumper",
+        checkpoint_provenance=ckpt_a,
+        overlay_provenance=ov_a,
+    )
+    manifest = local_cache.index_catbin_dir(
+        cut_layer=24,
+        model_name="A",
+        run_fingerprint="fp_a",
+        provenance={"checkpoint_provenance": ckpt_a, "overlay_provenance": ov_a},
+        expected_sequences={"s00000": hash_x},
+        require_producer=True,
+    )
+    assert manifest["samples"][0]["catbin_sha256"]
+    assert manifest["samples"][0]["logits_sha256"]
+
+    class _Quiet(SimpleHTTPRequestHandler):
+        def log_message(self, *args):
+            return
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(_Quiet, directory=str(d)))
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        http_cache = BoundaryCache(f"http://127.0.0.1:{srv.server_address[1]}")
+
+        # 1. Valid freshly bound cache validates and loads cleanly both locally and over HTTP
+        for rdr in (local_cache, http_cache):
+            rdr.validate_manifest(
+                expected_cut_layer=24,
+                expected_run_fingerprint="fp_a",
+                expected_sequences={"s00000": hash_x},
+                require_producer_verified=True,
+            )
+            loaded = rdr.load_sample(
+                "s00000",
+                expected_cut_layer=24,
+                expected_run_fingerprint="fp_a",
+                expected_ids_sha256=hash_x,
+            )
+            assert torch.allclose(loaded["h"].float(), torch.full_like(loaded["h"].float(), 1.0))
+            assert torch.allclose(loaded["ref_logits"], torch.full_like(loaded["ref_logits"], 1.5))
+
+        # 2. Same-header, same-token-ID activation replacement (1.0 -> 2.0) MUST be rejected on consumption
+        _write_catbin_with_fill(d, "s00000", 24, ids_x, h_fill=2.0, logits_val=1.5)
+        for rdr in (local_cache, http_cache):
+            with pytest.raises(ValueError, match="CATBIN SHA-256 mismatch"):
+                rdr.load_sample(
+                    "s00000",
+                    expected_cut_layer=24,
+                    expected_run_fingerprint="fp_a",
+                    expected_ids_sha256=hash_x,
+                )
+
+        # 3. Restore valid .catbin and tamper with .logits.f32 -> MUST be rejected on consumption
+        (d / "s00000.catbin").write_bytes(orig_catbin)
+        (d / "s00000.logits.f32").write_bytes(np.full(32, 9.5, dtype=np.float32).tobytes())
+        for rdr in (local_cache, http_cache):
+            with pytest.raises(ValueError, match="Reference logits SHA-256 mismatch"):
+                rdr.load_sample(
+                    "s00000",
+                    expected_cut_layer=24,
+                    expected_run_fingerprint="fp_a",
+                    expected_ids_sha256=hash_x,
+                )
+
+        # 4. Missing .logits.f32 when logits_sha256 is recorded -> MUST be rejected
+        (d / "s00000.logits.f32").unlink()
+        for rdr in (local_cache, http_cache):
+            with pytest.raises(FileNotFoundError, match="Reference logits sidecar missing"):
+                rdr.load_sample(
+                    "s00000",
+                    expected_cut_layer=24,
+                    expected_run_fingerprint="fp_a",
+                    expected_ids_sha256=hash_x,
+                )
+
+        # 5. Stripping catbin_sha256 from manifest.json while claiming producer_verified=True MUST fail validate_manifest
+        (d / "s00000.logits.f32").write_bytes(orig_logits)
+        orig_manifest_text = (d / "manifest.json").read_text(encoding="utf-8")
+        stripped = json.loads(orig_manifest_text)
+        del stripped["samples"][0]["catbin_sha256"]
+        (d / "manifest.json").write_text(json.dumps(stripped), encoding="utf-8")
+        for rdr in (BoundaryCache(d), BoundaryCache(f"http://127.0.0.1:{srv.server_address[1]}")):
+            with pytest.raises(ValueError, match="catbin_sha256 mismatch against producer.json"):
+                rdr.validate_manifest(
+                    expected_cut_layer=24,
+                    expected_run_fingerprint="fp_a",
+                    require_producer_verified=True,
+                )
+
+        # 6. Explicit legacy compatibility: manifest without catbin_sha256/logits_sha256 still loads when not producer-verified
+        legacy_dir = tmp_path / "legacy_nodigest"
+        legacy_dir.mkdir()
+        _write_catbin_with_fill(legacy_dir, "s00000", 24, ids_x, h_fill=3.0, logits_val=3.5)
+        (legacy_dir / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "format": "catpt-boundary-cache-v1",
+                    "model_name": "legacy",
+                    "cut_layer": 24,
+                    "samples": [{"id": "s00000", "file": "s00000.catbin", "format": "catbin01", "ids_sha256": hash_x}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        leg_out = BoundaryCache(legacy_dir).load_sample("s00000", expected_cut_layer=24)
+        assert torch.allclose(leg_out["h"].float(), torch.full_like(leg_out["h"].float(), 3.0))
+        assert torch.allclose(leg_out["ref_logits"], torch.full_like(leg_out["ref_logits"], 3.5))
+    finally:
+        srv.shutdown()
+        srv.server_close()
