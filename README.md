@@ -79,10 +79,10 @@ pytest -v   # runs the 11 standalone unit tests (no checkpoint required)
 
 The TensorFold Zig integration is split so serving users never need training/dump code:
 
-- **Upstream [`bertholomus/TensorFold`](https://github.com/bertholomus/TensorFold/tree/deepseek-v41-zig) (`deepseek-v41-zig` @ `fbbc9713`):**
+- **Upstream [`bertholomus/TensorFold`](https://github.com/bertholomus/TensorFold/tree/deepseek-v41-zig) (`deepseek-v41-zig` @ `fbbc97132cd004237d9887b8d3185896efaedc5c`):**
   - **Inference / serving only — [`patches/tensorfold/01-dsv41-lora-serving.patch`](patches/tensorfold/01-dsv41-lora-serving.patch):** Adds `TF_DS_LORA_OVERLAY` runtime BF16 LoRA support to `tensorfold-native` and `tf-dsv41-lanes`. Copy your adapter safetensors file to all TP ranks and point `TF_DS_LORA_OVERLAY` to it (e.g., `/lora-overlay/adapter.safetensors` inside Docker).
   - **Training boundary-cache dump — [`patches/tensorfold/02-dsv41-cat-dump.patch`](patches/tensorfold/02-dsv41-cat-dump.patch):** Stacks cleanly on top of `01` and adds `tf-dsv41-cat-dump` to generate `CATBIN01` caches and `.logits.f32` reference probes at any post-`kv_source` `index_source` layer (`24`, `28`, `32`, `36`).
-- **Mia's [`DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks) recipe — [`patches/mia/0090-dsv41-lora-serving.patch`](patches/mia/0090-dsv41-lora-serving.patch):** Drop directly into `zig/patches/`; `./start.sh restart` rebuilds & syncs the image to both Sparks automatically and forwards `TF_DS_LORA_OVERLAY` to both ranks.
+- **Mia's [`DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks) (`main` @ `c7f2b85100f0a7b099c92a4e21825e30d93c9c51`) — [`patches/mia/0090-dsv41-lora-serving.patch`](patches/mia/0090-dsv41-lora-serving.patch):** Drop directly into `zig/patches/`; `./start.sh restart` rebuilds & syncs the image to both Sparks automatically and forwards `TF_DS_LORA_OVERLAY` to both ranks.
 - **Integrated 2× GB10 cluster CLI (no patching needed):** [`soumyarupsarkar/deepseek-v4.1-flash-2X-GB10-TensorFold`](https://github.com/soumyarupsarkar/deepseek-v4.1-flash-2X-GB10-TensorFold) includes both runtime LoRA serving (`cluster start --variant keys --lora-overlay ...`) and `cluster cat-dump`.
 
 ---
