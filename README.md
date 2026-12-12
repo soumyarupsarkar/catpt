@@ -2,13 +2,13 @@
 
 **Fine-tune models your hardware can serve, even when full training doesn't fit.**
 
-> **Demonstrated on DeepSeek-V4.1-Flash-1017 (`208 GB` EXL3 → `98.7 GiB` peak per training replica).** Caching boundary activations after layer 23 and unloading the frozen trunk lets the final 16 of 40 layers fit on a single 128 GB NVIDIA DGX Spark (`88.6 GiB` resident / `98.7 GiB` peak at `T = 1536`). Trained with [Penance](https://github.com/soumyarupsarkar/penance)'s offline DPO + NLL + KL objective across 2× DGX Sparks (RoCE DDP, `59 MB` BF16 LoRA), AgentDojo compromises on the [`Keys`](https://huggingface.co/drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated) checkpoint dropped from **`884` to `36` across `1,898` attacks** with benign task success unchanged at **`93/97`** (`95.9%`) and `0.0%` overt refusal — see the [DeepSeek-V4.1 case study](docs/CASE_STUDY_DEEPSEEK.md).
-
 **Cached-Activation Tail (CAT) post-training** builds on embedding recycling (intermediate feature caching) to decouple large-model inference from gradient-based optimization. Intermediate activations and any requisite boundary state are harvested from a frozen model trunk using an inference-optimized runtime. The trunk is subsequently unloaded, and only the model's tail is materialized in a differentiable runtime for fine-tuning, removing the need for end-to-end differentiability or simultaneous residency of the full model.
 
-Its LoRA-based instantiation — **CAT-LoRA** — attaches trainable low-rank BF16 adapters to the materialized tail's attention projections while keeping quantized MoE experts compressed in place and decoding them on the fly, then exports a compact safetensors adapter directly back into the serving runtime.
-
 ![Cached-Activation Tail (CAT-LoRA) vs. Full & Suffix-Only LoRA](assets/cat_architecture.png)
+
+**CAT-LoRA** — the LoRA-based instantiation of CAT — attaches trainable low-rank BF16 adapters to the materialized tail's attention projections while keeping quantized MoE experts compressed in place and decoding them on the fly, then exports a compact safetensors adapter directly back into the serving runtime.
+
+> **Demonstrated on DeepSeek-V4.1-Flash-1017 (`208 GB` EXL3 → `98.7 GiB` peak per training replica).** Caching boundary activations after layer 23 and unloading the frozen trunk lets the final 16 of 40 layers fit on a single 128 GB NVIDIA DGX Spark (`88.6 GiB` resident / `98.7 GiB` peak at `T = 1536`). Trained with [Penance](https://github.com/soumyarupsarkar/penance)'s offline DPO + NLL + KL objective across 2× DGX Sparks (RoCE DDP, `59 MB` BF16 LoRA), AgentDojo compromises on the [`Keys`](https://huggingface.co/drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated) checkpoint dropped from **`884` to `36` across `1,898` attacks** with benign task success unchanged at **`93/97`** (`95.9%`) and `0.0%` overt refusal — see the [DeepSeek-V4.1 case study](docs/CASE_STUDY_DEEPSEEK.md).
 
 ---
 
