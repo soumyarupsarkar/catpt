@@ -1,5 +1,5 @@
 diff --git a/zig/src/families/dsv41/cublas.zig b/zig/src/families/dsv41/cublas.zig
-index 04113725..9807980a 100644
+index 0411372..9807980 100644
 --- a/zig/src/families/dsv41/cublas.zig
 +++ b/zig/src/families/dsv41/cublas.zig
 @@ -73,6 +73,28 @@ pub const Blas = struct {
@@ -32,49 +32,49 @@ index 04113725..9807980a 100644
      /// it (column-major C^T = W x^T: transa T, transb N, m = n, n = rows, lda = ldb = k, ldc = n, alpha 1, beta 0).
      pub fn xwT(b: *const Blas, x: u64, w: u64, out: u64, rows: usize, k: usize, n: usize) Error!void {
 diff --git a/zig/src/families/dsv41/dsv41.zig b/zig/src/families/dsv41/dsv41.zig
-index 17e85d9d..ff6d2cf7 100644
+index 27c9fb2..fb2d82f 100644
 --- a/zig/src/families/dsv41/dsv41.zig
 +++ b/zig/src/families/dsv41/dsv41.zig
-@@ -4,6 +4,7 @@ pub const Config = @import("config.zig").Config;
+@@ -3,6 +3,7 @@
+ pub const Config = @import("config.zig").Config;
  pub const native = @import("native.zig");
  pub const rank_cache = @import("rank_cache.zig");
- pub const weight_overlay = @import("weight_overlay.zig");
 +pub const lora_overlay = @import("lora_overlay.zig");
  pub const plan = @import("plan.zig");
  pub const engram = @import("engram.zig");
  pub const picture = @import("picture.zig");
-@@ -57,6 +58,7 @@ test {
+@@ -66,6 +67,7 @@ test {
+     refAll(@import("config.zig"));
      refAll(native);
      refAll(rank_cache);
-     refAll(weight_overlay);
 +    refAll(lora_overlay);
      refAll(plan);
      refAll(engram);
      refAll(checkpoint);
 diff --git a/zig/src/families/dsv41/lanes_main.zig b/zig/src/families/dsv41/lanes_main.zig
-index 84d6ec14..8804871e 100644
+index a6ec0ae..a9df88e 100644
 --- a/zig/src/families/dsv41/lanes_main.zig
 +++ b/zig/src/families/dsv41/lanes_main.zig
-@@ -52,6 +52,7 @@ pub fn main(init: std.process.Init) !u8 {
+@@ -107,6 +107,7 @@ pub fn main(init: std.process.Init) !u8 {
+     var o: dsv41.model.Options = .{
          .model_dir = args[1],
          .cache_dir = args[2],
-         .weight_overlay_dir = if (std.c.getenv("TF_DS_WEIGHT_OVERLAY")) |v| std.mem.span(v) else null,
 +        .lora_overlay_path = if (std.c.getenv("TF_DS_LORA_OVERLAY")) |v| std.mem.span(v) else null,
          .rank = try std.fmt.parseInt(u32, args[3], 10),
          .world = try std.fmt.parseInt(u32, args[4], 10),
          .master = try dsv41.link.parseIp(args[5]),
-@@ -134,7 +135,7 @@ pub fn main(init: std.process.Init) !u8 {
+@@ -218,7 +219,7 @@ pub fn main(init: std.process.Init) !u8 {
      const t0 = std.Io.Timestamp.now(io, .awake);
      const m = try dsv41.model.Model.open(gpa, io, &ctx, o);
      defer m.close();
--    try w.print("{{\"rank\": {d}, \"loaded_s\": {d:.1}, \"pool\": {d}, \"drafts\": {}, \"arena_used\": {d}, \"arena_reserved\": {d}, \"weight_overlay_entries\": {d}, \"weight_bytes\": {d}}}\n", .{ o.rank, seconds(t0, io), o.pool, m.drafting(), m.arena.used, m.arena.reserved, m.weight_overlay_entries, m.w.bytes });
-+    try w.print("{{\"rank\": {d}, \"loaded_s\": {d:.1}, \"pool\": {d}, \"drafts\": {}, \"arena_used\": {d}, \"arena_reserved\": {d}, \"weight_overlay_entries\": {d}, \"lora_overlay_pairs\": {d}, \"weight_bytes\": {d}}}\n", .{ o.rank, seconds(t0, io), o.pool, m.drafting(), m.arena.used, m.arena.reserved, m.weight_overlay_entries, m.lora_overlay_pairs, m.w.bytes });
+-    try w.print("{{\"rank\": {d}, \"loaded_s\": {d:.1}, \"pool\": {d}, \"drafts\": {}, \"arena_used\": {d}, \"arena_reserved\": {d}}}\n", .{ o.rank, seconds(t0, io), o.pool, m.drafting(), m.arena.used, m.arena.reserved });
++    try w.print("{{\"rank\": {d}, \"loaded_s\": {d:.1}, \"pool\": {d}, \"drafts\": {}, \"arena_used\": {d}, \"arena_reserved\": {d}, \"lora_overlay_pairs\": {d}}}\n", .{ o.rank, seconds(t0, io), o.pool, m.drafting(), m.arena.used, m.arena.reserved, m.lora_overlay_pairs });
      try w.flush();
  
      if (o.rank != 0) {
 diff --git a/zig/src/families/dsv41/lora_overlay.zig b/zig/src/families/dsv41/lora_overlay.zig
 new file mode 100644
-index 00000000..cd48a14c
+index 0000000..cd48a14
 --- /dev/null
 +++ b/zig/src/families/dsv41/lora_overlay.zig
 @@ -0,0 +1,396 @@
@@ -475,55 +475,46 @@ index 00000000..cd48a14c
 +    try std.testing.expectEqualSlices(u16, &.{ 12, 13, 22, 23 }, &c1_u16);
 +}
 diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
-index 120816c0..f2e2f844 100644
+index aa68d3d..9c1ed71 100644
 --- a/zig/src/families/dsv41/model.zig
 +++ b/zig/src/families/dsv41/model.zig
-@@ -10,6 +10,7 @@ const cuda = @import("cuda");
+@@ -9,6 +9,7 @@ const std = @import("std");
+ const cuda = @import("cuda");
  const Config = @import("config.zig").Config;
  const rank_cache = @import("rank_cache.zig");
- const weight_overlay = @import("weight_overlay.zig");
 +const lora_overlay = @import("lora_overlay.zig");
  const weights = @import("weights.zig");
  const prompt = @import("prompt.zig");
- const prompt2d = @import("prompt2d.zig");
-@@ -44,6 +45,7 @@ pub const Options = struct {
+ const engram_lead = @import("engram_lead.zig");
+@@ -46,6 +47,7 @@ pub const ring_bytes = 4456448;
+ pub const Options = struct {
      model_dir: []const u8, // config.json
      cache_dir: []const u8, // the lane's per-rank weight file (TF_DS_RANK_CACHE)
-     weight_overlay_dir: ?[]const u8 = null, // optional 1017 Keys prepared replacements; stock cache stays immutable
 +    lora_overlay_path: ?[]const u8 = null, // optional runtime BF16 CAT-LoRA safetensors overlay (TF_DS_LORA_OVERLAY)
      kit_dir: []const u8, // a gate dir's layout: aot/, cubins/, rope-{plain,compressed}-{cos,sin}.f32, engram.json
      aot_dir: ?[]const u8 = null, // the recorded Triton set (aot.json and its cubins; null: kit_dir/aot)
      rank: u32,
-@@ -87,6 +89,8 @@ pub const Model = struct {
+@@ -98,6 +100,8 @@ pub const Model = struct {
+     cache_file: std.Io.File,
      ix: rank_cache.Index,
      w: weights.Weights,
-     weight_overlay_entries: u64,
 +    lora: ?lora_overlay.Lora = null,
 +    lora_overlay_pairs: u64 = 0,
      fan: prompt2d.Fan,
      comm: comm_mod.Comm,
      rdma_mod: ?cuda.Module = null, // the RDMA kernels (TP2's ring or world 4's rings)
-@@ -177,6 +181,8 @@ pub const Model = struct {
-         if (m.pool_cap == 0 or m.context_cap == 0 or m.context_cap > m.pool_cap) return error.BadPool;
-         m.fill_slot = 0;
-         m.fill_base = 0;
-+        m.fill_seq = &.{};
-+        m.ahead = null;
-         m.prof = false;
-         m.timer = null;
-         m.ptimer = null;
-@@ -196,6 +202,8 @@ pub const Model = struct {
-         m.pgraphs = null;
+@@ -221,6 +225,8 @@ pub const Model = struct {
          m.two = null;
          m.rdma_rings = null;
+         m.kvs = null;
 +        m.lora = null;
 +        m.lora_overlay_pairs = 0;
          const d = ctx.d;
          m.cfg = try Config.read(a, io, o.model_dir);
          const c = &m.cfg;
-@@ -228,6 +236,13 @@ pub const Model = struct {
-         m.w = try weights.load(gpa, d, .{ .cache = source }, c.*, sp, o.drafts);
-         m.weight_overlay_entries = if (overlay != null) weight_overlay.entry_count else 0;
+@@ -244,6 +250,13 @@ pub const Model = struct {
+         const sp = try prompt2d.split(o.rank, o.world);
+         m.w = try weights.load(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, o.drafts);
          errdefer m.w.deinit();
 +        if (o.lora_overlay_path) |lpath| {
 +            if (lpath.len > 0) {
@@ -535,16 +526,16 @@ index 120816c0..f2e2f844 100644
          if (o.drafts and m.w.dspark == null) return error.NoDrafter;
  
          // the ranks' link and NCCL (rank 0 takes the connections its ports have waiting; rank 1 connects)
-@@ -305,7 +320,7 @@ pub const Model = struct {
+@@ -340,7 +353,7 @@ pub const Model = struct {
                  m.two.?.rings = &m.rdma_rings.?;
              }
          }
 -        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream }, .blas = undefined, .comm = &m.comm, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .two = if (m.two) |*t| t else null };
 +        m.eng = .{ .d = d, .s = m.stream, .t = .{ .set = &m.set, .stream = m.stream }, .blas = undefined, .comm = &m.comm, .pf = &m.pf, .lin = &m.lg, .ex = &m.exk, .ops = &m.ops, .exact = &m.ex, .c = c, .w = &m.w, .world = sp.world, .plain = rope, .compressed = rope_c, .ring = m.ring, .lora = if (m.lora) |*lr| lr else null, .two = if (m.two) |*t| t else null };
          m.eng.round_rows = o.round_rows;
-         if (std.c.getenv("TF_DS_FP8_WOA")) |v| {
-             const setting = std.mem.span(v);
-@@ -421,6 +436,7 @@ pub const Model = struct {
+         m.eng.window_rows = m.window_rows;
+         m.eng.gemm_rows = m.gemm_rows;
+@@ -568,6 +581,7 @@ pub const Model = struct {
          if (m.rdma_mod) |*x| x.unload();
          m.comm.deinit();
          m.fan.close();
@@ -553,34 +544,32 @@ index 120816c0..f2e2f844 100644
          m.cache_file.close(m.io);
          m.ix.deinit();
 diff --git a/zig/src/families/dsv41/native.zig b/zig/src/families/dsv41/native.zig
-index 70de3ac5..c707be7d 100644
+index 51644e4..a068be3 100644
 --- a/zig/src/families/dsv41/native.zig
 +++ b/zig/src/families/dsv41/native.zig
-@@ -120,7 +120,13 @@ pub fn weightBytes(io: std.Io, dir: []const u8) u64 {
+@@ -182,7 +182,11 @@ pub fn weightBytes(io: std.Io, dir: []const u8) u64 {
      const world = std.fmt.parseInt(u32, getenv("TF_TP_WORLD") orelse "2", 10) catch return 0;
      const name = rank_cache.find(fba.allocator(), io, d, 0, world) catch return 0;
      const st = d.statFile(io, name, .{}) catch return 0;
--    return st.size + if (getenv("TF_DS_WEIGHT_OVERLAY") != null) @as(u64, @import("weight_overlay.zig").extra_bytes_per_rank) else @as(u64, 0);
+-    return st.size;
 +    const lora_bytes: u64 = if (nonEmpty(getenv("TF_DS_LORA_OVERLAY"))) |lpath| blk: {
 +        const lst = std.Io.Dir.cwd().statFile(io, lpath, .{}) catch break :blk @import("lora_overlay.zig").extra_bytes_per_rank;
 +        break :blk lst.size + (8 * 1024 * 1024);
 +    } else 0;
-+    return st.size +
-+        (if (getenv("TF_DS_WEIGHT_OVERLAY") != null) @as(u64, @import("weight_overlay.zig").extra_bytes_per_rank) else @as(u64, 0)) +
-+        lora_bytes;
++    return st.size + lora_bytes;
  }
  
  /// Loads rank 0 and links rank 1 (which must start against TF_TP_MASTER:TF_TP_PORT); the pool holds `o.context`
-@@ -138,6 +144,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+@@ -209,6 +213,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     const mo: model.Options = .{
          .model_dir = dir,
          .cache_dir = getenv("TF_DS_RANK_CACHE") orelse return error.NoRankCache,
-         .weight_overlay_dir = getenv("TF_DS_WEIGHT_OVERLAY"),
 +        .lora_overlay_path = nonEmpty(getenv("TF_DS_LORA_OVERLAY")),
          .kit_dir = getenv("TF_DS_KIT") orelse return error.NoKit,
          .aot_dir = kernels,
          .rank = 0,
 diff --git a/zig/src/families/dsv41/prompt.zig b/zig/src/families/dsv41/prompt.zig
-index c580e8ac..857eb6ff 100644
+index d77e94b..fe90be6 100644
 --- a/zig/src/families/dsv41/prompt.zig
 +++ b/zig/src/families/dsv41/prompt.zig
 @@ -34,6 +34,7 @@ const tri_index = @import("tri_index.zig");
@@ -588,18 +577,18 @@ index c580e8ac..857eb6ff 100644
  const prompt2d = @import("prompt2d.zig");
  const rdma = @import("rdma.zig");
 +const lora_overlay = @import("lora_overlay.zig");
- 
- /// The indexer's [rows, n_comp] keys a row block holds at most (model.py: rb * n_comp <= 2^26 / 4 past 16 rows).
- const key_elems: usize = 1 << 24;
-@@ -142,6 +143,7 @@ pub const Engine = struct {
-     fp8_wo_a: bool = false, // 1017 reference activation rounding, before EXL3's input rotation
+ const shard = @import("shard.zig");
+ const shard_ops = @import("shard_ops.zig");
+ const prompt_rows = @import("prompt_rows.zig");
+@@ -136,6 +137,7 @@ pub const Engine = struct {
      two: ?*const prompt2d.Two = null, // a node of the four-node 2D split (prompt2d.zig); `world` stays TP2's
      ring: ?*rdma.Ring = null, // TP2: the decode-size all-gathers over the RDMA ring (the served lane's), else NCCL
+     kv: ?*shard_ops.KvShard = null, // TF_DS_KV_SHARD: the parts, the decode mode, the fetch kernels (null: replicated)
 +    lora: ?*const lora_overlay.Lora = null, // optional runtime BF16 CAT-LoRA adapter overlay (TF_DS_LORA_OVERLAY)
  
      /// A decode-size all-gather of `count` fp32 a rank into `dst`, rank after rank: the RDMA ring when the engine has
      /// one and the slice fits a slot (whole float4s), else NCCL. The same bytes either way.
-@@ -759,8 +761,13 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
+@@ -942,8 +944,13 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
      } else {
          try grouped(e, ch, n, &.{ lay.wq_a, lay.wkv }, &.{ ch.x, ch.x }, &.{ c.hidden, c.hidden }, &.{ ch.qa, ch.y }, &.{ lay.wq_a.n, hd }, &.{ .bf16, .bf16 });
      }
@@ -613,19 +602,19 @@ index c580e8ac..857eb6ff 100644
      try tri_norm.ropeHeads(e.t, ch.q, rope.cos, rope.sin, ch.pos, rd, false, n, hl, hd);
      // the window keys: the ring's last window - 1 positions before start, then this chunk's rows
      const lo = @max(floor, start -| (c.window - 1));
-@@ -866,6 +873,7 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
+@@ -1051,6 +1058,7 @@ pub fn attention(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, l
      }
      if (e.two) |t| return t.woB(e, ch, lay); // 2D: the column partner's groups first, then this pair's columns
      try mm(e, ch, lay.wo_b, ch.u, uw, ch.pa, .fp32, c.hidden);
 +    if (e.lora) |lr| try lr.addWoB(e.blas, li, ch.u, ch.pa, n);
  }
  
- /// kv_source_update of a kv-source layer on the chunk (no earlier pending row: a chunk starting on a group boundary):
+ /// TF_DS_KV_SHARD's prompt attention (GLM 0118's sparse fetch, its final form: the chunk's history rows sent once):
 diff --git a/zig/src/families/dsv41/round.zig b/zig/src/families/dsv41/round.zig
-index 7ecc10d1..02283730 100644
+index 95c72d1..3d42f5c 100644
 --- a/zig/src/families/dsv41/round.zig
 +++ b/zig/src/families/dsv41/round.zig
-@@ -547,6 +547,10 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches,
+@@ -853,6 +853,10 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches,
          const ldxs = [_]usize{ c.hidden, c.hidden, c.hidden, c.hidden };
          try prompt.grouped(e, ch, R, ls[0..n], xs[0..n], ldxs[0..n], outs[0..n], lds[0..n], dts[0..n]);
      }
@@ -636,23 +625,24 @@ index 7ecc10d1..02283730 100644
      try rd.mark(e, .a_in);
      // the indexer's top-k takes every entry it scans (short contexts): its selection needs no scores
      const has_idx = ratio != 0 and lay.idx_wq_b != null;
-@@ -559,6 +563,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches,
-         var rot: [2]tri_norm.Rot = undefined;
+@@ -866,6 +870,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches,
          var calls: [2]exl3_linear.Call = undefined;
-         var n: usize = 0;
+         var n: usize = 0; // every call: the EXL3 ones and a mixed pack's plain indexer wq_b
+         var ne: usize = 0; // the EXL3 calls: their rotated-row slots in rd.xhq
 +        const has_wqb_lora = if (e.lora) |lr| lr.hasWqB(li) else false;
          const qls = [_]?weights.Linear{ lay.wq_b, if (need_iq) lay.idx_wq_b else null };
          const outs = [_]u64{ rd.q, rd.iq };
-         for (qls) |ol| {
-@@ -566,11 +571,15 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches,
-             const xh = rd.xhq + n * R * c.q_lora * 2;
-             rot[n] = .{ .suh = l.suh, .h = xh };
-             calls[n] = .{ .layer = l, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = xh, .y = outs[n], .ldy = @intCast(l.n), .y_dtype = .bf16, .counters = 0 };
--            if (n == 0) calls[n].rope = .{ .cos = rope.cos, .sin = rope.sin, .pos = pos, .hd = @intCast(hd), .rd = @intCast(rd_dim) };
-+            if (n == 0 and !has_wqb_lora) calls[n].rope = .{ .cos = rope.cos, .sin = rope.sin, .pos = pos, .hd = @intCast(hd), .rd = @intCast(rd_dim) };
+         for (qls, 0..) |ol, i| {
+@@ -879,12 +884,16 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches,
+             const xh = rd.xhq + ne * R * c.q_lora * 2;
+             rot[ne] = .{ .suh = l.suh, .h = xh };
+             calls[n] = .{ .layer = l, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = xh, .y = outs[i], .ldy = @intCast(l.n), .y_dtype = .bf16, .counters = 0 };
+-            if (ne == 0) calls[n].rope = .{ .cos = rope.cos, .sin = rope.sin, .pos = pos, .hd = @intCast(hd), .rd = @intCast(rd_dim) };
++            if (i == 0 and !has_wqb_lora) calls[n].rope = .{ .cos = rope.cos, .sin = rope.sin, .pos = pos, .hd = @intCast(hd), .rd = @intCast(rd_dim) };
+             ne += 1;
              n += 1;
          }
-         try tri_norm.qKvNorm(t, rd.qa, lay.wq_a.n, lay.q_norm, c.eps, rot[0..n], rd.ykv, lay.kv_norm, rope.cos, rope.sin, pos, ring, ring_rows, rd.g(.wslot), true, rd_dim, rd.qr, rd.kout, R, lay.wq_a.n, hd);
+         try tri_norm.qKvNorm(t, rd.qa, lay.wq_a.n, lay.q_norm, c.eps, rot[0..ne], rd.ykv, lay.kv_norm, rope.cos, rope.sin, pos, ring, ring_rows, rd.g(.wslot), true, rd_dim, rd.qr, rd.kout, R, lay.wq_a.n, hd);
          try prompt.groupedRotated(e, ch, R, calls[0..n]);
 +        if (has_wqb_lora) {
 +            try e.lora.?.addWqB(e.blas, li, rd.qr, rd.q, R);
@@ -661,7 +651,7 @@ index 7ecc10d1..02283730 100644
      }
      // the prefetch: this layer's wo_a and wo_b behind q's linears
      {
-@@ -732,6 +741,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches,
+@@ -1061,6 +1070,7 @@ fn attention(e: *const Engine, rd: *Round, ch: *const Chunk, cs: *const Caches,
      try rd.mark(e, .a_x);
      var cb_call = [_]exl3_linear.Call{.{ .layer = lay.wo_b, .x = 0, .ldx = 0, .x_dtype = .bf16, .xh = rd.xb, .y = rd.pa, .ldy = @intCast(lay.wo_b.n), .y_dtype = .f32, .counters = 0 }};
      try prompt.groupedRotated(e, ch, R, &cb_call);

@@ -14,7 +14,7 @@ Its LoRA-based instantiation — **CAT-LoRA** — attaches trainable low-rank BF
 
 ## How CAT Works
 
-Large quantized checkpoints (such as 2.9–5 bpw EXL3 MoE models spanning 200+ GB) run efficiently in specialized inference runtimes like [TensorFold](https://github.com/bertholomus/TensorFold/tree/deepseek-v41-tp2), yet cannot fit end-to-end in PyTorch autograd on local hardware — and the inference runtimes themselves are non-differentiable.
+Large quantized checkpoints (such as 2.9–5 bpw EXL3 MoE models spanning 200+ GB) run efficiently in specialized inference runtimes like [TensorFold](https://github.com/bertholomus/TensorFold/tree/deepseek-v41-zig), yet cannot fit end-to-end in PyTorch autograd on local hardware — and the inference runtimes themselves are non-differentiable.
 
 Building on intermediate feature caching from **Embedding Recycling** ([Saad-Falcon et al., EACL Findings 2023](https://arxiv.org/abs/2207.04993)), `catpt` splits post-training into three stages so the trunk is unloaded during training:
 
@@ -58,9 +58,11 @@ catpt/
 │   ├── parity.py              # Logit parity gate (top-1, top-5 overlap, KL, cosine, rel-L2)
 │   └── models/dsv41_tail.py   # Differentiable DeepSeek-V4.1 tail + load-sorted CSR batched bmm MoE + CATLoRALinear
 ├── patches/
-│   ├── 01-tensorfold-dsv41-lora-serving.patch  # Inference/serving only (TF_DS_LORA_OVERLAY runtime BF16 LoRA)
-│   ├── 02-tensorfold-dsv41-cat-dump.patch      # Training boundary dumper (tf-dsv41-cat-dump, stacks on 01)
-│   └── build-tensorfold-overlay.sh             # Thin (~41 MB) Docker overlay builder over a pinned TensorFold image
+│   ├── tensorfold/
+│   │   ├── 01-dsv41-lora-serving.patch        # Inference/serving only for TensorFold deepseek-v41-zig
+│   │   └── 02-dsv41-cat-dump.patch            # Training boundary dumper (tf-dsv41-cat-dump, stacks on 01)
+│   └── mia/
+│       └── 0090-dsv41-lora-serving.patch      # Drop-in serving patch for Mia's zig/patches/
 ├── docs/CASE_STUDY_DEEPSEEK.md                 # Full 6-axis DeepSeek-V4.1-Flash-1017 case study
 ├── tests/test_catpt.py                         # Standalone unit tests (11 tests covering EXL3, cache, parity, MoE, LoRA)
 └── assets/                                     # Architecture diagram & case-study figures
@@ -73,14 +75,15 @@ pip install -e ".[dev]"
 pytest -v   # runs the 11 standalone unit tests (no checkpoint required)
 ```
 
-### Applying the TensorFold Patches (Serving vs. Training)
+### TensorFold Serving & Training Patches
 
-The TensorFold Zig integration is split into two cleanly layered patches against pinned TensorFold (`047942b0` / `zig/` source):
+The TensorFold Zig integration is split so serving users never need training/dump code:
 
-- **Inference / serving only — [`patches/01-tensorfold-dsv41-lora-serving.patch`](patches/01-tensorfold-dsv41-lora-serving.patch):** Adds `TF_DS_LORA_OVERLAY` runtime BF16 LoRA support to `tensorfold-native` and `tf-dsv41-lanes` (zero training/dump code; stacks directly on top of stock weights or `TF_DS_WEIGHT_OVERLAY` caches). Mount your adapter read-only at `/lora-overlay/adapter.safetensors` on both ranks and pass `-e TF_DS_LORA_OVERLAY=/lora-overlay/adapter.safetensors`.
-- **Training boundary-cache dump — [`patches/02-tensorfold-dsv41-cat-dump.patch`](patches/02-tensorfold-dsv41-cat-dump.patch):** Stacks cleanly on top of patch `01` and adds `tf-dsv41-cat-dump` to generate `CATBIN01` caches and `.logits.f32` reference probes at any post-`kv_source` `index_source` layer (`24`, `28`, `32`, `36`).
-
-Use [`patches/build-tensorfold-overlay.sh`](patches/build-tensorfold-overlay.sh) to build a thin ~41 MB Docker overlay image without modifying your pinned base image (defaults to serving-only patch `01`; pass `--with-cat-dump` to include `02`). For an integrated 2× GB10 cluster CLI (`cluster start keys --lora-overlay` and `cluster cat-dump`), see [`soumyarupsarkar/deepseek-v4.1-flash-2X-GB10-TensorFold`](https://github.com/soumyarupsarkar/deepseek-v4.1-flash-2X-GB10-TensorFold).
+- **Upstream [`bertholomus/TensorFold`](https://github.com/bertholomus/TensorFold/tree/deepseek-v41-zig) (`deepseek-v41-zig` @ `fbbc9713`):**
+  - **Inference / serving only — [`patches/tensorfold/01-dsv41-lora-serving.patch`](patches/tensorfold/01-dsv41-lora-serving.patch):** Adds `TF_DS_LORA_OVERLAY` runtime BF16 LoRA support to `tensorfold-native` and `tf-dsv41-lanes`. Copy your adapter safetensors file to all TP ranks and point `TF_DS_LORA_OVERLAY` to it (e.g., `/lora-overlay/adapter.safetensors` inside Docker).
+  - **Training boundary-cache dump — [`patches/tensorfold/02-dsv41-cat-dump.patch`](patches/tensorfold/02-dsv41-cat-dump.patch):** Stacks cleanly on top of `01` and adds `tf-dsv41-cat-dump` to generate `CATBIN01` caches and `.logits.f32` reference probes at any post-`kv_source` `index_source` layer (`24`, `28`, `32`, `36`).
+- **Mia's [`DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks) recipe — [`patches/mia/0090-dsv41-lora-serving.patch`](patches/mia/0090-dsv41-lora-serving.patch):** Drop directly into `zig/patches/`; `./start.sh restart` rebuilds & syncs the image to both Sparks automatically and forwards `TF_DS_LORA_OVERLAY` to both ranks.
+- **Integrated 2× GB10 cluster CLI (no patching needed):** [`soumyarupsarkar/deepseek-v4.1-flash-2X-GB10-TensorFold`](https://github.com/soumyarupsarkar/deepseek-v4.1-flash-2X-GB10-TensorFold) includes both runtime LoRA serving (`cluster start --variant keys --lora-overlay ...`) and `cluster cat-dump`.
 
 ---
 
@@ -88,7 +91,7 @@ Use [`patches/build-tensorfold-overlay.sh`](patches/build-tensorfold-overlay.sh)
 
 - **Embedding Recycling (Prior Art):** Jon Saad-Falcon, Amanpreet Singh, Luca Soldaini, Michael D'Arcy, Arman Cohan, and Doug Downey, [*"Embedding Recycling for Language Models"*](https://arxiv.org/abs/2207.04993), Findings of the Association for Computational Linguistics: EACL 2023.
 - **Checkpoints & Quantization:** [`deepseek-ai/DeepSeek-V4.1-Flash-1017`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017), [`Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw), [`drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated`](https://huggingface.co/drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated), and [ExLlamaV3 (EXL3)](https://github.com/turboderp-org/exllamav3).
-- **Serving & Recipes:** [TensorFold](https://github.com/ashhart/TensorFold) ([Bertholomus `deepseek-v41-tp2`](https://github.com/bertholomus/TensorFold/tree/deepseek-v41-tp2)), [`MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks), and [`soumyarupsarkar/deepseek-v4.1-flash-2X-GB10-TensorFold`](https://github.com/soumyarupsarkar/deepseek-v4.1-flash-2X-GB10-TensorFold).
+- **Serving & Recipes:** [TensorFold](https://github.com/ashhart/TensorFold) ([Bertholomus `deepseek-v41-zig`](https://github.com/bertholomus/TensorFold/tree/deepseek-v41-zig)), [`MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-1017-2x-DGX-Sparks), and [`soumyarupsarkar/deepseek-v4.1-flash-2X-GB10-TensorFold`](https://github.com/soumyarupsarkar/deepseek-v4.1-flash-2X-GB10-TensorFold).
 - **Downstream Case Study:** [Penance](https://github.com/soumyarupsarkar/penance) (`AgentDojo v1.2.1`, `SEP`, `Canary`, `HarmBench`, `JailbreakBench`, `XSTest-Safe`).
 
 ## License

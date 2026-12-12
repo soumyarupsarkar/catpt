@@ -1,12 +1,12 @@
 diff --git a/zig/build/cuda.zig b/zig/build/cuda.zig
-index faefacdf..89741c8a 100644
+index b6ffd28..3005950 100644
 --- a/zig/build/cuda.zig
 +++ b/zig/build/cuda.zig
-@@ -160,6 +160,11 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
+@@ -151,6 +151,11 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
      ds_lanes.addImport("cuda", cuda);
      ds_lanes.addImport("lanes", mods.lanes);
      b.installArtifact(b.addExecutable(.{ .name = "tf-dsv41-lanes", .root_module = ds_lanes }));
-+    // Cached-Activation Tail (CAT) trunk dumper + optional LoRA parity verifier
++    // Cached-Activation Tail (CAT) boundary-activation and probe-logit dumper for post-training
 +    const ds_cat = b.createModule(.{ .root_source_file = b.path("zig/src/families/dsv41/cat_dump_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
 +    ds_cat.addImport("dsv41", ds_check.import_table.get("dsv41").?);
 +    ds_cat.addImport("cuda", cuda);
@@ -16,10 +16,10 @@ index faefacdf..89741c8a 100644
  
 diff --git a/zig/src/families/dsv41/cat_dump_main.zig b/zig/src/families/dsv41/cat_dump_main.zig
 new file mode 100644
-index 00000000..d20bf4d9
+index 0000000..67dce4f
 --- /dev/null
 +++ b/zig/src/families/dsv41/cat_dump_main.zig
-@@ -0,0 +1,316 @@
+@@ -0,0 +1,312 @@
 +//! tf-dsv41-cat-dump MODEL_DIR CACHE_DIR RANK WORLD MASTER_IP PORT KIT_DIR
 +//!   --cut-layer L --manifest FILE [--out-dir DIR] [--pool P] [--engram DIR --token-map FILE] [--aio 0|1]
 +//!
@@ -181,7 +181,6 @@ index 00000000..d20bf4d9
 +    var o: dsv41.model.Options = .{
 +        .model_dir = args[1],
 +        .cache_dir = args[2],
-+        .weight_overlay_dir = nonEmpty(std.c.getenv("TF_DS_WEIGHT_OVERLAY")),
 +        .lora_overlay_path = nonEmpty(std.c.getenv("TF_DS_LORA_OVERLAY")),
 +        .rank = try std.fmt.parseInt(u32, args[3], 10),
 +        .world = try std.fmt.parseInt(u32, args[4], 10),
@@ -189,7 +188,6 @@ index 00000000..d20bf4d9
 +        .port = try std.fmt.parseInt(u16, args[6], 10),
 +        .kit_dir = args[7],
 +        .pool = 4096,
-+        .context = 4096,
 +        .streams = 1,
 +        .drafts = false,
 +        .graphs = false,
@@ -212,9 +210,7 @@ index 00000000..d20bf4d9
 +        } else if (std.mem.eql(u8, key, "--out-dir")) {
 +            out_dir = val;
 +        } else if (std.mem.eql(u8, key, "--pool")) {
-+            const p = try std.fmt.parseInt(usize, val, 10);
-+            o.pool = p;
-+            o.context = p;
++            o.pool = try std.fmt.parseInt(usize, val, 10);
 +        } else if (std.mem.eql(u8, key, "--engram")) {
 +            o.engram_dir = val;
 +        } else if (std.mem.eql(u8, key, "--token-map")) {
@@ -277,7 +273,7 @@ index 00000000..d20bf4d9
 +        }
 +    }
 +
-+    try w.print("{{\"rank\": {d}, \"loaded_s\": {d:.1}, \"cut_layer\": {d}, \"kv_src\": {d}, \"seqs\": {d}, \"weight_overlay_entries\": {d}, \"lora_overlay_pairs\": {d}, \"fp8_wo_a\": {}}}\n", .{ o.rank, seconds(t0, io), cut_layer, kv_src, specs.items.len, m.weight_overlay_entries, m.lora_overlay_pairs, m.eng.fp8_wo_a });
++    try w.print("{{\"rank\": {d}, \"loaded_s\": {d:.1}, \"cut_layer\": {d}, \"kv_src\": {d}, \"seqs\": {d}, \"lora_overlay_pairs\": {d}}}\n", .{ o.rank, seconds(t0, io), cut_layer, kv_src, specs.items.len, m.lora_overlay_pairs });
 +    try w.flush();
 +
 +    var scratch: std.ArrayList(u8) = .empty;
