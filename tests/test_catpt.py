@@ -1,0 +1,470 @@
+"""Standalone unit tests for catpt (Cached-Activation Tail post-training)."""
+
+from __future__ import annotations
+
+import functools
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import struct
+import threading
+
+import numpy as np
+import pytest
+import torch
+import torch.nn.functional as F
+
+from catpt.cache import BoundaryCache, CATBIN_HEADER_FMT, CATBIN_MAGIC
+from catpt.exl3 import (
+    bits_from_trellis_shape,
+    codebook_np,
+    dequant_exl3,
+    exl3_matmul_from_wq,
+    unpack_trellis,
+)
+from catpt.models.dsv41_tail import (
+    CATLoRALinear,
+    DeepSeekV41Config,
+    Exl3RoutedExperts,
+    apply_rope_tail,
+    build_compressed_rope_cs,
+    fp4_qd_nograd,
+    fp4_unpack,
+    fp8_qd_ste,
+    hc_mixes,
+    hc_post,
+    hc_pre,
+    sparse_attn_chunked,
+)
+from catpt.parity import verify_logit_parity
+
+
+def test_exl3_codebooks_and_batched_dequant():
+    torch.manual_seed(0)
+    for name in ("mul1", "mcg", "3inst"):
+        cb = codebook_np(name)
+        assert cb.shape == (65536,)
+        assert torch.isfinite(torch.from_numpy(cb.astype("float32"))).all()
+
+    for bits in (2, 2.5, 3, 5):
+        words = int(16 * bits)
+        tr = torch.randint(-32768, 32767, (2, 8, 8, words), dtype=torch.int16)
+        assert bits_from_trellis_shape(tr.shape) == float(bits)
+        wq = unpack_trellis(tr, "mul1")
+        assert wq.shape == (2, 128, 128)
+        assert wq.dtype == torch.float16
+        assert torch.equal(wq[0], unpack_trellis(tr[0], "mul1"))
+        suh = torch.ones((2, 128), dtype=torch.float16)
+        svh = torch.ones((2, 128), dtype=torch.float16)
+        w = dequant_exl3(tr, suh, svh, "mul1", out_dtype=torch.bfloat16)
+        assert w.shape == (2, 128, 128)
+        assert torch.isfinite(w.float()).all()
+
+    # Verify Hadamard-on-activations exl3_matmul_from_wq matches dequant_exl3 in forward & backward
+    tr = torch.randint(-32768, 32767, (8, 8, 48), dtype=torch.int16)
+    suh = torch.randn(128, dtype=torch.float16)
+    svh = torch.randn(128, dtype=torch.float16)
+    w_dense = dequant_exl3(tr, suh, svh, "mul1", out_dtype=torch.float32)
+    wq = unpack_trellis(tr, "mul1")
+    x1 = torch.randn(6, 128, dtype=torch.float32, requires_grad=True)
+    x2 = x1.detach().clone().requires_grad_(True)
+    y_ref = x1 @ w_dense
+    y_fast = exl3_matmul_from_wq(x2, wq, suh, svh)
+    assert torch.allclose(y_fast, y_ref, atol=5e-2, rtol=2e-2)
+    y_ref.sum().backward()
+    y_fast.sum().backward()
+    assert torch.allclose(x2.grad, x1.grad, atol=5e-2, rtol=2e-2)
+
+
+def test_boundary_cache_roundtrip(tmp_path):
+    cache = BoundaryCache(tmp_path / "bcache")
+    cache.init(cut_layer=24, model_name="deepseek-v41-keys", provenance={"variant": "keys"})
+    h = torch.randn(16, 4, 32, dtype=torch.bfloat16)
+    pre = torch.rand(16, 4, dtype=torch.float32)
+    cache.save_sample("s0", {"h": h, "pre": pre}, metadata={"len": 16})
+    loaded = cache.load_sample("s0")
+    assert torch.equal(loaded["h"], h)
+    assert torch.equal(loaded["pre"], pre)
+    assert len(cache.list_samples()) == 1
+
+
+def _write_synthetic_catbin(dump_dir, sid: str, cut_layer: int, t: int = 8):
+    hc, hidden, hd, ihd = 4, 16, 32, 32
+    ids = np.arange(10, 10 + t, dtype=np.int32)
+    h = torch.randn(t, hc, hidden, dtype=torch.bfloat16)
+    pre = torch.rand(t, hc, dtype=torch.float32)
+    cc = torch.randint(0, 255, (t, hd // 2), dtype=torch.uint8)
+    cs = torch.randint(0, 255, (t, hd // 16), dtype=torch.uint8)
+    ic = torch.randint(0, 255, (t, ihd // 2), dtype=torch.uint8)
+    is_ = torch.randint(0, 255, (t, ihd // 32), dtype=torch.uint8)
+    logits = np.linspace(-2.0, 2.0, 64, dtype=np.float32)
+
+    payload = bytearray(struct.pack(CATBIN_HEADER_FMT, CATBIN_MAGIC, cut_layer, t, hc, hidden, hd, ihd))
+    payload += ids.tobytes()
+    payload += h.view(torch.uint16).numpy().tobytes()
+    payload += pre.numpy().tobytes()
+    payload += cc.numpy().tobytes()
+    payload += cs.numpy().tobytes()
+    payload += ic.numpy().tobytes()
+    payload += is_.numpy().tobytes()
+    (dump_dir / f"{sid}.catbin").write_bytes(bytes(payload))
+    (dump_dir / f"{sid}.logits.f32").write_bytes(logits.tobytes())
+    return ids, h, pre, cc, is_, logits
+
+
+def test_catbin_roundtrip_and_http_streaming(tmp_path):
+    dump_dir = tmp_path / "catdump"
+    dump_dir.mkdir()
+    ids, h, pre, cc, is_, logits = _write_synthetic_catbin(dump_dir, "s00001", cut_layer=24)
+
+    cache = BoundaryCache(dump_dir)
+    manifest = cache.index_catbin_dir(cut_layer=24, model_name="deepseek-v41-keys")
+    assert len(manifest["samples"]) == 1
+    assert manifest["samples"][0]["has_logits"] is True
+    loaded = cache.load_sample("s00001", expected_cut_layer=24)
+    assert torch.equal(loaded["input_ids"], torch.from_numpy(ids).long())
+    assert torch.equal(loaded["h"], h)
+    assert torch.equal(loaded["pre"], pre)
+    assert torch.equal(loaded["comp_codes_20"], cc)
+    assert torch.equal(loaded["idx_scales_20"], is_)
+    assert torch.allclose(loaded["ref_logits"], torch.from_numpy(logits))
+    with pytest.raises(ValueError, match="cut_layer mismatch"):
+        cache.load_sample("s00001", expected_cut_layer=36)
+
+    # Verify read-only HTTP streaming yields identical tensors
+    class _Quiet(SimpleHTTPRequestHandler):
+        def log_message(self, *args):
+            return
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(_Quiet, directory=str(dump_dir)))
+    port = httpd.server_address[1]
+    th = threading.Thread(target=httpd.serve_forever, daemon=True)
+    th.start()
+    try:
+        http_cache = BoundaryCache(f"http://127.0.0.1:{port}")
+        assert http_cache.exists()
+        assert http_cache.read_manifest()["cut_layer"] == 24
+        hloaded = http_cache.load_sample("s00001", expected_cut_layer=24)
+        assert torch.equal(hloaded["h"], h)
+        assert torch.allclose(hloaded["ref_logits"], torch.from_numpy(logits))
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_parity_gate_and_exact_threshold():
+    ref = torch.randn(8, 256)
+    rep_ok = verify_logit_parity(ref, ref + 1e-4 * torch.randn_like(ref))
+    assert rep_ok.passed
+    assert rep_ok.top1_agreement == 1.0
+    assert rep_ok.mean_kl_ref_to_test < 1e-5
+
+    rep_bad = verify_logit_parity(ref, -ref)
+    assert not rep_bad.passed
+    assert rep_bad.top1_agreement < 0.2
+
+    # 19/20 exact 0.95 must pass min_top1_agreement=0.95 (float64 precision)
+    ref20 = torch.zeros(20, 8)
+    ref20[:, 0] = 5.0
+    tst20 = ref20.clone()
+    tst20[0, 1] = 6.0
+    rep20 = verify_logit_parity(ref20, tst20, min_top1_agreement=0.95, max_mean_kl=10.0, max_rel_l2=10.0)
+    assert rep20.top1_agreement == pytest.approx(0.95, abs=1e-12)
+    assert rep20.passed
+
+
+def test_cat_lora_linear_zero_init_and_disable_adapter():
+    state = {"enabled": True}
+    w = torch.randn(64, 32, dtype=torch.bfloat16)
+    lin = CATLoRALinear(w, adapter_state=state, lora_r=8, lora_alpha=16.0)
+    x = torch.randn(4, 64, dtype=torch.bfloat16, requires_grad=True)
+
+    y_on = lin(x)
+    state["enabled"] = False
+    y_off = lin(x)
+    assert torch.equal(y_on, y_off)
+
+    state["enabled"] = True
+    with torch.no_grad():
+        lin.lora_B.normal_(std=0.05)
+    y_mod = lin(x)
+    assert not torch.allclose(y_mod, y_off)
+    y_mod.float().sum().backward()
+    assert lin.lora_A.grad is not None and lin.lora_A.grad.abs().sum() > 0
+    assert lin.lora_B.grad is not None and lin.lora_B.grad.abs().sum() > 0
+    assert x.grad is not None and x.grad.abs().sum() > 0
+
+
+def test_dsv41_primitives_differentiable():
+    cfg = DeepSeekV41Config(hidden=64, heads=4, head_dim=32, rope_dim=16)
+    cos, sin = build_compressed_rope_cs(cfg, 32, device="cpu")
+    x = torch.randn(10, 4, 32, dtype=torch.bfloat16, requires_grad=True)
+    y = apply_rope_tail(x, cos[:10], sin[:10], 16, inverse=False)
+    z = apply_rope_tail(y, cos[:10], sin[:10], 16, inverse=True)
+    assert torch.allclose(z.float(), x.float(), atol=2e-2, rtol=2e-2)
+    z.float().sum().backward()
+    assert x.grad is not None
+
+    kv = torch.randn(6, 64, dtype=torch.bfloat16, requires_grad=True)
+    fp8_qd_ste(kv, 32).float().sum().backward()
+    assert torch.allclose(kv.grad.float(), torch.ones_like(kv.grad.float()))
+
+    h = torch.randn(12, 4, 64, dtype=torch.bfloat16, requires_grad=True)
+    fn = torch.randn(24, 4 * 64, dtype=torch.float32) * 0.02
+    pre, post, comb = hc_mixes(h, fn, torch.ones(3), torch.zeros(24), cfg)
+    hc_post(hc_pre(h, pre), h, post, comb).float().sum().backward()
+    assert h.grad is not None
+
+    q = torch.randn(10, 4, 32, dtype=torch.bfloat16, requires_grad=True)
+    keys = torch.randn(10, 32, dtype=torch.bfloat16, requires_grad=True)
+    sink = torch.zeros(4, dtype=torch.float32)
+    idx = torch.arange(10).unsqueeze(0).expand(10, 10)
+    o_full = sparse_attn_chunked(q, keys, sink, idx, 32**-0.5, q_block=10)
+    o_chunk = sparse_attn_chunked(q, keys, sink, idx, 32**-0.5, q_block=3)
+    assert torch.allclose(o_full.float(), o_chunk.float(), atol=1e-3)
+    o_chunk.float().sum().backward()
+    assert q.grad is not None and keys.grad is not None
+
+    raw = torch.randn(4, 64, dtype=torch.bfloat16)
+    assert fp4_qd_nograd(raw, block=16, e4m3_scale=True).shape == raw.shape
+    unp = fp4_unpack(torch.zeros((4, 32), dtype=torch.uint8), torch.full((4, 4), 127, dtype=torch.uint8), block=16, e4m3_scale=False)
+    assert unp.shape == (4, 64) and (unp == 0).all()
+
+
+def test_batched_exl3_routed_experts_matches_naive():
+    """Verify batched CSR+bmm Exl3RoutedExperts matches naive per-expert loop in fwd & bwd."""
+    torch.manual_seed(7)
+    n_experts, d_in, d_mid, t, top_k = 6, 128, 128, 10, 2
+
+    moe = Exl3RoutedExperts.__new__(Exl3RoutedExperts)
+    torch.nn.Module.__init__(moe)
+    moe.n_experts = n_experts
+    moe.chunk_size = 3
+    moe.codebook = "mul1"
+    moe.register_buffer("shared_w1", torch.randn(d_in, d_mid, dtype=torch.bfloat16) * 0.05, persistent=False)
+    moe.register_buffer("shared_w3", torch.randn(d_in, d_mid, dtype=torch.bfloat16) * 0.05, persistent=False)
+    moe.register_buffer("shared_w2", torch.randn(d_mid, d_in, dtype=torch.bfloat16) * 0.05, persistent=False)
+
+    moe._bucket_keys = [(2.0, 2.0, 2.0), (3.0, 3.0, 3.0)]
+    moe._expert_to_bucket = {0: (0, 0), 1: (0, 1), 2: (0, 2), 3: (1, 0), 4: (1, 1), 5: (1, 2)}
+
+    for bi, words in ((0, 32), (1, 48)):
+        for name in ("w1", "w3", "w2"):
+            moe.register_buffer(f"b{bi}_{name}_tr", torch.randint(-32768, 32767, (3, 8, 8, words), dtype=torch.int16), persistent=False)
+            moe.register_buffer(f"b{bi}_{name}_suh", torch.randn(3, 128, dtype=torch.float16) * 0.2, persistent=False)
+            moe.register_buffer(f"b{bi}_{name}_svh", torch.randn(3, 128, dtype=torch.float16) * 0.2, persistent=False)
+
+    pick = torch.tensor(
+        [[0, 3], [0, 4], [0, 5], [0, 1], [1, 3], [3, 4], [4, 5], [0, 5], [1, 4], [5, 0]],
+        dtype=torch.long,
+    )
+    x1 = torch.randn(t, d_in, dtype=torch.float32, requires_grad=True)
+    w1 = torch.softmax(torch.randn(t, top_k, dtype=torch.float32), dim=-1).detach().requires_grad_(True)
+    x2 = x1.detach().clone().requires_grad_(True)
+    w2 = w1.detach().clone().requires_grad_(True)
+
+    y_batched = moe(x1, pick, w1, swiglu_limit=10.0)
+    (y_batched * torch.linspace(0.5, 1.5, d_in)).sum().backward()
+
+    xb = x2.to(torch.bfloat16)
+    sg = (xb @ moe.shared_w1).to(torch.float32).clamp(max=10.0)
+    su = (xb @ moe.shared_w3).to(torch.float32).clamp(-10.0, 10.0)
+    y_ref = ((F.silu(sg) * su).to(torch.bfloat16) @ moe.shared_w2).to(torch.float32)
+    for eid in range(n_experts):
+        rows, slots = torch.where(pick == eid)
+        if rows.numel() == 0:
+            continue
+        bi, pos = moe._expert_to_bucket[eid]
+        wq1 = unpack_trellis(getattr(moe, f"b{bi}_w1_tr")[pos], "mul1")
+        wq3 = unpack_trellis(getattr(moe, f"b{bi}_w3_tr")[pos], "mul1")
+        wq2 = unpack_trellis(getattr(moe, f"b{bi}_w2_tr")[pos], "mul1")
+        xs = xb.index_select(0, rows)
+        g = exl3_matmul_from_wq(xs, wq1, getattr(moe, f"b{bi}_w1_suh")[pos], getattr(moe, f"b{bi}_w1_svh")[pos]).clamp(max=10.0)
+        u = exl3_matmul_from_wq(xs, wq3, getattr(moe, f"b{bi}_w3_suh")[pos], getattr(moe, f"b{bi}_w3_svh")[pos]).clamp(-10.0, 10.0)
+        contrib = exl3_matmul_from_wq(F.silu(g) * u, wq2, getattr(moe, f"b{bi}_w2_suh")[pos], getattr(moe, f"b{bi}_w2_svh")[pos])
+        y_ref = y_ref.index_add(0, rows, contrib * w2[rows, slots].unsqueeze(-1))
+    (y_ref * torch.linspace(0.5, 1.5, d_in)).sum().backward()
+
+    assert torch.allclose(y_batched, y_ref, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(x1.grad, x2.grad, atol=2e-3, rtol=1e-2)
+    assert torch.allclose(w1.grad, w2.grad, atol=1e-4, rtol=1e-4)
+
+
+def test_hadamard_cached_under_inference_mode_supports_later_autograd():
+    from catpt import exl3
+
+    exl3._HAD_TORCH_CACHE.clear()
+    with torch.inference_mode():
+        h = exl3.hadamard_128("cpu", torch.float32)
+        assert not h.is_inference()
+    x = torch.randn(4, 128, dtype=torch.float32, requires_grad=True)
+    y = exl3.hadamard_rows(x)
+    y.sum().backward()
+    assert x.grad is not None and torch.isfinite(x.grad).all()
+
+
+def test_boundary_cache_validation_and_http_samples_logits(tmp_path):
+    # Safetensors enforces expected_cut_layer and rejects unsafe sample IDs
+    cache = BoundaryCache(tmp_path / "bcache")
+    cache.init(cut_layer=24, model_name="deepseek-v41-keys")
+    cache.save_sample("s0", {"h": torch.zeros(2, 4, 8, dtype=torch.bfloat16)})
+    assert cache.load_sample("s0", expected_cut_layer=24)["h"].shape == (2, 4, 8)
+    with pytest.raises(ValueError, match="cut_layer mismatch"):
+        cache.load_sample("s0", expected_cut_layer=32)
+    for bad_id in ("", ".", "..", "a/b", "a\\b", "../x"):
+        with pytest.raises(ValueError, match="Invalid sample_id"):
+            cache.save_sample(bad_id, {"h": torch.zeros(1)})
+
+    # HTTP cache finds logits under samples/ fallback and blocks writes
+    dump_root = tmp_path / "http_root"
+    samples_dir = dump_root / "samples"
+    samples_dir.mkdir(parents=True)
+    _, h, _, _, _, logits = _write_synthetic_catbin(samples_dir, "s_nested", cut_layer=24)
+    BoundaryCache(dump_root).index_catbin_dir(cut_layer=24, model_name="deepseek-v41-keys")
+
+    class _Quiet(SimpleHTTPRequestHandler):
+        def log_message(self, *args):
+            return
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(_Quiet, directory=str(dump_root)))
+    port = httpd.server_address[1]
+    th = threading.Thread(target=httpd.serve_forever, daemon=True)
+    th.start()
+    try:
+        http_cache = BoundaryCache(f"http://127.0.0.1:{port}")
+        loaded = http_cache.load_sample("s_nested", expected_cut_layer=24)
+        assert torch.equal(loaded["h"], h)
+        assert torch.allclose(loaded["ref_logits"], torch.from_numpy(logits))
+        for fn in (
+            lambda: http_cache.write_manifest({}),
+            lambda: http_cache.save_sample("x", {"h": h}),
+            lambda: http_cache.index_catbin_dir(cut_layer=24, model_name="m"),
+        ):
+            with pytest.raises(RuntimeError, match="read-only HTTP"):
+                fn()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_lora_load_export_strict_shapes_scale_and_serving_guard(tmp_path):
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+    from catpt.models.dsv41_tail import DeepSeekV41Tail
+
+    state = {"enabled": True}
+    tail = DeepSeekV41Tail.__new__(DeepSeekV41Tail)
+    torch.nn.Module.__init__(tail)
+    tail.cut_layer = 24
+    tail.lora_r = 4
+    tail.lora_alpha = 8.0
+    tail.target_projections = ("wkv",)
+    no_lora = CATLoRALinear(torch.zeros(8, 8, dtype=torch.bfloat16), adapter_state=state, lora_r=0)
+    wkv = CATLoRALinear(torch.zeros(8, 16, dtype=torch.bfloat16), adapter_state=state, lora_r=4, lora_alpha=8.0)
+
+    class _DummyLayer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layer_idx = 24
+            self.wq_a = no_lora
+            self.wq_b = no_lora
+            self.wkv = wkv
+            self.wo_b = no_lora
+            self.wo_a = torch.nn.ModuleList([])
+
+    tail.layers = torch.nn.ModuleList([_DummyLayer()])
+
+    # 1. Rank-1 tensor must NOT broadcast into rank-4 parameter; weights must remain untouched on error.
+    orig_a = wkv.lora_A.detach().clone()
+    bad_rank_path = tmp_path / "bad_rank.safetensors"
+    save_file(
+        {
+            "layers.24.attn.wkv.lora_A": torch.ones(1, 8, dtype=torch.bfloat16),
+            "layers.24.attn.wkv.lora_B": torch.ones(16, 1, dtype=torch.bfloat16),
+        },
+        str(bad_rank_path),
+        metadata={"lora_scale": "2.0"},
+    )
+    with pytest.raises(ValueError, match="shape mismatch"):
+        tail.load_lora_safetensors(bad_rank_path)
+    assert torch.equal(wkv.lora_A, orig_a)
+
+    # 2. Extra unexpected key must fail BEFORE mutating parameters.
+    extra_path = tmp_path / "extra.safetensors"
+    save_file(
+        {
+            "layers.24.attn.wkv.lora_A": torch.full((4, 8), 3.0, dtype=torch.bfloat16),
+            "layers.24.attn.wkv.lora_B": torch.full((16, 4), 2.0, dtype=torch.bfloat16),
+            "layers.24.attn.bogus.lora_A": torch.zeros(4, 8, dtype=torch.bfloat16),
+        },
+        str(extra_path),
+    )
+    with pytest.raises(ValueError, match="Unexpected LoRA tensors"):
+        tail.load_lora_safetensors(extra_path)
+    assert torch.equal(wkv.lora_A, orig_a)
+
+    # 3. Loading a custom scale updates tail.lora_alpha so re-export preserves effective scale.
+    good_path = tmp_path / "good.safetensors"
+    save_file(
+        {
+            "layers.24.attn.wkv.lora_A": torch.full((4, 8), 1.5, dtype=torch.bfloat16),
+            "layers.24.attn.wkv.lora_B": torch.full((16, 4), 0.5, dtype=torch.bfloat16),
+        },
+        str(good_path),
+        metadata={"cut_layer": "24", "lora_r": "4", "lora_alpha": "12.0", "lora_scale": "3.0"},
+    )
+    tail.load_lora_safetensors(good_path)
+    assert wkv.scale == pytest.approx(3.0)
+    assert tail.lora_alpha == pytest.approx(12.0)
+    reexport_path = tmp_path / "reexport.safetensors"
+    tail.export_lora_safetensors(reexport_path)
+    with safe_open(str(reexport_path), framework="pt", device="cpu") as f:
+        meta = f.metadata()
+    assert float(meta["lora_scale"]) == pytest.approx(3.0)
+    assert float(meta["lora_alpha"]) == pytest.approx(12.0)
+
+    # 4. Exporting wo_a.slice.* is blocked by default for TensorFold compatibility unless opted in.
+    tail.layers[0].wo_a = torch.nn.ModuleList(
+        [CATLoRALinear(torch.zeros(8, 8, dtype=torch.bfloat16), adapter_state=state, lora_r=4, lora_alpha=8.0)]
+    )
+    with pytest.raises(ValueError, match="wo_a.slice"):
+        tail.export_lora_safetensors(tmp_path / "wo_a_blocked.safetensors")
+    out = tail.export_lora_safetensors(tmp_path / "wo_a_ok.safetensors", allow_non_serving=True)
+    assert out.is_file()
+
+
+def test_exl3_mixed_codebook_buckets_and_invalid_chunk_size():
+    torch.manual_seed(11)
+    moe = Exl3RoutedExperts.__new__(Exl3RoutedExperts)
+    torch.nn.Module.__init__(moe)
+    moe.n_experts = 2
+    moe.chunk_size = 2
+    moe.codebook = "mul1"
+    moe.register_buffer("shared_w1", torch.zeros(128, 128, dtype=torch.bfloat16), persistent=False)
+    moe.register_buffer("shared_w3", torch.zeros(128, 128, dtype=torch.bfloat16), persistent=False)
+    moe.register_buffer("shared_w2", torch.zeros(128, 128, dtype=torch.bfloat16), persistent=False)
+    moe._bucket_keys = [(2.0, 2.0, 2.0, "mul1", "mcg", "3inst"), (2.0, 2.0, 2.0, "3inst", "mul1", "mcg")]
+    moe._bucket_codebooks = [("mul1", "mcg", "3inst"), ("3inst", "mul1", "mcg")]
+    moe._expert_to_bucket = {0: (0, 0), 1: (1, 0)}
+    for bi in (0, 1):
+        for name in ("w1", "w3", "w2"):
+            moe.register_buffer(f"b{bi}_{name}_tr", torch.randint(-32768, 32767, (1, 8, 8, 32), dtype=torch.int16), persistent=False)
+            moe.register_buffer(f"b{bi}_{name}_suh", torch.randn(1, 128, dtype=torch.float16) * 0.2, persistent=False)
+            moe.register_buffer(f"b{bi}_{name}_svh", torch.randn(1, 128, dtype=torch.float16) * 0.2, persistent=False)
+    x = torch.randn(2, 128, dtype=torch.float32)
+    pick = torch.tensor([[0], [1]], dtype=torch.long)
+    wts = torch.ones(2, 1, dtype=torch.float32)
+    y = moe(x, pick, wts)
+    # Reference using exact per-bucket (w1, w3, w2) codebooks
+    xb = x.to(torch.bfloat16)
+    y_ref = torch.zeros_like(y)
+    for eid, (cb1, cb3, cb2) in enumerate(moe._bucket_codebooks):
+        wq1 = unpack_trellis(getattr(moe, f"b{eid}_w1_tr")[0], cb1)
+        wq3 = unpack_trellis(getattr(moe, f"b{eid}_w3_tr")[0], cb3)
+        wq2 = unpack_trellis(getattr(moe, f"b{eid}_w2_tr")[0], cb2)
+        g = exl3_matmul_from_wq(xb[eid : eid + 1], wq1, getattr(moe, f"b{eid}_w1_suh")[0], getattr(moe, f"b{eid}_w1_svh")[0]).clamp(max=10.0)
+        u = exl3_matmul_from_wq(xb[eid : eid + 1], wq3, getattr(moe, f"b{eid}_w3_suh")[0], getattr(moe, f"b{eid}_w3_svh")[0]).clamp(-10.0, 10.0)
+        y_ref[eid : eid + 1] = exl3_matmul_from_wq(F.silu(g) * u, wq2, getattr(moe, f"b{eid}_w2_suh")[0], getattr(moe, f"b{eid}_w2_svh")[0])
+    assert torch.allclose(y, y_ref, atol=1e-4, rtol=1e-4)
+
+    moe.chunk_size = -1
+    with pytest.raises(ValueError, match="chunk_size must be positive"):
+        moe(x, pick, wts)

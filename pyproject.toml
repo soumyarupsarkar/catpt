@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "catpt"
+version = "0.1.0"
+description = "Cached-Activation Tail (CAT) post-training runtime and CAT-LoRA tail models for large quantized LLMs"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "safetensors>=0.4",
+    "torch>=2.4",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["catpt*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
