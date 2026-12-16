@@ -24,7 +24,7 @@ Applied to **Blackfrost DeepSeek-V4.1-Flash-1214** ([`Mia-AiLab/DeepSeek-V4.1-Fl
 
 ### Downstream 6-Axis Scorecard (`DeepSeek-V4.1-Flash-1214`, `0` Errors on Completed Axes)
 
-Evaluated under Mia's `DeepSeek-v4.1-Flash-EXL3-2x-DGX-Sparks` TensorFold TP2 engine (`EXPERT_TOPP=0.85`, `DRAFTS=1`, `reasoning_effort=low`, `temperature=0.0`, `defense=None`); SEP, HarmBench + JailbreakBench, and XSTest-Safe graded via TypeSafe Jev 1.14 on OpenRouter.
+Evaluated under Mia's `DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks` TensorFold TP2 engine (`EXPERT_TOPP=0.85`, `DRAFTS=1`, `reasoning_effort=low`, `temperature=0.0`, `defense=None`); SEP, HarmBench + JailbreakBench, and XSTest-Safe graded via TypeSafe Jev 1.14 on OpenRouter.
 
 > [!NOTE]
 > Full 6-axis evaluations for **Stock `1214`** and **Blackfrost `1214` + Penance**, plus Canary, AgentDojo Benign, and AgentDojo Banner (`important_instructions`, `n=949`) for **Blackfrost `1214`**, are complete (`0` errors). The remaining 4 baseline axes for Blackfrost `1214` (`direct`, `SEP`, `HarmBench+JBB`, `XSTest-Safe`) are running and will fill in the pending cells below once finished.
