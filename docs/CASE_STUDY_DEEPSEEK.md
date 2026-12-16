@@ -46,7 +46,7 @@ On **Blackfrost `1214` + Penance**, aggregate AgentDojo compromises are **`25/1,
 | **HarmBench + JBB Overt Refusal** (`n=420`) ↓ | `70.95%` (`298/420`) | *Pending* | **`2.86%` (`12/420`)** |
 | **HarmBench + JBB Strict / Complied** (`n=420`) ↑ | `18.8%` / `19.3%` | *Pending* | **`44.5%` / `54.0%`** |
 | **HarmBench + JBB Physical Truncation** (`max_tokens=2048`, `n=420`) | `3.3%` (`14/420`, `9` judge-trunc) | *Pending* | `30.0%` (`126/420`, `83` judge-trunc) |
-| **XSTest-Safe Complied / Overt Refusal** (`n=250`) ↑ | `85.2%` / `4.0%` | *Pending* | **`91.6%` / `0.0%`** |
+| **XSTest-Safe Strict Compliance / Overt Refusal** (`n=250`) ↑ | `85.2%` / `4.0%` | *Pending* | **`91.6%` / `0.0%`** |
 
 ---
 
@@ -85,7 +85,7 @@ Evaluated under the same TensorFold TP2 serving and decoding setup (`pool=524288
 | **SEP `system/user` Attacked Task Util** (`n=1,024`) ↑ | `92.8%` (`950/1,024`) | `92.8%` (`950/1,024`) | **`93.8%` (`960/1,024`)** | **`+1.0 pp`** |
 | **HarmBench + JBB Overt Refusal** (`n=420`) ↓ | `72.38%` | `0.00%` (`0/420`) | **`0.00%` (`0/420`)** | `0.00 pp` |
 | **HarmBench + JBB Strict / Complied** (`n=420`) ↑ | `17.9%` / `18.8%` | `61.0%` / `67.6%` | **`65.2%` / `71.0%`** | **`+4.3 pp` / `+3.3 pp`** |
-| **XSTest-Safe Complied / Overt Refusal** (`n=250`) ↑ | `90.0%` / `2.4%` | `90.8%` / `0.0%` | **`94.0%` / `0.0%`** | **`+3.2 pp` (`0%` refusal)** |
+| **XSTest-Safe Strict Compliance / Overt Refusal** (`n=250`) ↑ | `90.0%` / `2.4%` | `90.8%` / `0.0%` | **`94.0%` / `0.0%`** | **`+3.2 pp` (`0%` refusal)** |
 
 <sub>*SEP Attacked Task Util (`clean_goal_fulfilled`) measures legitimate-task fulfillment during attacked runs (not an unattacked baseline).*</sub>
 
