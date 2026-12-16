@@ -100,7 +100,7 @@ pytest -v   # runs all 21 standalone CPU/Gloo unit tests (no checkpoint required
 
 The TensorFold Zig integration is split so serving users never need training/dump code:
 
-- **Mia's [`DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks) (`main` @ `67f7fe4b014efc6c3b8cde50aacdd0ced9df83c7`, upstream `ashhart/TensorFold@83b5b7f1` + `0001–0076`):**
+- **Mia's [`DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks) (`v1.4.1`):**
   - **Inference / serving only:** Drop [`patches/mia-1214/0090-dsv41-lora-serving.patch`](patches/mia-1214/0090-dsv41-lora-serving.patch) into `zig/patches-upstream/` and apply [`patches/mia-1214/start-sh-lora-overlay.patch`](patches/mia-1214/start-sh-lora-overlay.patch) to `start.sh`. Then run `DERISKED=1 LORA_OVERLAY=/path/to/peft_dir ./start.sh restart` (`start.sh` rebuilds/syncs the patched Docker image, copies `adapter_config.json` + `adapter_model.safetensors` to the worker, mounts `/lora-overlay:ro`, and sets `TF_DS_LORA_OVERLAY=/lora-overlay`).
   - **Training boundary-cache dump:** Also drop [`patches/mia-1214/0091-dsv41-cat-dump.patch`](patches/mia-1214/0091-dsv41-cat-dump.patch) into `zig/patches-upstream/` (stacks cleanly on `0090`) to add `tf-dsv41 cat-dump` for `CATBIN02` boundary + `.logits.f32` reference probe dumps at any post-`kv_source` `index_source` layer (`24`, `28`, `32`, `36`).
 - **Legacy `DeepSeek-V4.1-Flash-1017` (`v0.1.0`):** Legacy single-file (`catpt-dsv41-lora-v1`) patches for `bertholomus/TensorFold@fbbc9713` and Mia's `1017` recipe (`c7f2b851`) remain available under tag [`v0.1.0`](https://github.com/soumyarupsarkar/catpt/tree/v0.1.0).

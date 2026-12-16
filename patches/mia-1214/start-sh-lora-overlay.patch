@@ -1,8 +1,8 @@
 diff --git a/start.sh b/start.sh
-index 29e179d..e6be670 100755
+index a55f03b..63919d8 100755
 --- a/start.sh
 +++ b/start.sh
-@@ -64,10 +64,25 @@ running_worker() { [[ "$(worker "$1" docker inspect -f '{{.State.Running}}' "$CO
+@@ -69,10 +69,25 @@ running_worker() { [[ "$(worker "$1" docker inspect -f '{{.State.Running}}' "$CO
  exists_here()    { docker inspect "$CONTAINER_NAME" >/dev/null 2>&1; }
  exists_worker()  { worker "$1" docker inspect "$CONTAINER_NAME" >/dev/null 2>&1; }
  
@@ -28,9 +28,9 @@ index 29e179d..e6be670 100755
    log "$CONTAINER_NAME is already running on both Sparks (port $PORT). Use ./start.sh restart or ./stop.sh."
    exit 0
  fi
-@@ -202,6 +217,69 @@ if (( ! DRY )); then
+@@ -308,6 +323,69 @@ if [[ "$SPARK_ATTIC" != 0 ]]; then
+   unset _ahost _ares _astatus _amib _asize _aver
  fi
- ENGINE_ENV+=("TF_RANK_SECRET_FILE=/run/secrets/rank-secret")
  
 +LORA_MOUNT_LOCAL=()
 +LORA_MOUNT_WORKER=""
@@ -98,7 +98,7 @@ index 29e179d..e6be670 100755
  step 3 "Launch: container $CONTAINER_NAME, rank 1 on $(worker_host 1), then rank 0 here"
  
  if [[ "${VISION:-1}" == 1 ]]; then
-@@ -260,6 +338,7 @@ remote="mkdir -p $WORKER_PREPARED_DIR $WORKER_SESSIONS_DIR $WORKER_RUNTIME_CACHE
+@@ -379,6 +457,7 @@ remote="mkdir -p $WORKER_PREPARED_DIR $WORKER_SESSIONS_DIR $WORKER_RUNTIME_CACHE
      -v $WORKER_ENGRAM_DIR:/engram:ro \
      -v $WORKER_ASSETS_DIR:/assets:ro \
      -v $WORKER_RANK_SECRET_FILE:/run/secrets/rank-secret:ro \
@@ -106,7 +106,7 @@ index 29e179d..e6be670 100755
      -v $WORKER_PREPARED_DIR:/prepared \
      -v $WORKER_SESSIONS_DIR:/sessions \
      -v $WORKER_RUNTIME_CACHE_DIR:/cache \
-@@ -279,6 +358,7 @@ here=(docker run -d --name "$CONTAINER_NAME" $RUN_ARGS $SECCOMP_ARG_LOCAL
+@@ -399,6 +478,7 @@ here=(docker run -d --name "$CONTAINER_NAME" $RUN_ARGS $SECCOMP_ARG_LOCAL
        -v "$HEAD_ENGRAM_DIR:/engram:ro"
        -v "$ASSETS_DIR:/assets:ro"
        -v "$RANK_SECRET_FILE:/run/secrets/rank-secret:ro"
@@ -114,7 +114,7 @@ index 29e179d..e6be670 100755
        -v "$PREPARED_DIR:/prepared"
        -v "$SESSIONS_DIR:/sessions"
        -v "$RUNTIME_CACHE_DIR:/cache")
-@@ -322,6 +402,7 @@ if smoke=$(curl -s --max-time 300 "${AUTH[@]}" "$URL/v1/chat/completions" -H 'Co
+@@ -453,6 +533,7 @@ if smoke=$(curl -s --max-time 300 "${AUTH[@]}" "$URL/v1/chat/completions" -H 'Co
               -d "{\"model\": \"$SERVED_NAME\", \"max_tokens\": 16, \"temperature\": 0, \"chat_template_kwargs\": {\"enable_thinking\": false}, \"messages\": [{\"role\": \"user\", \"content\": \"What is 17 * 23? Reply with the number only.\"}]}" |
             python3 -c 'import json,sys; r = json.load(sys.stdin); c = r["choices"][0]["message"].get("content") or ""; assert c.strip(); print(repr(c.strip()[:40]) + ",", r["usage"]["completion_tokens"], "tokens")' 2>/dev/null); then
    log "OK: $smoke"

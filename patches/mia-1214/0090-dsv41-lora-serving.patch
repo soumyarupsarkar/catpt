@@ -1,7 +1,7 @@
-From 25c97936ecfc4bf9791fe365a5647457373dc132 Mon Sep 17 00:00:00 2001
-From: catpt <catpt@local>
-Date: Tue, 15 Dec 2026 02:05:34 -0800
-Subject: [PATCH] Patch 1: dsv41 CAT-LoRA serving overlay (TF_DS_LORA_OVERLAY)
+From f4db9e1c06f8182fa3e69b609555aa35b072caac Mon Sep 17 00:00:00 2001
+From: Soumyarup Sarkar <soumyarupsarkar@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 13:52:36 -0800
+Subject: [PATCH] dsv41: add runtime BF16 PEFT LoRA overlay serving (0090)
 
 ---
  zig/src/families/deepseek_v41/block.zig       |  35 +
@@ -12,8 +12,8 @@ Subject: [PATCH] Patch 1: dsv41 CAT-LoRA serving overlay (TF_DS_LORA_OVERLAY)
  zig/src/families/deepseek_v41/cuda_test.zig   |   1 +
  .../families/deepseek_v41/kernels_replay.zig  |  20 +
  .../families/deepseek_v41/lora_overlay.zig    | 597 ++++++++++++++++++
- zig/src/families/deepseek_v41/plain_blas.zig  |  79 ++-
- 9 files changed, 853 insertions(+), 18 deletions(-)
+ zig/src/families/deepseek_v41/plain_blas.zig  |  34 +-
+ 9 files changed, 809 insertions(+), 17 deletions(-)
  create mode 100644 zig/src/families/deepseek_v41/lora_overlay.zig
 
 diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
@@ -146,10 +146,10 @@ index 616086c6..14252d0b 100644
      }
  }
 diff --git a/zig/src/families/deepseek_v41/block_prefill_attn.zig b/zig/src/families/deepseek_v41/block_prefill_attn.zig
-index 5bb990eb..c393cbf9 100644
+index d6731fcc..8f082bb6 100644
 --- a/zig/src/families/deepseek_v41/block_prefill_attn.zig
 +++ b/zig/src/families/deepseek_v41/block_prefill_attn.zig
-@@ -182,7 +182,9 @@ pub fn attention(s: *Seg, L: u32) !void {
+@@ -185,7 +185,9 @@ pub fn attention(s: *Seg, L: u32) !void {
      const qa = try e.buf("L.qa", .{}, .bf16, &.{ n, e.cfg.q_lora });
      const kva = try e.buf("L.kva", .{}, .bf16, &.{ n, hd });
      try s.proj(try e.fmt("L{d}.attn.wq_a", .{L}), .lanes, x, D, e.cfg.q_lora, qa);
@@ -159,7 +159,7 @@ index 5bb990eb..c393cbf9 100644
      const cproj: Arg = if (own_kv) try s.compProj(L) else undefined;
      const qn = try e.buf("L.qn", .{}, .bf16, &.{ n, e.cfg.q_lora });
      const kv = try e.buf("L.kv", .{}, .bf16, &.{ n, hd });
-@@ -199,6 +201,7 @@ pub fn attention(s: *Seg, L: u32) !void {
+@@ -202,6 +204,7 @@ pub fn attention(s: *Seg, L: u32) !void {
      });
      const q = try e.buf("L.q", .{}, .bf16, &.{ n, H * hd });
      try s.proj(try e.fmt("L{d}.attn.wq_b", .{L}), .lanes, qn, e.cfg.q_lora, H * hd, q);
@@ -167,7 +167,7 @@ index 5bb990eb..c393cbf9 100644
      const qi = try e.buf("L.qi", .{}, .bf16, &.{ n, IH * ID });
      if (indexer) try s.proj(try e.fmt("L{d}.attn.ix_wq_b", .{L}), .lanes, qn, e.cfg.q_lora, IH * ID, qi);
      if (s.short) try e.prefetchO(L);
-@@ -245,7 +248,10 @@ pub fn attention(s: *Seg, L: u32) !void {
+@@ -248,7 +251,10 @@ pub fn attention(s: *Seg, L: u32) !void {
              zg.offset = g * ol * 2;
              try s.matmul(try e.fmt("L{d}.attn.wo_a.{d}", .{ L, g }), .lanes, try e.view(o.t.role, .bf16, &.{ n, gk }, &.{ gk, 1 }, g * n * gk * 2), gk, ol, zg);
          }
@@ -179,7 +179,7 @@ index 5bb990eb..c393cbf9 100644
      }
      // TF_DSV41_PF_OVERLAP: wo_a / wo_b a row piece at a time (row-independent), each partial sent behind the next
      const part = try e.buf("L.part", .{}, .bf16, &.{ n, D });
-@@ -263,7 +269,10 @@ pub fn attention(s: *Seg, L: u32) !void {
+@@ -266,7 +272,10 @@ pub fn attention(s: *Seg, L: u32) !void {
              zg.offset = g * ol * 2 + r[0] * groups * ol * 2;
              try s.matmul(try e.fmt("L{d}.attn.wo_a.{d}", .{ L, g }), .lanes, try e.view(o.t.role, .bf16, &.{ m, gk }, &.{ gk, 1 }, (g * n + r[0]) * gk * 2), gk, ol, zg);
          }
@@ -264,10 +264,10 @@ index 4cf2d000..82fbc8a3 100644
 +    try t.expectEqual(@as(usize, 4), pf_count);
 +}
 diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
-index ad33b1a9..d02412f4 100644
+index 6813558b..536bb777 100644
 --- a/zig/src/families/deepseek_v41/cuda_model.zig
 +++ b/zig/src/families/deepseek_v41/cuda_model.zig
-@@ -316,6 +316,37 @@ pub const Model = struct {
+@@ -326,6 +326,37 @@ pub const Model = struct {
              }
          }.of;
          if (cache) |c| std.log.info("dsv41 load: weights {d:.0} ms ({d:.0} ms images, {d:.0} ms upload + digest), {d:.1} GiB; prepared {s}: {d} read ({d:.1} GiB in {d:.0} ms), {d} built, {d} written ({d:.0} ms)", .{ ms(std.Io.Clock.awake.now(io).toNanoseconds() - t_load), ms(t_build), ms(t_upload), @as(f64, @floatFromInt(m.weights.bytes)) / (1 << 30), c.root, c.stats.hits, @as(f64, @floatFromInt(c.stats.read_bytes)) / (1 << 30), ms(c.stats.read_ns), c.stats.misses, c.stats.written, ms(c.stats.write_ns) }) else std.log.info("dsv41 load: weights {d:.0} ms ({d:.0} ms images from the pack, {d:.0} ms upload + digest), {d:.1} GiB; TF_DSV41_PREPARED unset", .{ ms(std.Io.Clock.awake.now(io).toNanoseconds() - t_load), ms(t_build), ms(t_upload), @as(f64, @floatFromInt(m.weights.bytes)) / (1 << 30) });
@@ -305,7 +305,7 @@ index ad33b1a9..d02412f4 100644
          tr.step("weights", cuda.usage(false));
          m.aot = try cuda.aot.Set.load(gpa, io, &m.driver, m.ctx.device, try std.fs.path.join(a, &.{ assets, asset_names.aot }));
          try @import("aot_trace.zig").attach(gpa, io, &m.aot, @import("aot_trace.zig").pathFromEnv());
-@@ -333,7 +364,7 @@ pub const Model = struct {
+@@ -343,7 +374,7 @@ pub const Model = struct {
          }
          // TF_DSV41_R1=1, or the eight separate R1 knobs (the knob reader's r1)
          const r1 = try @import("serve_knobs.zig").r1(&@import("serve_knobs.zig").env);
@@ -961,94 +961,20 @@ index 00000000..b75664ca
 +    try std.testing.expectEqualSlices(u16, &.{ 12, 13, 22, 23 }, &c1_u16);
 +}
 diff --git a/zig/src/families/deepseek_v41/plain_blas.zig b/zig/src/families/deepseek_v41/plain_blas.zig
-index 93b366e6..0305b173 100644
+index 646de351..ac612fda 100644
 --- a/zig/src/families/deepseek_v41/plain_blas.zig
 +++ b/zig/src/families/deepseek_v41/plain_blas.zig
-@@ -6,8 +6,9 @@ const cuda = @import("cuda");
+@@ -6,7 +6,7 @@ const cuda = @import("cuda");
  const lt_mod = cuda.cublaslt;
  
  pub const PlainBlas = struct {
 -    const capacity = 256;
 +    const capacity = 512;
+     const max_streams = 4;
      const workspace_bytes: usize = 8 * 1024 * 1024;
-+    const max_stream_workspaces: usize = 4;
  
-     const Key = struct {
-         m: u64,
-@@ -23,9 +24,20 @@ pub const PlainBlas = struct {
-         gemm: lt_mod.Gemm,
-     };
+@@ -99,19 +99,41 @@ pub const PlainBlas = struct {
  
-+    const StreamHandle = @FieldType(cuda.Stream, "handle");
-+
-+    const StreamWorkspace = struct {
-+        handle: StreamHandle = null,
-+        bound: bool = false,
-+        buf: cuda.DeviceBuffer = undefined,
-+        allocated: bool = false,
-+    };
-+
-+    d: *const cuda.Driver,
-     lt: lt_mod.Library,
-     handle: lt_mod.Handle,
-     ws: cuda.DeviceBuffer,
-+    extra_ws: [max_stream_workspaces]StreamWorkspace = @splat(.{}),
-     entries: [capacity]Entry = undefined,
-     len: usize = 0,
-     next_evict: usize = 0,
-@@ -33,12 +45,27 @@ pub const PlainBlas = struct {
-     pub fn init(d: *const cuda.Driver) !*PlainBlas {
-         const pb = try std.heap.page_allocator.create(PlainBlas);
-         errdefer std.heap.page_allocator.destroy(pb);
-+        pb.d = d;
-         pb.lt = try lt_mod.Library.open();
-         errdefer pb.lt.close();
-         pb.handle = try lt_mod.createHandle(&pb.lt);
-         errdefer _ = pb.lt.api.cublasLtDestroy(pb.handle);
-         pb.ws = try cuda.DeviceBuffer.alloc(d, workspace_bytes);
-         errdefer pb.ws.free();
-+        pb.extra_ws = @splat(.{});
-+        // Pre-allocate all stream workspaces upfront so CUDA graph capture never allocates inside a stream.
-+        pb.extra_ws[0] = .{ .handle = null, .buf = pb.ws, .allocated = true };
-+        var n_extra_alloc: usize = 1;
-+        errdefer {
-+            for (pb.extra_ws[1..n_extra_alloc]) |*sw| sw.buf.free();
-+        }
-+        while (n_extra_alloc < max_stream_workspaces) : (n_extra_alloc += 1) {
-+            pb.extra_ws[n_extra_alloc] = .{
-+                .handle = null,
-+                .buf = try cuda.DeviceBuffer.alloc(d, workspace_bytes),
-+                .allocated = true,
-+            };
-+        }
-         pb.len = 0;
-         pb.next_evict = 0;
-         // Tiny warmup on scratch inside ws so cuBLASLt initializes its context before any graph capture.
-@@ -66,26 +93,64 @@ pub const PlainBlas = struct {
- 
-     pub fn deinit(pb: *PlainBlas) void {
-         for (pb.entries[0..pb.len]) |*e| e.gemm.deinit();
-+        for (pb.extra_ws[1..]) |*sw| if (sw.allocated) sw.buf.free();
-         pb.ws.free();
-         _ = pb.lt.api.cublasLtDestroy(pb.handle);
-         pb.lt.close();
-         std.heap.page_allocator.destroy(pb);
-     }
- 
-+    fn workspaceFor(pb: *PlainBlas, stream: cuda.Stream) !cuda.DeviceBuffer {
-+        for (&pb.extra_ws) |*sw| {
-+            if (sw.allocated and sw.bound and sw.handle == stream.handle) return sw.buf;
-+        }
-+        for (&pb.extra_ws) |*sw| {
-+            if (sw.allocated and !sw.bound) {
-+                sw.handle = stream.handle;
-+                sw.bound = true;
-+                return sw.buf;
-+            }
-+        }
-+        return error.PlainBlasWorkspaceExhausted;
-+    }
-+
      /// Row-major OUT[m, n] (stride y_rs) = X[m, k] (stride x_rs) @ W[n, k]^T (stride k), BF16 inputs, FP32 accumulate.
      pub fn run(pb: *PlainBlas, stream: cuda.Stream, x: u64, w: u64, out: u64, m: u64, n: u64, k: u64, x_rs: u64, y_rs: u64) !void {
 -        return pb.runTyped(stream, x, w, out, m, n, k, x_rs, y_rs, .bf16);
@@ -1058,8 +984,9 @@ index 93b366e6..0305b173 100644
      pub fn runF32(pb: *PlainBlas, stream: cuda.Stream, x: u64, w: u64, out: u64, m: u64, n: u64, k: u64, x_rs: u64, y_rs: u64) !void {
 -        return pb.runTyped(stream, x, w, out, m, n, k, x_rs, y_rs, .f32);
 +        return pb.runTyped(stream, x, w, out, m, n, k, x_rs, y_rs, .f32, 1.0, 0.0);
-+    }
-+
+     }
+ 
+-    fn runTyped(pb: *PlainBlas, stream: cuda.Stream, x: u64, w: u64, out: u64, m: u64, n: u64, k: u64, x_rs: u64, y_rs: u64, out_dt: lt_mod.DataType) !void {
 +    /// CAT-LoRA additive residual in BF16 with FP32 accumulate:
 +    /// OUT[m, n] += scale * ((X[m, k] @ A[r, k]^T) @ B[n, r]^T) using scratch TMP[m, r].
 +    pub fn runLoraAdd(
@@ -1080,33 +1007,23 @@ index 93b366e6..0305b173 100644
 +    ) !void {
 +        try pb.runTyped(stream, x, a, tmp, m, r, k, x_rs, r, .bf16, 1.0, 0.0);
 +        try pb.runTyped(stream, tmp, b, out, m, n, r, r, y_rs, .bf16, scale, 1.0);
-     }
- 
--    fn runTyped(pb: *PlainBlas, stream: cuda.Stream, x: u64, w: u64, out: u64, m: u64, n: u64, k: u64, x_rs: u64, y_rs: u64, out_dt: lt_mod.DataType) !void {
++    }
++
 +    fn runTyped(pb: *PlainBlas, stream: cuda.Stream, x: u64, w: u64, out: u64, m: u64, n: u64, k: u64, x_rs: u64, y_rs: u64, out_dt: lt_mod.DataType, alpha: f32, beta: f32) !void {
-+        const ws = try pb.workspaceFor(stream);
+         const ws = try pb.workspaceFor(stream);
          const key: Key = .{ .m = m, .n = n, .k = k, .x_rs = x_rs, .y_rs = y_rs, .out_dt = out_dt };
          for (pb.entries[0..pb.len]) |*e| {
              if (std.meta.eql(e.key, key)) {
--                return e.gemm.run(1.0, w, x, 0.0, out, pb.ws.ptr, pb.ws.len, stream.handle);
+-                return e.gemm.run(1.0, w, x, 0.0, out, ws.ptr, ws.len, stream.handle);
 +                return e.gemm.run(alpha, w, x, beta, out, ws.ptr, ws.len, stream.handle);
              }
          }
          const gemm = try lt_mod.Gemm.init(&pb.lt, pb.handle, .{
-@@ -100,7 +165,7 @@ pub const PlainBlas = struct {
-             .lda = k,
-             .ldb = x_rs,
-             .ldc = y_rs,
--        }, pb.ws.len);
-+        }, ws.len);
-         const slot = if (pb.len < capacity) blk: {
-             const idx = pb.len;
-             pb.len += 1;
-@@ -112,6 +177,6 @@ pub const PlainBlas = struct {
+@@ -138,6 +160,6 @@ pub const PlainBlas = struct {
              break :blk idx;
          };
          pb.entries[slot] = .{ .key = key, .gemm = gemm };
--        return pb.entries[slot].gemm.run(1.0, w, x, 0.0, out, pb.ws.ptr, pb.ws.len, stream.handle);
+-        return pb.entries[slot].gemm.run(1.0, w, x, 0.0, out, ws.ptr, ws.len, stream.handle);
 +        return pb.entries[slot].gemm.run(alpha, w, x, beta, out, ws.ptr, ws.len, stream.handle);
      }
  };

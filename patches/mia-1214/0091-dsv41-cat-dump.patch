@@ -1,8 +1,7 @@
-From fa12f4ba3bf94b1fa9816e5503399c3bba6a2628 Mon Sep 17 00:00:00 2001
-From: catpt <catpt@local>
-Date: Tue, 15 Dec 2026 02:07:54 -0800
-Subject: [PATCH] Patch 2: dsv41 CATBIN02 boundary and probe-logit dumper
- (tf-dsv41 cat-dump)
+From 02df22b7f4e8de663c45aa19d272e0bb9af21825 Mon Sep 17 00:00:00 2001
+From: Soumyarup Sarkar <soumyarupsarkar@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 13:53:07 -0800
+Subject: [PATCH] dsv41: add tf-dsv41 cat-dump CATBIN02 boundary dumper (0091)
 
 ---
  zig/src/families/deepseek_v41/block.zig       |   2 +
@@ -612,7 +611,7 @@ index 00000000..f7c69db7
 +    try std.testing.expectEqual(@as(u64, 32 * 4 * 5120 * 2), bp.sizes.get("w.cat.h").?);
 +}
 diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
-index d02412f4..6827fa11 100644
+index 536bb777..6723029a 100644
 --- a/zig/src/families/deepseek_v41/cuda_model.zig
 +++ b/zig/src/families/deepseek_v41/cuda_model.zig
 @@ -59,6 +59,8 @@ pub const Options = struct {
@@ -624,16 +623,16 @@ index d02412f4..6827fa11 100644
  };
  
  pub const frontStageEnv = cuda_stage.frontStageEnv;
-@@ -232,7 +234,7 @@ pub const Model = struct {
-         defer load_cache.deinit();
-         try @import("session_protocol.zig").preflight(&m.session.plan);
+@@ -242,7 +244,7 @@ pub const Model = struct {
+         if (vision.images and !cuda_stage.isStaged(o))
+             try @import("image_opts.zig").admitPrefill(o.own_prefill);
          var so = try sg.optionsFromEnv();
 -        if (o.stage_rank != null) so.enabled = false;
 +        if (o.stage_rank != null or o.cat_cut_layer != null) so.enabled = false;
          // rank 0's --prompt-cache-gib (or variable) on every rank: one resident limit, the same evictions
          so.resident_bytes = try @import("session_budget.zig").agree(&m.session.plan, so.resident_bytes, o.prompt_cache_gib);
          m.cfg = try Config.readBound(gpa, io, pack_dir, o.bound, false);
-@@ -364,7 +366,7 @@ pub const Model = struct {
+@@ -374,7 +376,7 @@ pub const Model = struct {
          }
          // TF_DSV41_R1=1, or the eight separate R1 knobs (the knob reader's r1)
          const r1 = try @import("serve_knobs.zig").r1(&@import("serve_knobs.zig").env);
@@ -642,7 +641,7 @@ index d02412f4..6827fa11 100644
          try @import("engine_hooks.zig").open(&m.f); // the forward's later-layer hooks and prefill state
          cuda_stage.configureForward(&m.f, backbone, o);
          // the rope tables cover the limit + a prefill segment (the assets' rope.bin)
-@@ -373,9 +375,32 @@ pub const Model = struct {
+@@ -383,9 +385,32 @@ pub const Model = struct {
              m.f.opts.rope_rows = c + 2048;
          }
          try @import("serve_knobs_apply.zig").apply(&m.f, a, io, m.tcfg.rank);
@@ -723,10 +722,10 @@ index 6fa30b62..e574cce0 100644
      const x = c.args;
      const eql = std.mem.eql;
 diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
-index a4cd67e0..bba89aaf 100644
+index f10ad304..de8597a1 100644
 --- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
 +++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
-@@ -70,31 +70,34 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+@@ -75,31 +75,34 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
      f.opts.l2pf_engram_late = try @import("sys").environment.read(bool, "TF_DSV41_L2PF_ENGRAM_LATE", true);
      f.opts.pfd = try pfDense(a, io, &env);
      // TF_DSV41_PF_4K: the forward's own options keep 2,048-row segments; 4,096-row ones use the prefill workspace
