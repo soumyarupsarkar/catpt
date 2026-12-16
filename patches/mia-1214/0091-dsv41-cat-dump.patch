@@ -1,0 +1,798 @@
+From fa12f4ba3bf94b1fa9816e5503399c3bba6a2628 Mon Sep 17 00:00:00 2001
+From: catpt <catpt@local>
+Date: Tue, 15 Dec 2026 02:07:54 -0800
+Subject: [PATCH] Patch 2: dsv41 CATBIN02 boundary and probe-logit dumper
+ (tf-dsv41 cat-dump)
+
+---
+ zig/src/families/deepseek_v41/block.zig       |   2 +
+ .../families/deepseek_v41/block_prefill.zig   |   8 +
+ .../families/deepseek_v41/cat_dump_cli.zig    | 556 ++++++++++++++++++
+ zig/src/families/deepseek_v41/cuda_model.zig  |  33 +-
+ zig/src/families/deepseek_v41/cuda_test.zig   |   1 +
+ zig/src/families/deepseek_v41/forward.zig     |   7 +
+ .../deepseek_v41/forward_prefill_glue.zig     |   4 +
+ .../deepseek_v41/serve_knobs_apply.zig        |  19 +-
+ zig/src/families/deepseek_v41/tool_main.zig   |   6 +
+ 9 files changed, 624 insertions(+), 12 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/cat_dump_cli.zig
+
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index e60098dc..6370a01b 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -144,6 +144,8 @@ pub const Options = struct {
+     rows: bool = false,
+     /// TF_DS_LORA_OVERLAY: optional runtime BF16 CAT-LoRA adapter presence bitmask (null: no LoRA)
+     lora: ?@import("lora_overlay.zig").Spec = null,
++    /// `tf-dsv41 cat-dump`: emit post-MoE boundary snapshot + `glue.cat_boundary` right before `cat_cut_layer`
++    cat_cut_layer: ?u32 = null,
+ 
+     /// TF_DSV41_MHC_DEFER_AT(_ROWS): a program of `rows` rows issues its deferred launches at the next exchange.
+     pub fn holdsDeferred(o: Options, rows: i64) bool {
+diff --git a/zig/src/families/deepseek_v41/block_prefill.zig b/zig/src/families/deepseek_v41/block_prefill.zig
+index e4c1cbd5..75c0c5b3 100644
+--- a/zig/src/families/deepseek_v41/block_prefill.zig
++++ b/zig/src/families/deepseek_v41/block_prefill.zig
+@@ -356,6 +356,14 @@ pub const Seg = struct {
+             if (s.short and i + 1 < layers.len and !(e.o.l2pf_engram_late and e.cfg.isEngram(layers[i + 1]))) try e.prefetchX(layers[i + 1]);
+             if (!s.sent_moe) try e.glue("exchange", &.{ try e.buf("L.moe16", .{}, .bf16, &.{ n, D }), try s.recv("moe") });
+             s.sent_moe = false;
++            if (e.o.cat_cut_layer) |cut| {
++                if (L + 1 == cut) {
++                    const y = try e.buf("w.cat.h", .{}, .bf16, &.{ n, 4 * D });
++                    try s.postOnly(y);
++                    const prev = try Seg.coefs(e, e.coef);
++                    try e.glue("cat_boundary", &.{ y, prev[0], .{ .i = cut } });
++                }
++            }
+             if (e.o.trace) {
+                 const y = try e.buf("w.trace", .{}, .bf16, &.{ n, 4 * D });
+                 try s.postOnly(y);
+diff --git a/zig/src/families/deepseek_v41/cat_dump_cli.zig b/zig/src/families/deepseek_v41/cat_dump_cli.zig
+new file mode 100644
+index 00000000..f7c69db7
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/cat_dump_cli.zig
+@@ -0,0 +1,556 @@
++//! `tf-dsv41 cat-dump PACK ASSETS --cut-layer L --manifest FILE [--out-dir DIR]`
++//!
++//! Cached-Activation Tail (CAT) trunk activation & probe-logit dumper for DeepSeek-V4.1-Flash (TP1/2/4).
++//! All ranks execute each manifest sequence (1..2048 tokens, full prefill, start=0) in lockstep through
++//! layers 0..L-1 (applying Engram on layers 1 & 14 and populating layer 20's compressed fp8_bf16 KV
++//! & FP8 index keys), emit an out-of-place post-MoE boundary snapshot into `w.cat.h`, and on rank 0 write:
++//!   - `{out_dir}/{id}.catbin` (when `dump_boundary` is true, format `CATBIN02`):
++//!       32-byte header: magic "CATBIN02" + 6x u32 (cut_layer, seq_len, hc, hidden, head_dim, index_dim)
++//!       followed by contiguous little-endian payloads:
++//!         1. ids            i32  [T]
++//!         2. h              bf16 [T, hc, hidden]
++//!         3. pre            f32  [T, hc]
++//!         4. comp_v_20      u8   [T, 576]   (448 e4m3 NoPE + 64 bf16 RoPE per row)
++//!         5. comp_s_20      u8   [T, 8]     (7 UE8M0 tile scales + 1 zero pad per row)
++//!         6. idx_k_fp8_20   u8   [T, 132]   (128 e4m3 + 1 fp32 scale per row)
++//!   - `{out_dir}/{id}.logits.f32` (when `dump_logits` is true):
++//!       continues layers L..39 + head (honoring `TF_DS_LORA_OVERLAY` when set for post-training parity)
++//!       and writes full-vocab last-token fp32 logits `[vocab]` on rank 0.
++const std = @import("std");
++const cuda = @import("cuda");
++const block = @import("block.zig");
++const block_prefill = @import("block_prefill.zig");
++const calls = @import("block_calls.zig");
++const config = @import("config.zig");
++const fwd = @import("forward.zig");
++const pf = @import("forward_prefill.zig");
++const pf_glue = @import("forward_prefill_glue.zig");
++const longpf = @import("longpf.zig");
++const model = @import("cuda_model.zig");
++const partition = @import("partition.zig");
++const run = @import("run.zig");
++
++const usage =
++    \\usage: tf-dsv41 cat-dump PACK ASSETS --cut-layer L --manifest FILE [--out-dir DIR] [--allow-synthetic-engram]
++    \\  Rank 0 requires --out-dir DIR; worker ranks (TF_TP_RANK > 0) omit --out-dir.
++    \\  Requires TF_DSV41_ENGRAM_DIR unless --allow-synthetic-engram is passed.
++    \\  Honors standard TP / Engram / prepared-cache / TF_DS_LORA_OVERLAY environment variables.
++    \\
++;
++
++const SeqSpec = struct {
++    id: []const u8,
++    ids: []const i32,
++    dump_boundary: bool = true,
++    dump_logits: bool = false,
++};
++
++pub fn isValidSampleId(id: []const u8) bool {
++    if (id.len == 0 or id.len > 128) return false;
++    if (std.mem.eql(u8, id, ".") or std.mem.eql(u8, id, "..")) return false;
++    if (std.mem.indexOf(u8, id, "..") != null) return false;
++    for (id) |ch| {
++        const ok = (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or
++            (ch >= '0' and ch <= '9') or ch == '_' or ch == '-' or ch == '.';
++        if (!ok) return false;
++    }
++    return true;
++}
++
++pub fn catbin02RowWidths(head_dim: usize, index_dim: usize) ![3]usize {
++    if (head_dim <= 64 or (head_dim - 64) % 64 != 0) return error.UnsupportedHeadDim;
++    const nope = head_dim - 64;
++    const n_tiles = nope / 64;
++    const v_bytes = nope + 64 * 2;
++    const s_bytes = ((n_tiles + 7) / 8) * 8;
++    const ik_bytes = index_dim + 4;
++    return .{ v_bytes, s_bytes, ik_bytes };
++}
++
++pub fn catbin02TotalBytes(
++    seq_len: usize,
++    hc: usize,
++    hidden: usize,
++    head_dim: usize,
++    index_dim: usize,
++) !usize {
++    const rw = try catbin02RowWidths(head_dim, index_dim);
++    const ids_bytes = seq_len * 4;
++    const h_bytes = seq_len * hc * hidden * 2;
++    const pre_bytes = seq_len * hc * 4;
++    return 32 + ids_bytes + h_bytes + pre_bytes + seq_len * (rw[0] + rw[1] + rw[2]);
++}
++
++fn elapsedSec(io: std.Io, start_ns: i96) f64 {
++    const dt = std.Io.Clock.awake.now(io).toNanoseconds() - start_ns;
++    return @as(f64, @floatFromInt(dt)) / 1e9;
++}
++
++const DumpCtx = struct {
++    gpa: std.mem.Allocator,
++    io: std.Io,
++    out_dir: []const u8,
++    kv_src: u32,
++    cut_layer: u32,
++    id: []const u8 = "",
++    ids: []const i32 = &.{},
++    written: bool = false,
++    scratch: *std.ArrayList(u8),
++    page_stage: []u8,
++    pt_host: []i32,
++};
++
++fn writeFileAtomic(io: std.Io, path: []const u8, data: []const u8) !void {
++    var rand: [8]u8 = undefined;
++    io.random(&rand);
++    var tmp_buf: [560]u8 = undefined;
++    const pid = std.c.getpid();
++    const tmp_path = try std.fmt.bufPrint(&tmp_buf, "{s}.{d}.{s}.tmp", .{ path, pid, std.fmt.bytesToHex(rand, .lower) });
++    const cwd = std.Io.Dir.cwd();
++    var file = try cwd.createFile(io, tmp_path, .{ .exclusive = true });
++    errdefer cwd.deleteFile(io, tmp_path) catch {};
++    {
++        defer file.close(io);
++        try file.writeStreamingAll(io, data);
++    }
++    try cwd.rename(tmp_path, cwd, path, io);
++}
++
++fn onCatBoundary(
++    ctx_ptr: *anyopaque,
++    f: *fwd.Forward,
++    r: *run.Runner,
++    h_tensor: calls.Tensor,
++    pre_tensor: calls.Tensor,
++    cut_layer: u32,
++) anyerror!void {
++    const ctx: *DumpCtx = @ptrCast(@alignCast(ctx_ptr));
++    if (cut_layer != ctx.cut_layer) return error.CutLayerMismatch;
++    const c = f.cfg;
++    const t = ctx.ids.len;
++    const rw = try catbin02RowWidths(c.head_dim, c.index_dim);
++    const v_b = rw[0];
++    const s_b = rw[1];
++    const ik_b = rw[2];
++    const ids_bytes = t * 4;
++    const h_bytes = t * @as(usize, c.hc_mult) * @as(usize, c.hidden) * 2;
++    const pre_bytes = t * @as(usize, c.hc_mult) * 4;
++    const total = try catbin02TotalBytes(t, c.hc_mult, c.hidden, c.head_dim, c.index_dim);
++
++    try ctx.scratch.resize(ctx.gpa, total);
++    const buf = ctx.scratch.items;
++
++    // 32-byte CATBIN02 header
++    @memcpy(buf[0..8], "CATBIN02");
++    std.mem.writeInt(u32, buf[8..12], cut_layer, .little);
++    std.mem.writeInt(u32, buf[12..16], @intCast(t), .little);
++    std.mem.writeInt(u32, buf[16..20], c.hc_mult, .little);
++    std.mem.writeInt(u32, buf[20..24], c.hidden, .little);
++    std.mem.writeInt(u32, buf[24..28], c.head_dim, .little);
++    std.mem.writeInt(u32, buf[28..32], c.index_dim, .little);
++
++    var off: usize = 32;
++    @memcpy(buf[off..][0..ids_bytes], std.mem.sliceAsBytes(ctx.ids));
++    off += ids_bytes;
++
++    const h_ptr = try r.tensorAddr(h_tensor);
++    const pre_ptr = try r.tensorAddr(pre_tensor);
++    const stream = r.stream.handle;
++    // Drain any in-flight async DtoH transfers before unwinding host scratch/page_stage/pt_host on error.
++    errdefer r.stream.synchronize() catch {};
++    try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(buf[off..].ptr, h_ptr, h_bytes, stream), "cuMemcpyDtoHAsync(h)");
++    off += h_bytes;
++    try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(buf[off..].ptr, pre_ptr, pre_bytes, stream), "cuMemcpyDtoHAsync(pre)");
++    off += pre_bytes;
++
++    const comp_v_off = off;
++    const comp_s_off = comp_v_off + t * v_b;
++    const ik_off = comp_s_off + t * s_b;
++    std.debug.assert(ik_off + t * ik_b == total);
++
++    var nb: [64]u8 = undefined;
++    if (f.kv) |kx| {
++        if (kx.layout.opts.split) return error.SplitKvUnsupported;
++        const page_rows: usize = @intCast(block.Pool.page);
++        const row_bytes: usize = @intCast(block.Pool.row_bytes);
++        if (v_b + s_b != row_bytes or ik_b != @as(usize, @intCast(block.Pool.ik_bytes))) return error.BadKvGeometry;
++        const n_pages = (t + page_rows - 1) / page_rows;
++        if (n_pages > ctx.pt_host.len) return error.PageTableTooSmall;
++        const pt_ptr = r.addressOf("s.kv.pt") orelse return error.MissingKvPageTable;
++        const comp_ptr = r.addressOf(try std.fmt.bufPrint(&nb, "s.kv.comp.L{d}", .{ctx.kv_src})) orelse return error.MissingKvComp;
++        const ik_ptr = r.addressOf(try std.fmt.bufPrint(&nb, "s.kv.ik.L{d}", .{ctx.kv_src})) orelse return error.MissingKvIndexKeys;
++
++        try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(ctx.pt_host.ptr, pt_ptr, n_pages * 4, stream), "cuMemcpyDtoHAsync(kv.pt)");
++        try r.stream.synchronize();
++
++        const pool_opt = f.opts.pool orelse return error.MissingKvPool;
++        const max_phys_i64 = @min(pool_opt.comp_pages, pool_opt.ik_pages);
++        if (max_phys_i64 <= 0) return error.BadKvGeometry;
++        const max_phys_pages: usize = @intCast(max_phys_i64);
++        for (0..n_pages) |p| {
++            const phys_i = ctx.pt_host[p];
++            if (phys_i < 0) return error.UnmappedKvPage;
++            const phys: usize = @intCast(phys_i);
++            if (phys >= max_phys_pages) return error.KvPageOutOfBounds;
++            const row_start = p * page_rows;
++            const rows_in_page = @min(page_rows, t - row_start);
++            const src_comp = comp_ptr + @as(u64, phys * page_rows) * row_bytes;
++            const src_ik = ik_ptr + @as(u64, phys * page_rows) * ik_b;
++            try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(ctx.page_stage.ptr, src_comp, rows_in_page * row_bytes, stream), "cuMemcpyDtoHAsync(kv.comp)");
++            try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(buf[ik_off + row_start * ik_b ..].ptr, src_ik, rows_in_page * ik_b, stream), "cuMemcpyDtoHAsync(kv.ik)");
++            try r.stream.synchronize();
++            for (0..rows_in_page) |j| {
++                const row_idx = row_start + j;
++                const rec = ctx.page_stage[j * row_bytes ..][0..row_bytes];
++                @memcpy(buf[comp_v_off + row_idx * v_b ..][0..v_b], rec[0..v_b]);
++                @memcpy(buf[comp_s_off + row_idx * s_b ..][0..s_b], rec[v_b .. v_b + s_b]);
++            }
++        }
++    } else {
++        const cv_ptr = r.addressOf(try std.fmt.bufPrint(&nb, "s.L{d}.comp.v", .{ctx.kv_src})) orelse return error.MissingKvComp;
++        const cs_ptr = r.addressOf(try std.fmt.bufPrint(&nb, "s.L{d}.comp.s", .{ctx.kv_src})) orelse return error.MissingKvComp;
++        const ik_ptr = r.addressOf(try std.fmt.bufPrint(&nb, "s.L{d}.ik", .{ctx.kv_src})) orelse return error.MissingKvIndexKeys;
++        try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(buf[comp_v_off..].ptr, cv_ptr, t * v_b, stream), "cuMemcpyDtoHAsync(comp.v)");
++        try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(buf[comp_s_off..].ptr, cs_ptr, t * s_b, stream), "cuMemcpyDtoHAsync(comp.s)");
++        try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(buf[ik_off..].ptr, ik_ptr, t * ik_b, stream), "cuMemcpyDtoHAsync(ik)");
++        try r.stream.synchronize();
++    }
++
++    var pbuf: [512]u8 = undefined;
++    const path = try std.fmt.bufPrint(&pbuf, "{s}/{s}.catbin", .{ ctx.out_dir, ctx.id });
++    try writeFileAtomic(ctx.io, path, buf);
++    ctx.written = true;
++}
++
++fn writeLogits(io: std.Io, out_dir: []const u8, id: []const u8, logits: []const f32) !void {
++    var pbuf: [512]u8 = undefined;
++    const path = try std.fmt.bufPrint(&pbuf, "{s}/{s}.logits.f32", .{ out_dir, id });
++    try writeFileAtomic(io, path, std.mem.sliceAsBytes(logits));
++}
++
++pub fn main(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8) !u8 {
++    if (args.len < 4) {
++        std.debug.print("{s}", .{usage});
++        return 2;
++    }
++    const pack = args[0];
++    const assets = args[1];
++
++    var cut_layer: u32 = 24;
++    var manifest_path: ?[]const u8 = null;
++    var out_dir: ?[]const u8 = null;
++    var allow_synthetic_engram: bool = false;
++    var ai: usize = 2;
++    while (ai < args.len) {
++        const key = args[ai];
++        if (std.mem.eql(u8, key, "--allow-synthetic-engram")) {
++            allow_synthetic_engram = true;
++            ai += 1;
++            continue;
++        }
++        if (ai + 1 >= args.len) return error.BadArgument;
++        const val = args[ai + 1];
++        if (std.mem.eql(u8, key, "--cut-layer")) {
++            cut_layer = try std.fmt.parseInt(u32, val, 10);
++        } else if (std.mem.eql(u8, key, "--manifest")) {
++            manifest_path = val;
++        } else if (std.mem.eql(u8, key, "--out-dir")) {
++            out_dir = val;
++        } else return error.BadArgument;
++        ai += 2;
++    }
++
++    if (!allow_synthetic_engram) {
++        const edir = std.mem.trim(u8, @import("sys").environment.rawText("TF_DSV41_ENGRAM_DIR") orelse "", " \t\r\n");
++        if (edir.len == 0) {
++            std.log.err("cat-dump: TF_DSV41_ENGRAM_DIR is unset (refusing synthetic Engram rows; pass --allow-synthetic-engram only for synthetic tests)", .{});
++            return error.MissingEngramDir;
++        }
++    }
++
++    const mpath = manifest_path orelse return error.MissingManifest;
++
++    var arena = std.heap.ArenaAllocator.init(gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++
++    // Parse & validate manifest JSONL up front so malformed inputs fail fast on all ranks before loading weights.
++    const mtext = try std.Io.Dir.cwd().readFileAlloc(io, mpath, a, .limited(1 << 29));
++    var manifest_sha: [32]u8 = undefined;
++    std.crypto.hash.sha2.Sha256.hash(mtext, &manifest_sha, .{});
++    var specs: std.ArrayList(SeqSpec) = .empty;
++    var seen_ids: std.StringHashMapUnmanaged(void) = .empty;
++    var lines = std.mem.tokenizeScalar(u8, mtext, '\n');
++    while (lines.next()) |raw| {
++        const line = std.mem.trim(u8, raw, " \r\t");
++        if (line.len == 0) continue;
++        const spec = try std.json.parseFromSliceLeaky(SeqSpec, a, line, .{ .ignore_unknown_fields = true });
++        if (!isValidSampleId(spec.id)) return error.BadSampleId;
++        if (spec.ids.len == 0 or spec.ids.len > 2048) return error.BadSeqLength;
++        if (!spec.dump_boundary and !spec.dump_logits) return error.EmptyDumpRequest;
++        if (seen_ids.contains(spec.id)) return error.DuplicateSampleId;
++        try seen_ids.put(a, spec.id, {});
++        try specs.append(a, spec);
++    }
++    if (specs.items.len == 0) return error.EmptyManifest;
++
++    const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
++    const m = try model.Model.open(gpa, io, pack, assets, .{
++        .drafts = false,
++        .own_prefill = true,
++        .cat_cut_layer = cut_layer,
++    });
++    defer m.close();
++
++    const rank = m.tcfg.rank;
++    const world = m.tcfg.world;
++    if (rank == 0 and out_dir == null) return error.MissingOutDir;
++
++    const c = &m.cfg;
++    if (cut_layer == 0 or cut_layer >= c.layers) return error.BadCutLayer;
++    if (!c.index_sources.contains(cut_layer)) return error.CutLayerNotIndexSource;
++    const kv_src: u32 = blk: {
++        var max_ks: u32 = 0;
++        for (c.kv_sources.items()) |ks| {
++            if (ks > max_ks) max_ks = ks;
++        }
++        if (max_ks == 0 or cut_layer <= max_ks or c.compressRatio(max_ks) != 1) return error.BadCutLayer;
++        break :blk max_ks;
++    };
++    for (specs.items) |spec| {
++        for (spec.ids) |tok| {
++            if (tok < 0 or @as(u32, @intCast(tok)) >= c.vocab) return error.BadTokenId;
++        }
++    }
++
++    // Verify all TP ranks received the exact same cut_layer, sequence count, and manifest bytes before executing.
++    if (world > 1) {
++        var local_sig: [40]u8 = undefined;
++        std.mem.writeInt(u32, local_sig[0..4], cut_layer, .little);
++        std.mem.writeInt(u32, local_sig[4..8], @intCast(specs.items.len), .little);
++        @memcpy(local_sig[8..40], &manifest_sha);
++        var send_dev = try cuda.DeviceBuffer.alloc(&m.driver, 64);
++        defer send_dev.free();
++        var recv_dev = try cuda.DeviceBuffer.alloc(&m.driver, 64 * @as(usize, world));
++        defer recv_dev.free();
++        try send_dev.upload(0, &local_sig);
++        try m.f.comm.allGather(send_dev.ptr, recv_dev.ptr, 40, .u8, m.stream.handle);
++        const gathered = try a.alloc(u8, 40 * @as(usize, world));
++        {
++            errdefer m.stream.synchronize() catch {};
++            try m.driver.check(m.driver.api.cuMemcpyDtoHAsync_v2(gathered.ptr, recv_dev.ptr, gathered.len, m.stream.handle), "cuMemcpyDtoHAsync(manifest_sig)");
++            try m.stream.synchronize();
++        }
++        for (1..world) |rk| {
++            if (!std.mem.eql(u8, gathered[0..40], gathered[rk * 40 ..][0..40])) {
++                std.log.err("cat-dump: rank {d} disagrees with rank 0 on cut_layer or manifest SHA-256", .{rk});
++                return error.RankManifestMismatch;
++            }
++        }
++    }
++
++    try pf_glue.ready(&m.f);
++
++    var out_buf: [1 << 14]u8 = undefined;
++    var out = std.Io.File.stdout().writer(io, &out_buf);
++    const w = &out.interface;
++    const lora_pairs: u64 = if (m.f.opts.lora) |sp| sp.pair_count else 0;
++    try w.print("{{\"rank\": {d}, \"loaded_s\": {d:.1}, \"cut_layer\": {d}, \"kv_src\": {d}, \"seqs\": {d}, \"lora_overlay_pairs\": {d}, \"paged_kv\": {}}}\n", .{
++        rank, elapsedSec(io, t0), cut_layer, kv_src, specs.items.len, lora_pairs, m.f.kv != null,
++    });
++    try w.flush();
++
++    // Reusable layer lists (trunk 0..cut_layer-1 and full 0..layers-1)
++    const all_layers = try a.alloc(u32, c.layers);
++    for (all_layers, 0..) |*l, i| l.* = @intCast(i);
++    const trunk_layers = all_layers[0..cut_layer];
++
++    // Reusable staging buffers for CATBIN02 & last-token FP32 logits gather
++    var scratch: std.ArrayList(u8) = .empty;
++    defer scratch.deinit(gpa);
++    const page_stage = try gpa.alloc(u8, @as(usize, @intCast(block.Pool.page)) * @as(usize, @intCast(block.Pool.row_bytes)));
++    defer gpa.free(page_stage);
++    const pt_host = try gpa.alloc(i32, 64);
++    defer gpa.free(pt_host);
++    const u32_ids_buf = try gpa.alloc(u32, 2048);
++    defer gpa.free(u32_ids_buf);
++
++    const own_vocab = try partition.share(c.vocab, rank, world);
++    const stride_vocab = (try partition.share(c.vocab, 0, world)).len;
++    var logits_recv: ?cuda.DeviceBuffer = if (world > 1) try cuda.DeviceBuffer.alloc(&m.driver, 4 * @as(usize, world) * stride_vocab) else null;
++    defer if (logits_recv) |*b| b.free();
++    var logits_send: ?cuda.DeviceBuffer = if (world > 1 and own_vocab.len < stride_vocab) try cuda.DeviceBuffer.alloc(&m.driver, 4 * stride_vocab) else null;
++    defer if (logits_send) |*b| b.free();
++    const full_logits: []f32 = if (rank == 0) try gpa.alloc(f32, c.vocab) else &.{};
++    defer if (rank == 0) gpa.free(full_logits);
++    const padded_logits: []f32 = if (rank == 0 and world > 1) try gpa.alloc(f32, @as(usize, world) * stride_vocab) else &.{};
++    defer if (rank == 0 and world > 1) gpa.free(padded_logits);
++
++    var dump_ctx: DumpCtx = .{
++        .gpa = gpa,
++        .io = io,
++        .out_dir = out_dir orelse "",
++        .kv_src = kv_src,
++        .cut_layer = cut_layer,
++        .scratch = &scratch,
++        .page_stage = page_stage,
++        .pt_host = pt_host,
++    };
++
++    const run_t0 = std.Io.Clock.awake.now(io).toNanoseconds();
++    var dumped_boundary: usize = 0;
++    var dumped_logits: usize = 0;
++    const st = pf.state(&m.f);
++
++    for (specs.items, 0..) |spec, si| {
++        const n = spec.ids.len;
++        for (spec.ids, 0..) |tok, j| u32_ids_buf[j] = @intCast(tok);
++        const u32_ids = u32_ids_buf[0..n];
++
++        // Fresh slot state + fresh KV pages (through multi-rank agreement) + zeroed ratio-2 carries.
++        m.f.slot = .{};
++        if (m.f.kv) |kx| {
++            try kx.release();
++            try pf.reserve(&m.f, n);
++        }
++        var cnb: [64]u8 = undefined;
++        for (c.kv_sources.items()) |ks| {
++            if (c.compressRatio(ks) == 2) {
++                if (m.runner.addressOf(try std.fmt.bufPrint(&cnb, "s.L{d}.carry", .{ks}))) |carry_ptr| {
++                    try m.driver.check(
++                        m.driver.api.cuMemsetD8Async(carry_ptr, 0, 2 * @as(usize, c.head_dim) * 4, m.stream.handle),
++                        "cuMemsetD8Async(carry)",
++                    );
++                }
++            }
++        }
++
++        const seq_layers = if (spec.dump_logits) all_layers else trunk_layers;
++        var sa = std.heap.ArenaAllocator.init(gpa);
++        defer sa.deinit();
++        const cs = try block_prefill.emitPrefill(sa.allocator(), c, &m.widths, m.f.opts, seq_layers, @intCast(n), 0, spec.dump_logits);
++
++        m.f.ids = u32_ids;
++        m.f.slot.pending = .{ .start = 0, .n = @intCast(n) };
++        st.layers = seq_layers;
++        st.moe = 0;
++        m.f.runner.glue = .{ .ctx = &m.f, .run = pf_glue.glueFn };
++
++        if (rank == 0 and spec.dump_boundary) {
++            dump_ctx.id = spec.id;
++            dump_ctx.ids = spec.ids;
++            dump_ctx.written = false;
++            m.f.cat_boundary = .{ .ctx = &dump_ctx, .run = onCatBoundary };
++        } else {
++            m.f.cat_boundary = null;
++        }
++        defer {
++            m.f.slot.pending = null;
++            m.f.cat_boundary = null;
++        }
++
++        try longpf.window(&st.long, gpa, &m.runner, m.f.kv, 0, cs);
++
++        if (spec.dump_boundary) {
++            if (rank == 0 and !dump_ctx.written) return error.BoundaryCallbackMissed;
++            dumped_boundary += 1;
++        }
++
++        if (spec.dump_logits) {
++            errdefer m.stream.synchronize() catch {};
++            const lg_ptr = m.runner.addressOf("w.logits") orelse return error.MissingLogitsBuffer;
++            const last_src = lg_ptr + 4 * @as(u64, n - 1) * @as(u64, own_vocab.len);
++            if (world == 1) {
++                try m.driver.check(m.driver.api.cuMemcpyDtoHAsync_v2(full_logits.ptr, last_src, 4 * @as(usize, c.vocab), m.stream.handle), "cuMemcpyDtoHAsync(logits)");
++                try m.stream.synchronize();
++                try writeLogits(io, out_dir.?, spec.id, full_logits);
++            } else {
++                const src_ptr = if (own_vocab.len < stride_vocab) blk: {
++                    const sb = logits_send.?.ptr;
++                    try m.driver.check(m.driver.api.cuMemcpyDtoDAsync_v2(sb, last_src, 4 * own_vocab.len, m.stream.handle), "cuMemcpyDtoDAsync(logits_pad)");
++                    break :blk sb;
++                } else last_src;
++                try m.f.comm.allGather(src_ptr, logits_recv.?.ptr, stride_vocab, .f32, m.stream.handle);
++                if (rank == 0) {
++                    try m.driver.check(m.driver.api.cuMemcpyDtoHAsync_v2(padded_logits.ptr, logits_recv.?.ptr, 4 * @as(usize, world) * stride_vocab, m.stream.handle), "cuMemcpyDtoHAsync(logits)");
++                    try m.stream.synchronize();
++                    for (0..world) |rk| {
++                        const part = try partition.share(c.vocab, @intCast(rk), world);
++                        @memcpy(full_logits[part.lo..][0..part.len], padded_logits[rk * stride_vocab ..][0..part.len]);
++                    }
++                    try writeLogits(io, out_dir.?, spec.id, full_logits);
++                } else {
++                    try m.stream.synchronize();
++                }
++            }
++            dumped_logits += 1;
++        } else {
++            try m.stream.synchronize();
++        }
++
++        if (rank == 0 and (spec.dump_logits or (si + 1) % 50 == 0 or si + 1 == specs.items.len)) {
++            try w.print("{{\"rank\": 0, \"done\": {d}, \"of\": {d}, \"id\": \"{s}\", \"len\": {d}, \"boundary\": {}, \"logits\": {}, \"elapsed_s\": {d:.1}}}\n", .{
++                si + 1, specs.items.len, spec.id, n, spec.dump_boundary, spec.dump_logits, elapsedSec(io, run_t0),
++            });
++            try w.flush();
++        }
++    }
++
++    try w.print("{{\"rank\": {d}, \"finished\": true, \"seqs\": {d}, \"boundaries\": {d}, \"logits\": {d}, \"total_s\": {d:.1}}}\n", .{
++        rank, specs.items.len, dumped_boundary, dumped_logits, elapsedSec(io, run_t0),
++    });
++    try w.flush();
++    return 0;
++}
++
++test "isValidSampleId accepts safe IDs and rejects traversal or empty names" {
++    try std.testing.expect(isValidSampleId("s00000"));
++    try std.testing.expect(isValidSampleId("probe-01_a.b"));
++    try std.testing.expect(!isValidSampleId(""));
++    try std.testing.expect(!isValidSampleId("."));
++    try std.testing.expect(!isValidSampleId(".."));
++    try std.testing.expect(!isValidSampleId("../escape"));
++    try std.testing.expect(!isValidSampleId("a..b"));
++    try std.testing.expect(!isValidSampleId("dir/s00000"));
++}
++
++test "catbin02TotalBytes matches exact CATBIN02 binary layout" {
++    const rw = try catbin02RowWidths(512, 128);
++    try std.testing.expectEqual(@as(usize, 576), rw[0]);
++    try std.testing.expectEqual(@as(usize, 8), rw[1]);
++    try std.testing.expectEqual(@as(usize, 132), rw[2]);
++    // 32B header + T * (4 ids + 4*5120*2 h + 4*4 pre + 576 v + 8 s + 132 ik) = 32 + T * 41696
++    try std.testing.expectEqual(@as(usize, 32 + 17 * 41696), try catbin02TotalBytes(17, 4, 5120, 512, 128));
++}
++
++test "cat_cut_layer emits w.cat.h postOnly and glue.cat_boundary at exact layer boundary" {
++    const listing = @import("widths_listing.zig");
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var widths: block.Widths = .{};
++    try listing.parseDense(a, &widths, @embedFile("fixtures/dense-k2.txt"));
++    try listing.parseExperts(a, &widths, @embedFile("fixtures/expert-k2.txt"));
++    const c: config.Config = .{};
++    var layers: [24]u32 = undefined;
++    for (&layers, 0..) |*l, i| {
++        l.* = @intCast(i);
++        try widths.gm.put(a, @intCast(i), .{ (1 << 4) | (1 << 6) | (1 << 8), (1 << 4) | (1 << 10) });
++    }
++
++    const cs = try block_prefill.emitPrefill(a, &c, &widths, .{ .world = 2, .rank = 0, .cat_cut_layer = 24 }, &layers, 32, 0, false);
++    var saw_boundary = false;
++    for (cs) |call| {
++        if (std.mem.eql(u8, call.name, "glue.cat_boundary")) {
++            try std.testing.expect(!saw_boundary);
++            try std.testing.expectEqualStrings("w.cat.h", call.args[0].arg.t.role.buf);
++            try std.testing.expectEqual(@as(i64, 24), call.args[2].arg.i);
++            saw_boundary = true;
++        }
++    }
++    try std.testing.expect(saw_boundary);
++
++    var bp: @import("buffers.zig").Plan = .{ .a = a };
++    try bp.add(cs);
++    try std.testing.expectEqual(@as(u64, 32 * 4 * 5120 * 2), bp.sizes.get("w.cat.h").?);
++}
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index d02412f4..6827fa11 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -59,6 +59,8 @@ pub const Options = struct {
+     stage_rank: ?stage.Rank = null,
+     /// TP=1 or TP=2 front stage (layers 0..31 + embedding, CED prefill + graphed decode) feeding a Metal tail
+     front_stage: bool = false,
++    /// `tf-dsv41 cat-dump`: plan boundary buffer `w.cat.h` and configure single-slot full-prefill mode
++    cat_cut_layer: ?u32 = null,
+ };
+ 
+ pub const frontStageEnv = cuda_stage.frontStageEnv;
+@@ -232,7 +234,7 @@ pub const Model = struct {
+         defer load_cache.deinit();
+         try @import("session_protocol.zig").preflight(&m.session.plan);
+         var so = try sg.optionsFromEnv();
+-        if (o.stage_rank != null) so.enabled = false;
++        if (o.stage_rank != null or o.cat_cut_layer != null) so.enabled = false;
+         // rank 0's --prompt-cache-gib (or variable) on every rank: one resident limit, the same evictions
+         so.resident_bytes = try @import("session_budget.zig").agree(&m.session.plan, so.resident_bytes, o.prompt_cache_gib);
+         m.cfg = try Config.readBound(gpa, io, pack_dir, o.bound, false);
+@@ -364,7 +366,7 @@ pub const Model = struct {
+         }
+         // TF_DSV41_R1=1, or the eight separate R1 knobs (the knob reader's r1)
+         const r1 = try @import("serve_knobs.zig").r1(&@import("serve_knobs.zig").env);
+-        m.f = fwd.Forward.init(gpa, &m.cfg, &m.widths, .{ .world = world, .rank = m.tcfg.rank, .expert_topp = topp, .r1 = r1, .taps = o.drafts, .front_stage = o.front_stage, .engram_wkv_shard = engram_wkv_shard, .lora = lora_spec }, &m.runner, comm);
++        m.f = fwd.Forward.init(gpa, &m.cfg, &m.widths, .{ .world = world, .rank = m.tcfg.rank, .expert_topp = topp, .r1 = r1, .taps = o.drafts, .front_stage = o.front_stage, .engram_wkv_shard = engram_wkv_shard, .lora = lora_spec, .cat_cut_layer = o.cat_cut_layer }, &m.runner, comm);
+         try @import("engine_hooks.zig").open(&m.f); // the forward's later-layer hooks and prefill state
+         cuda_stage.configureForward(&m.f, backbone, o);
+         // the rope tables cover the limit + a prefill segment (the assets' rope.bin)
+@@ -373,9 +375,32 @@ pub const Model = struct {
+             m.f.opts.rope_rows = c + 2048;
+         }
+         try @import("serve_knobs_apply.zig").apply(&m.f, a, io, m.tcfg.rank);
++        if (o.cat_cut_layer != null) {
++            pf.state(&m.f).mode = .full;
++            pf.state(&m.f).k4 = false;
++            m.f.opts.pf4k = false;
++            m.f.opts.pf_tbo = false;
++            m.f.opts.pf_overlap = 0;
++            m.f.opts.pf_overlap_site = false;
++            m.f.opts.prefill_rows = 2048;
++            if (m.f.opts.limit < 2048) {
++                m.f.opts.limit = 2048;
++                m.f.opts.rope_rows = 4096;
++            }
++        }
+         try @import("cuda_format.zig").checkKnobs(&m.cfg, m.f.opts, (try l2pf_mod.settings(m.f.opts)).mode != .off, try ex_stacks.enabled(), try forms_inplace.enabled());
+-        m.slots = try slots_mod.countFromEnv();
+-        const pool_opts = try kvs.optionsFromEnv(@intCast(m.f.opts.limit), world);
++        m.slots = if (o.cat_cut_layer != null) 1 else try slots_mod.countFromEnv();
++        const pool_opts: ?kvs.Options = if (o.cat_cut_layer != null) blk: {
++            const raw_tokens = (try @import("sys").environment.read(?u64, "TF_DSV41_POOL_TOKENS", null)) orelse 8192;
++            if (raw_tokens == 0) return error.BadPoolTokens;
++            const unit: u64 = 256 * @as(u64, world);
++            const padded = std.math.add(u64, raw_tokens, unit - 1) catch return error.PoolTokensOverflow;
++            break :blk kvs.Options{
++                .tokens = (padded / unit) * unit,
++                .split = false,
++                .capacity = @intCast(m.f.opts.limit),
++            };
++        } else try kvs.optionsFromEnv(@intCast(m.f.opts.limit), world);
+         // TF_CUDA_CARVEOUT=1: the pool's family tensors in the display carveout first; refused without a pool
+         m.carve = try kvs.openCarveout(gpa, &m.driver, pool_opts != null, @import("sys").environment.Process{});
+         if (pool_opts) |ko_| {
+diff --git a/zig/src/families/deepseek_v41/cuda_test.zig b/zig/src/families/deepseek_v41/cuda_test.zig
+index 111c7245..85d71d3d 100644
+--- a/zig/src/families/deepseek_v41/cuda_test.zig
++++ b/zig/src/families/deepseek_v41/cuda_test.zig
+@@ -10,6 +10,7 @@ test {
+     inline for (.{ @import("cuda_weights.zig"), @import("cuda_weights.zig").Weights, @import("forms.zig"), @import("forms_inplace.zig"), @import("ex_stacks.zig"), @import("triton_capture.zig"), @import("host_stage.zig").Stage }) |m| std.testing.refAllDecls(m);
+     _ = @import("block_test.zig");
+     _ = @import("lora_overlay.zig");
++    _ = @import("cat_dump_cli.zig");
+     _ = @import("release_dense.zig");
+     _ = @import("release_moe.zig");
+     inline for (.{ @import("block.zig").Emitter, @import("block_attn.zig"), @import("block_index.zig"), @import("block_moe.zig"), @import("block_prefetch.zig"), @import("block_wide.zig"), @import("buffers.zig") }) |m| std.testing.refAllDecls(m);
+diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
+index ed8a9682..37a9fc40 100644
+--- a/zig/src/families/deepseek_v41/forward.zig
++++ b/zig/src/families/deepseek_v41/forward.zig
+@@ -138,6 +138,13 @@ pub const Forward = struct {
+     progress: ?*@import("round_progress.zig").Progress = null,
+     grammar: ?Grammar = null, // structured output (grammar_gpu.zig): grammar masks applied to "w.logits" before a pick
+     calib_marks: std.ArrayList(u64) = .empty, // TF_DSV41_CALIB=measure: a follower's clock at each op_calib_mark
++    cat_boundary: ?CatBoundaryHook = null,
++
++    /// `tf-dsv41 cat-dump`: boundary snapshot callback fired by `glue.cat_boundary` right before `cat_cut_layer`
++    pub const CatBoundaryHook = struct {
++        ctx: *anyopaque,
++        run: *const fn (ctx: *anyopaque, f: *Forward, r: *run.Runner, h_tensor: calls.Tensor, pre_tensor: calls.Tensor, cut_layer: u32) anyerror!void,
++    };
+ 
+     pub fn init(gpa: std.mem.Allocator, cfg: *const Config, widths: *const block.Widths, opts: block.Options, runner: *run.Runner, comm: tp.collective.Collective) Forward {
+         var o = opts;
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_glue.zig b/zig/src/families/deepseek_v41/forward_prefill_glue.zig
+index 6fa30b62..e574cce0 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_glue.zig
+@@ -183,6 +183,10 @@ pub fn glueOne(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!v
+         const replay = st.mode == .replay and L >= try @import("ced.zig").decoderStart(f.cfg);
+         return @import("layer_hash_forward.zig").trace(f, r, c, if (replay) .replay else .prefill);
+     }
++    if (std.mem.eql(u8, step, "cat_boundary")) {
++        if (f.cat_boundary) |cb| return cb.run(cb.ctx, f, r, c.args[0].arg.t, c.args[1].arg.t, @intCast(c.args[2].arg.i));
++        return;
++    }
+     const k = r.kernels.others(r.stream);
+     const x = c.args;
+     const eql = std.mem.eql;
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index a4cd67e0..bba89aaf 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -70,31 +70,34 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     f.opts.l2pf_engram_late = try @import("sys").environment.read(bool, "TF_DSV41_L2PF_ENGRAM_LATE", true);
+     f.opts.pfd = try pfDense(a, io, &env);
+     // TF_DSV41_PF_4K: the forward's own options keep 2,048-row segments; 4,096-row ones use the prefill workspace
+-    const big = try pf4k(&env);
+-    if (try prefillRows(&env)) |r| if (!big) {
++    const is_cat = f.opts.cat_cut_layer != null;
++    const big = if (is_cat) false else try pf4k(&env);
++    if (is_cat) {
++        f.opts.prefill_rows = 2048;
++    } else if (try prefillRows(&env)) |r| if (!big) {
+         f.opts.prefill_rows = r;
+     };
+     if (try indexBudget(&env)) |b| f.opts.index_budget = b;
+-    pf.state(f).ahead = try prefetchAhead(&env);
++    pf.state(f).ahead = if (is_cat) false else try prefetchAhead(&env);
+     f.opts.gm_v2 = try @import("gm2pf.zig").mode(&env);
+     f.opts.mhc_pf_rows = try mhcPfRows(&env);
+-    pf.state(f).mode = try prefillMode(&env);
++    pf.state(f).mode = if (is_cat) .full else try prefillMode(&env);
+     pf.state(f).k4 = big;
+     // 4K needs x3gm v2 (v1's 4K tuning is not emitted) and replay (the workspace is released at the CED finish)
+     if (big and (f.opts.gm_v2 == .off or pf.state(f).mode != .replay)) {
+         std.log.scoped(.dsv41).err("TF_DSV41_PF_4K=1 needs TF_DSV41_GM_V2=1 (or split) and TF_DSV41_PREFILL=replay", .{});
+         return error.BadKnob;
+     }
+-    f.opts.pf_tbo = try pfTbo(&env);
++    f.opts.pf_tbo = if (is_cat) false else try pfTbo(&env);
+     f.opts.stream_rb = try streamRb(&env);
+     f.opts.index_bound = try indexBound(&env);
+     f.opts.short_idx_skip = try shortIdxSkip(&env);
+     // TF_DSV41_BRANCHES: the side stream exists before any capture
+     if (f.branches == null) f.branches = try @import("branches.zig").install(f.gpa, f, rank);
+     // TF_DSV41_PF_OVERLAP: the pieces' exchanges go on the branches' side stream (one peer: TP=2)
+-    f.opts.pf_overlap = try pfOverlap(&env);
+-    f.opts.pf_overlap_site = try pfOverlapSite(&env);
+-    f.opts.gm_gu2 = try gmGu2(&env);
++    f.opts.pf_overlap = if (is_cat) 0 else try pfOverlap(&env);
++    f.opts.pf_overlap_site = if (is_cat) false else try pfOverlapSite(&env);
++    f.opts.gm_gu2 = if (is_cat) false else try gmGu2(&env);
+     f.opts.mhc_site_rows = try mhcSiteRows(&env);
+     if (f.opts.mhc_site_rows > 0) std.log.scoped(.dsv41).info("mhc: prefill boundary sites in pieces of about {d} rows", .{f.opts.mhc_site_rows});
+     if (f.opts.gm_gu2 and f.opts.gm_v2 != .one) {
+diff --git a/zig/src/families/deepseek_v41/tool_main.zig b/zig/src/families/deepseek_v41/tool_main.zig
+index e926f37a..74623b40 100644
+--- a/zig/src/families/deepseek_v41/tool_main.zig
++++ b/zig/src/families/deepseek_v41/tool_main.zig
+@@ -42,6 +42,7 @@ const usage =
+     \\       tf-dsv41 front-serve PACK ASSETS LINK_JSON (disaggregated CUDA front stage layers 0..31 over MCDMA RoCE)
+     \\       tf-dsv41 generate PACK ASSETS TRACE (rank 0: TRACE's prompts through the served engine, ids == recorded)
+     \\       tf-dsv41 slot-drafts PACK ASSETS TRACE... (rank 0: drafts over several live slots, batched == alone == recorded)
++    \\       tf-dsv41 cat-dump PACK ASSETS --cut-layer L --manifest FILE [--out-dir DIR] (TP lockstep CATBIN02 boundary + probe logit dumper)
+     \\  PACK     the EXL3 pack (config.json, index, shards)
+     \\  CAPTURE  recipe/dsv41_triton_capture.py's output (ops.jsonl, blobs/, weights.json, aot/, meta.json)
+     \\  recipe/  the reference tools, tools/tensorfold-dsv41/ of github.com/jayleaton/deepseek-v41-tensorfold-spark
+@@ -87,6 +88,11 @@ pub fn main(init: std.process.Init) !u8 {
+             std.debug.print("FAIL tf-dsv41 follow: {t}\n", .{e});
+             return 1;
+         };
++    if (args.len >= 4 and std.mem.eql(u8, args[1], "cat-dump"))
++        return @import("cat_dump_cli.zig").main(init.gpa, init.io, args[2..]) catch |e| {
++            std.debug.print("FAIL tf-dsv41 cat-dump: {t}\n", .{e});
++            return 1;
++        };
+     if (args.len == 5 and std.mem.eql(u8, args[1], "front-serve"))
+         return @import("front_serve.zig").main(init.gpa, init.io, args[2], args[3], args[4]) catch |e| {
+             std.debug.print("FAIL tf-dsv41 front-serve: {t}\n", .{e});
+-- 
+2.43.0
+

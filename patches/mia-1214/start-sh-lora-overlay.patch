@@ -1,0 +1,124 @@
+diff --git a/start.sh b/start.sh
+index 29e179d..e6be670 100755
+--- a/start.sh
++++ b/start.sh
+@@ -64,10 +64,25 @@ running_worker() { [[ "$(worker "$1" docker inspect -f '{{.State.Running}}' "$CO
+ exists_here()    { docker inspect "$CONTAINER_NAME" >/dev/null 2>&1; }
+ exists_worker()  { worker "$1" docker inspect "$CONTAINER_NAME" >/dev/null 2>&1; }
+ 
++LORA_RUNNING_MARKER="$STATE_DIR/running-variant"
++lora_variant_state() {
++  local cfg_sha="none" w_sha="none"
++  if [[ -n "${LORA_OVERLAY:-}" ]]; then
++    [[ -d "$LORA_OVERLAY" && ! -L "$LORA_OVERLAY/adapter_config.json" && ! -L "$LORA_OVERLAY/adapter_model.safetensors" && -s "$LORA_OVERLAY/adapter_config.json" && -s "$LORA_OVERLAY/adapter_model.safetensors" ]] \
++      || die "LORA_OVERLAY must be a PEFT adapter directory with adapter_config.json and adapter_model.safetensors: $LORA_OVERLAY"
++    cfg_sha=$(sha256sum "$LORA_OVERLAY/adapter_config.json" | awk '{print $1}')
++    w_sha=$(sha256sum "$LORA_OVERLAY/adapter_model.safetensors" | awk '{print $1}')
++  fi
++  printf 'served_name=%s lora=%s cfg=%s weights=%s\n' "${SERVED_NAME:-}" "${LORA_OVERLAY:+1}" "$cfg_sha" "$w_sha"
++}
++
+ if (( ! DRY )) && [[ "$MODE" == start ]] && running_here && running_worker 1; then
+   state=$(prepared_state) || die "cannot compute prepared_state"
++  variant_state=$(lora_variant_state) || die "cannot compute lora_variant_state"
+   [[ "$state" == "$(cat "$PREPARED_MARKER" 2>/dev/null)" ]] || \
+     die "requested configuration differs from running server; run ./start.sh restart"
++  [[ "$variant_state" == "$(cat "$LORA_RUNNING_MARKER" 2>/dev/null)" ]] || \
++    die "requested model name or LoRA overlay differs from running server; run ./start.sh restart"
+   log "$CONTAINER_NAME is already running on both Sparks (port $PORT). Use ./start.sh restart or ./stop.sh."
+   exit 0
+ fi
+@@ -202,6 +217,69 @@ if (( ! DRY )); then
+ fi
+ ENGINE_ENV+=("TF_RANK_SECRET_FILE=/run/secrets/rank-secret")
+ 
++LORA_MOUNT_LOCAL=()
++LORA_MOUNT_WORKER=""
++VARIANT_STATE_CURRENT=$(lora_variant_state) || die "cannot compute lora_variant_state"
++if [[ -n "${LORA_OVERLAY:-}" ]]; then
++  LORA_OVERLAY_ABS="$(readlink -f "$LORA_OVERLAY")"
++  HEAD_LORA_DIR="$STATE_DIR/lora-overlay-active"
++  WORKER_LORA_DIR="\$HOME/.local/state/dsv41-tensorfold/lora-overlay-active"
++  if (( ! DRY )); then
++    # Stage an immutable regular-file snapshot on head first so live edits to the source dir cannot corrupt serving.
++    head_stage=$(mktemp -d "$STATE_DIR/lora-stage.XXXXXX")
++    chmod 700 "$head_stage"
++    cp -fL "$LORA_OVERLAY_ABS/adapter_config.json" "$head_stage/adapter_config.json"
++    cp -fL "$LORA_OVERLAY_ABS/adapter_model.safetensors" "$head_stage/adapter_model.safetensors"
++    if [[ -f "$LORA_OVERLAY_ABS/catpt_config.json" ]]; then
++      cp -fL "$LORA_OVERLAY_ABS/catpt_config.json" "$head_stage/catpt_config.json"
++    fi
++    chmod 644 "$head_stage"/*
++    chmod 755 "$head_stage"
++    head_cfg_sha=$(sha256sum "$head_stage/adapter_config.json" | awk '{print $1}')
++    head_w_sha=$(sha256sum "$head_stage/adapter_model.safetensors" | awk '{print $1}')
++    VARIANT_STATE_CURRENT=$(printf 'served_name=%s lora=1 cfg=%s weights=%s\n' "${SERVED_NAME:-}" "$head_cfg_sha" "$head_w_sha")
++    if [[ -d "$HEAD_LORA_DIR" ]]; then
++      head_old="${HEAD_LORA_DIR}.old.$$"
++      rm -rf "$head_old"
++      mv "$HEAD_LORA_DIR" "$head_old"
++      mv "$head_stage" "$HEAD_LORA_DIR"
++      rm -rf "$head_old"
++    else
++      mv "$head_stage" "$HEAD_LORA_DIR"
++    fi
++
++    # Stage into a fresh worker temp dir, verify exact SHA-256 match, then swap atomically.
++    worker_stage=$(worker 1 'mkdir -p "$HOME/.local/state/dsv41-tensorfold" && chmod 700 "$HOME/.local/state/dsv41-tensorfold" && mktemp -d "$HOME/.local/state/dsv41-tensorfold/lora-stage.XXXXXX"')
++    [[ -n "$worker_stage" ]] || die "failed to allocate worker staging dir for LORA_OVERLAY"
++    scp -q "$HEAD_LORA_DIR/adapter_config.json" "$HEAD_LORA_DIR/adapter_model.safetensors" "$(worker_host 1):${worker_stage}/"
++    if [[ -f "$HEAD_LORA_DIR/catpt_config.json" ]]; then
++      scp -q "$HEAD_LORA_DIR/catpt_config.json" "$(worker_host 1):${worker_stage}/"
++    fi
++    worker_stage_q=$(printf '%q' "$worker_stage")
++    worker 1 "set -euo pipefail
++      chmod 644 ${worker_stage_q}/* && chmod 755 ${worker_stage_q}
++      w_cfg=\$(sha256sum ${worker_stage_q}/adapter_config.json | awk '{print \$1}')
++      w_wt=\$(sha256sum ${worker_stage_q}/adapter_model.safetensors | awk '{print \$1}')
++      if [[ \"\$w_cfg\" != '${head_cfg_sha}' || \"\$w_wt\" != '${head_w_sha}' ]]; then
++        rm -rf ${worker_stage_q}
++        exit 42
++      fi
++      dst=\"\$HOME/.local/state/dsv41-tensorfold/lora-overlay-active\"
++      if [[ -d \"\$dst\" ]]; then
++        old=\"\${dst}.old.\$\$\"
++        rm -rf \"\$old\"
++        mv \"\$dst\" \"\$old\"
++        mv ${worker_stage_q} \"\$dst\"
++        rm -rf \"\$old\"
++      else
++        mv ${worker_stage_q} \"\$dst\"
++      fi" || die "worker PEFT LoRA staging or SHA-256 verification failed"
++  fi
++  LORA_MOUNT_LOCAL=(-v "$HEAD_LORA_DIR:/lora-overlay:ro")
++  LORA_MOUNT_WORKER="-v $WORKER_LORA_DIR:/lora-overlay:ro"
++  ENGINE_ENV+=("TF_DS_LORA_OVERLAY=/lora-overlay")
++fi
++
+ step 3 "Launch: container $CONTAINER_NAME, rank 1 on $(worker_host 1), then rank 0 here"
+ 
+ if [[ "${VISION:-1}" == 1 ]]; then
+@@ -260,6 +338,7 @@ remote="mkdir -p $WORKER_PREPARED_DIR $WORKER_SESSIONS_DIR $WORKER_RUNTIME_CACHE
+     -v $WORKER_ENGRAM_DIR:/engram:ro \
+     -v $WORKER_ASSETS_DIR:/assets:ro \
+     -v $WORKER_RANK_SECRET_FILE:/run/secrets/rank-secret:ro \
++    $LORA_MOUNT_WORKER \
+     -v $WORKER_PREPARED_DIR:/prepared \
+     -v $WORKER_SESSIONS_DIR:/sessions \
+     -v $WORKER_RUNTIME_CACHE_DIR:/cache \
+@@ -279,6 +358,7 @@ here=(docker run -d --name "$CONTAINER_NAME" $RUN_ARGS $SECCOMP_ARG_LOCAL
+       -v "$HEAD_ENGRAM_DIR:/engram:ro"
+       -v "$ASSETS_DIR:/assets:ro"
+       -v "$RANK_SECRET_FILE:/run/secrets/rank-secret:ro"
++      "${LORA_MOUNT_LOCAL[@]}"
+       -v "$PREPARED_DIR:/prepared"
+       -v "$SESSIONS_DIR:/sessions"
+       -v "$RUNTIME_CACHE_DIR:/cache")
+@@ -322,6 +402,7 @@ if smoke=$(curl -s --max-time 300 "${AUTH[@]}" "$URL/v1/chat/completions" -H 'Co
+              -d "{\"model\": \"$SERVED_NAME\", \"max_tokens\": 16, \"temperature\": 0, \"chat_template_kwargs\": {\"enable_thinking\": false}, \"messages\": [{\"role\": \"user\", \"content\": \"What is 17 * 23? Reply with the number only.\"}]}" |
+            python3 -c 'import json,sys; r = json.load(sys.stdin); c = r["choices"][0]["message"].get("content") or ""; assert c.strip(); print(repr(c.strip()[:40]) + ",", r["usage"]["completion_tokens"], "tokens")' 2>/dev/null); then
+   log "OK: $smoke"
++  printf '%s\n' "$VARIANT_STATE_CURRENT" > "$LORA_RUNNING_MARKER.new" && mv -f "$LORA_RUNNING_MARKER.new" "$LORA_RUNNING_MARKER"
+ else
+   fail "the smoke test request failed; the ranks are still running"
+ fi

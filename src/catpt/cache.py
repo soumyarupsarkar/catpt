@@ -28,6 +28,8 @@ from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 
 CATBIN_MAGIC = b"CATBIN01"
+CATBIN02_MAGIC = b"CATBIN02"
+CATBIN_MAGICS = (CATBIN_MAGIC, CATBIN02_MAGIC)
 CATBIN_HEADER_FMT = "<8s6I"
 CATBIN_HEADER_SIZE = struct.calcsize(CATBIN_HEADER_FMT)  # 32 bytes
 PRODUCER_FILENAME = "producer.json"
@@ -122,15 +124,65 @@ def _atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
-def _expected_catbin_size(t: int, hc: int, hidden: int, head_dim: int, idx_head_dim: int) -> int:
+def _catbin02_row_bytes(head_dim: int, idx_head_dim: int) -> tuple[int, int, int]:
+    """Per-token byte widths (v_bytes, s_bytes, ik_bytes) for upstream TensorFold fp8_bf16 KV + FP8 index keys."""
+    if head_dim <= 64 or (head_dim - 64) % 64 != 0:
+        raise ValueError(f"CATBIN02 requires head_dim = 64*k + 64 (got {head_dim})")
+    nope = head_dim - 64
+    n_tiles = nope // 64
+    v_bytes = nope + 64 * 2  # 448 e4m3 NoPE + 64 bf16 RoPE = 576 for head_dim=512
+    s_bytes = ((n_tiles + 7) // 8) * 8  # 8-byte aligned UE8M0 tile scales (7 active + 1 pad = 8 for head_dim=512)
+    ik_bytes = idx_head_dim + 4  # idx_head_dim e4m3 + 1 fp32 scale = 132 for idx_head_dim=128
+    return v_bytes, s_bytes, ik_bytes
+
+
+def _expected_catbin_size(
+    t: int,
+    hc: int,
+    hidden: int,
+    head_dim: int,
+    idx_head_dim: int,
+    *,
+    magic: bytes = CATBIN_MAGIC,
+) -> int:
     ids_b = t * 4
     h_b = t * hc * hidden * 2
     pre_b = t * hc * 4
-    cc_b = t * (head_dim // 2)
-    cs_b = t * (head_dim // 16)
-    ic_b = t * (idx_head_dim // 2)
-    is_b = t * (idx_head_dim // 32)
-    return CATBIN_HEADER_SIZE + ids_b + h_b + pre_b + cc_b + cs_b + ic_b + is_b
+    if magic == CATBIN_MAGIC:
+        cc_b = t * (head_dim // 2)
+        cs_b = t * (head_dim // 16)
+        ic_b = t * (idx_head_dim // 2)
+        is_b = t * (idx_head_dim // 32)
+        return CATBIN_HEADER_SIZE + ids_b + h_b + pre_b + cc_b + cs_b + ic_b + is_b
+    if magic == CATBIN02_MAGIC:
+        v_b, s_b, ik_b = _catbin02_row_bytes(head_dim, idx_head_dim)
+        return CATBIN_HEADER_SIZE + ids_b + h_b + pre_b + t * (v_b + s_b + ik_b)
+    raise ValueError(f"Unsupported catbin magic: {magic!r}")
+
+
+def _decode_catbin02_kv(
+    comp_v: torch.Tensor,
+    comp_s: torch.Tensor,
+    head_dim: int,
+) -> torch.Tensor:
+    """Exact PyTorch mirror of TensorFold ``rows.load_rows`` (fp8_bf16 KV -> bf16 [T, head_dim])."""
+    t = comp_v.shape[0]
+    nope = head_dim - 64
+    n_tiles = nope // 64
+    nope_f32 = comp_v[:, :nope].contiguous().view(torch.float8_e4m3fn).to(torch.float32).reshape(t, n_tiles, 64)
+    exps = comp_s[:, :n_tiles].to(torch.int32) - 127
+    scales = torch.ldexp(torch.ones((t, n_tiles), dtype=torch.float32), exps)
+    nope_bf16 = (nope_f32 * scales.unsqueeze(-1)).reshape(t, nope).to(torch.bfloat16)
+    rope_u16 = comp_v[:, nope : nope + 128].contiguous().view(torch.uint16).reshape(t, 64)
+    rope_bf16 = rope_u16.view(torch.bfloat16)
+    return torch.cat((nope_bf16, rope_bf16), dim=-1).contiguous()
+
+
+def _decode_catbin02_idx_keys(idx_k_fp8: torch.Tensor, idx_head_dim: int) -> torch.Tensor:
+    """Exact PyTorch mirror of TensorFold ``rows.load_keys(KFP8=True)`` (u8 [T, D+4] -> bf16 [T, D])."""
+    vals = idx_k_fp8[:, :idx_head_dim].contiguous().view(torch.float8_e4m3fn).to(torch.float32)
+    scale = idx_k_fp8[:, idx_head_dim : idx_head_dim + 4].contiguous().view(torch.float32)
+    return (vals * scale).to(torch.bfloat16).contiguous()
 
 
 def load_catbin_bytes(
@@ -138,12 +190,13 @@ def load_catbin_bytes(
     *,
     logits_raw: bytes | None = None,
     expected_cut_layer: int | None = None,
+    expected_magic: bytes | None = None,
     expected_catbin_sha256: str | None = None,
     expected_logits_sha256: str | None = None,
     device: str | torch.device = "cpu",
     source: str = "<bytes>",
 ) -> dict[str, torch.Tensor]:
-    """Parse ``CATBIN01`` bytes (and optional ``.logits.f32`` bytes) into PyTorch tensors."""
+    """Parse ``CATBIN01`` or ``CATBIN02`` bytes (and optional ``.logits.f32``) into PyTorch tensors."""
     if expected_catbin_sha256 is not None:
         actual_sha = hashlib.sha256(raw).hexdigest()
         if actual_sha != expected_catbin_sha256:
@@ -154,19 +207,19 @@ def load_catbin_bytes(
     if len(raw) < CATBIN_HEADER_SIZE:
         raise ValueError(f"Truncated catbin data: {source}")
     magic, cut_layer, t, hc, hidden, head_dim, idx_head_dim = struct.unpack_from(CATBIN_HEADER_FMT, raw, 0)
-    if magic != CATBIN_MAGIC:
+    if magic not in CATBIN_MAGICS:
         raise ValueError(f"Bad catbin magic in {source}: {magic!r}")
+    if expected_magic is not None and magic != expected_magic:
+        raise ValueError(
+            f"CATBIN magic mismatch in {source}: got {magic!r}, expected {expected_magic!r}"
+        )
     if expected_cut_layer is not None and int(cut_layer) != int(expected_cut_layer):
         raise ValueError(f"CATBIN cut_layer mismatch in {source}: got {cut_layer}, expected {expected_cut_layer}")
 
     ids_b = t * 4
     h_b = t * hc * hidden * 2
     pre_b = t * hc * 4
-    cc_b = t * (head_dim // 2)
-    cs_b = t * (head_dim // 16)
-    ic_b = t * (idx_head_dim // 2)
-    is_b = t * (idx_head_dim // 32)
-    want = _expected_catbin_size(t, hc, hidden, head_dim, idx_head_dim)
+    want = _expected_catbin_size(t, hc, hidden, head_dim, idx_head_dim, magic=magic)
     if len(raw) != want:
         raise ValueError(f"Unexpected catbin size in {source}: got {len(raw)}, expected {want}")
 
@@ -183,20 +236,37 @@ def load_catbin_bytes(
     h_u16 = take_np(h_b, np.uint16, (t, hc, hidden))
     h = h_u16.view(torch.bfloat16)
     pre = take_np(pre_b, np.float32, (t, hc))
-    comp_codes = take_np(cc_b, np.uint8, (t, head_dim // 2))
-    comp_scales = take_np(cs_b, np.uint8, (t, head_dim // 16))
-    idx_codes = take_np(ic_b, np.uint8, (t, idx_head_dim // 2))
-    idx_scales = take_np(is_b, np.uint8, (t, idx_head_dim // 32))
 
-    out: dict[str, torch.Tensor] = {
-        "input_ids": ids,
-        "h": h,
-        "pre": pre,
-        "comp_codes_20": comp_codes,
-        "comp_scales_20": comp_scales,
-        "idx_codes_20": idx_codes,
-        "idx_scales_20": idx_scales,
-    }
+    if magic == CATBIN_MAGIC:
+        cc_b = t * (head_dim // 2)
+        cs_b = t * (head_dim // 16)
+        ic_b = t * (idx_head_dim // 2)
+        is_b = t * (idx_head_dim // 32)
+        comp_codes = take_np(cc_b, np.uint8, (t, head_dim // 2))
+        comp_scales = take_np(cs_b, np.uint8, (t, head_dim // 16))
+        idx_codes = take_np(ic_b, np.uint8, (t, idx_head_dim // 2))
+        idx_scales = take_np(is_b, np.uint8, (t, idx_head_dim // 32))
+        out: dict[str, torch.Tensor] = {
+            "input_ids": ids,
+            "h": h,
+            "pre": pre,
+            "comp_codes_20": comp_codes,
+            "comp_scales_20": comp_scales,
+            "idx_codes_20": idx_codes,
+            "idx_scales_20": idx_scales,
+        }
+    else:
+        v_b, s_b, ik_b = _catbin02_row_bytes(head_dim, idx_head_dim)
+        comp_v = take_np(t * v_b, np.uint8, (t, v_b))
+        comp_s = take_np(t * s_b, np.uint8, (t, s_b))
+        idx_k_fp8 = take_np(t * ik_b, np.uint8, (t, ik_b))
+        out = {
+            "input_ids": ids,
+            "h": h,
+            "pre": pre,
+            "comp_kv_20": _decode_catbin02_kv(comp_v, comp_s, head_dim),
+            "idx_k_20": _decode_catbin02_idx_keys(idx_k_fp8, idx_head_dim),
+        }
 
     if expected_logits_sha256 is not None:
         if logits_raw is None:
@@ -225,15 +295,17 @@ def load_catbin(
     catbin_path: str | Path,
     *,
     logits_path: str | Path | None = None,
+    discover_logits: bool = True,
     expected_cut_layer: int | None = None,
+    expected_magic: bytes | None = None,
     expected_catbin_sha256: str | None = None,
     expected_logits_sha256: str | None = None,
     device: str | torch.device = "cpu",
 ) -> dict[str, torch.Tensor]:
-    """Read a ``CATBIN01`` boundary file (and optional ``.logits.f32``) into PyTorch tensors."""
+    """Read a ``CATBIN01`` or ``CATBIN02`` boundary file (and optional ``.logits.f32``) into PyTorch tensors."""
     path = Path(catbin_path)
     raw = path.read_bytes()
-    if logits_path is None:
+    if logits_path is None and discover_logits:
         cand = path.with_suffix(".logits.f32")
         if cand.is_file():
             logits_path = cand
@@ -242,6 +314,7 @@ def load_catbin(
         raw,
         logits_raw=lraw,
         expected_cut_layer=expected_cut_layer,
+        expected_magic=expected_magic,
         expected_catbin_sha256=expected_catbin_sha256,
         expected_logits_sha256=expected_logits_sha256,
         device=device,
@@ -433,8 +506,26 @@ class BoundaryCache:
                 }
                 if lp is not None and lrel is not None:
                     rec["logits_file"] = lrel
+                    rec["logits_size"] = int(lp.stat().st_size)
                     rec["logits_sha256"] = _sha256_file(lp)
                 sample_files[sid] = rec
+        # Also record standalone *.logits.f32 files (e.g. logits-only post-training parity dumps)
+        logits_files: dict[str, dict[str, Any]] = {}
+        scan_dirs = [d for d in (self.root, self.samples_dir) if d.is_dir()]
+        for scan_dir in scan_dirs:
+            for lp in sorted(scan_dir.glob("*.logits.f32")):
+                sid = _validate_sample_id(lp.name[: -len(".logits.f32")])
+                lrel = _validate_rel_path(lp.relative_to(self.root).as_posix())
+                if sid in logits_files:
+                    raise ValueError(
+                        f"Conflicting duplicate logits file for sample_id {sid!r}: "
+                        f"{logits_files[sid]['file']} and {lrel}"
+                    )
+                logits_files[sid] = {
+                    "file": lrel,
+                    "size": int(lp.stat().st_size),
+                    "sha256": _sha256_file(lp),
+                }
         payload: dict[str, Any] = {
             "format": PRODUCER_FORMAT,
             "producer": str(producer),
@@ -445,6 +536,8 @@ class BoundaryCache:
             "manifest_sha256": manifest_sha256,
             "sample_files": sample_files,
         }
+        if logits_files:
+            payload["logits_files"] = logits_files
         if extra:
             payload["extra"] = dict(extra)
         _atomic_write_text(self.producer_path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
@@ -669,9 +762,9 @@ class BoundaryCache:
                     raise ValueError(f"Truncated catbin header in {p}: got {len(hdr)} bytes")
                 file_hasher.update(hdr)
                 magic, cl, seq_len, hc, hidden, head_dim, idx_head_dim = struct.unpack(CATBIN_HEADER_FMT, hdr)
-                if magic != CATBIN_MAGIC or cl != cut_layer:
+                if magic not in CATBIN_MAGICS or cl != cut_layer:
                     raise ValueError(f"Invalid or mismatched catbin {p}: magic={magic!r}, cut_layer={cl}")
-                want_size = _expected_catbin_size(seq_len, hc, hidden, head_dim, idx_head_dim)
+                want_size = _expected_catbin_size(seq_len, hc, hidden, head_dim, idx_head_dim, magic=magic)
                 if fsize != want_size:
                     raise ValueError(f"Unexpected catbin size in {p}: got {fsize}, expected {want_size}")
                 ids_bytes = f.read(seq_len * 4)
@@ -687,7 +780,7 @@ class BoundaryCache:
             entry: dict[str, Any] = {
                 "id": sid,
                 "file": rel,
-                "format": "catbin01",
+                "format": "catbin01" if magic == CATBIN_MAGIC else "catbin02",
                 "seq_len": int(seq_len),
                 "ids_sha256": ids_sha256,
                 "catbin_sha256": catbin_sha256,
@@ -812,11 +905,13 @@ class BoundaryCache:
                             f"Producer relative path mismatch for sample {sid!r}: "
                             f"on-disk {rec['file']!r} != producer {prec['file']!r}"
                         )
-                if isinstance(prec, dict) and prec.get("logits_sha256") is not None:
-                    if rec.get("logits_sha256") != prec["logits_sha256"]:
-                        raise ValueError(
-                            f"Producer logits SHA-256 mismatch for sample {sid!r} in {self.producer_path}"
-                        )
+                want_lsha = prec.get("logits_sha256") if isinstance(prec, dict) else None
+                got_lsha = rec.get("logits_sha256")
+                if got_lsha != want_lsha:
+                    raise ValueError(
+                        f"Producer logits SHA-256 mismatch for sample {sid!r} in {self.producer_path}: "
+                        f"on-disk {str(got_lsha)[:12]} != producer {str(want_lsha)[:12]}"
+                    )
             producer_verified = True
             binding_mode = "producer_verified"
             producer_fp = compute_run_fingerprint(producer_meta)
@@ -914,17 +1009,33 @@ class BoundaryCache:
                                 f"BoundaryCache manifest file path mismatch against {PRODUCER_FILENAME} "
                                 f"for sample {sid!r}"
                             )
-                    if isinstance(prec, dict) and prec.get("logits_sha256") is not None:
-                        if entry.get("logits_sha256") != prec["logits_sha256"]:
+                    want_lsha = prec.get("logits_sha256") if isinstance(prec, dict) else None
+                    if entry.get("logits_sha256") != want_lsha:
+                        raise ValueError(
+                            f"BoundaryCache manifest logits_sha256 mismatch against {PRODUCER_FILENAME} "
+                            f"for sample {sid!r}"
+                        )
+                    has_lf = entry.get("logits_file") is not None
+                    if has_lf != (want_lsha is not None):
+                        raise ValueError(
+                            f"BoundaryCache manifest logits_file/logits_sha256 mismatch for sample {sid!r}"
+                        )
+                    if isinstance(prec, dict) and prec.get("logits_file") is not None:
+                        raw_lf = entry.get("logits_file")
+                        if not raw_lf or _validate_rel_path(str(raw_lf)) != _validate_rel_path(str(prec["logits_file"])):
                             raise ValueError(
-                                f"BoundaryCache manifest logits_sha256 mismatch against {PRODUCER_FILENAME} "
+                                f"BoundaryCache manifest logits_file path mismatch against {PRODUCER_FILENAME} "
                                 f"for sample {sid!r}"
                             )
             elif bmode == "direct_writer":
-                if any(s.get("format") == "catbin01" for s in manifest.get("samples", [])):
-                    raise ValueError(
-                        "BoundaryCache manifest uses binding_mode='direct_writer' with catbin01 samples"
-                    )
+                for s in manifest.get("samples", []):
+                    fmt = s.get("format")
+                    rel_file = str(s.get("file") or "")
+                    if fmt != "safetensors" or not rel_file.endswith(".safetensors"):
+                        raise ValueError(
+                            f"BoundaryCache manifest uses binding_mode='direct_writer' with non-safetensors "
+                            f"sample {s.get('id')!r} (format={fmt!r}, file={rel_file!r})"
+                        )
             else:
                 raise ValueError(
                     f"BoundaryCache manifest has unsupported producer-verified binding_mode={bmode!r}"
@@ -981,7 +1092,7 @@ class BoundaryCache:
         rel_logits: str | None = None
         if raw_logits:
             rel_logits = _validate_rel_path(str(raw_logits))
-        elif rel_file.endswith(".catbin"):
+        elif rel_file.endswith(".catbin") and "catbin_sha256" not in manifest_entry:
             rel_logits = rel_file[: -len(".catbin")] + ".logits.f32"
         return rel_file, rel_logits, fmt
 
@@ -1058,6 +1169,12 @@ class BoundaryCache:
             )
 
         rel_file, rel_logits, entry_fmt = self._resolve_manifest_paths(safe, manifest_entry)
+        expected_magic: bytes | None = None
+        if entry_fmt == "catbin01":
+            expected_magic = CATBIN_MAGIC
+        elif entry_fmt == "catbin02":
+            expected_magic = CATBIN02_MAGIC
+        producer_bound_entry = manifest_entry is not None and "catbin_sha256" in manifest_entry
 
         if self._base_url is not None:
             if rel_file is not None:
@@ -1071,7 +1188,8 @@ class BoundaryCache:
                     legacy_rel = f"samples/{rel_file}"
                     raw = self._http_get(legacy_rel)
                     rel_file = legacy_rel
-                    rel_logits = f"samples/{safe}.logits.f32"
+                    if rel_logits is not None and "/" not in rel_logits:
+                        rel_logits = f"samples/{rel_logits}"
                 elif raw is None:
                     raise FileNotFoundError(f"Manifest-indexed sample not found over HTTP: {self._base_url}/{rel_file}")
                 assert raw is not None
@@ -1080,6 +1198,7 @@ class BoundaryCache:
                     raw,
                     logits_raw=lraw,
                     expected_cut_layer=expected_cut_layer,
+                    expected_magic=expected_magic,
                     expected_catbin_sha256=want_catbin_sha256,
                     expected_logits_sha256=want_logits_sha256,
                     device=device,
@@ -1169,7 +1288,9 @@ class BoundaryCache:
                 out = load_catbin(
                     cb,
                     logits_path=cb_logits,
+                    discover_logits=not producer_bound_entry,
                     expected_cut_layer=expected_cut_layer,
+                    expected_magic=expected_magic,
                     expected_catbin_sha256=want_catbin_sha256,
                     expected_logits_sha256=want_logits_sha256,
                     device=device,

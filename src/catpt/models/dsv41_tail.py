@@ -1,14 +1,15 @@
-"""Differentiable PyTorch tail model for DeepSeek-V4.1-Flash-1017 (EXL3 + Keys).
+"""Differentiable PyTorch tail model for DeepSeek-V4.1-Flash (EXL3 checkpoints).
 
 Implements exact layers ``cut_layer .. 39`` + final collapse RMSNorm + LM head
 matching TensorFold's native ``dsv41`` forward pass, with:
 - EXL3-resident frozen routed MoE experts decoded on the fly in bounded chunks
-  (~2.2 GB transient workspace, so 8 tail layers fit comfortably on one 128 GB
-  DGX Spark with activation checkpointing).
+  (with optional All-to-All Expert Parallelism across ranks).
 - Trainable BF16 CAT-LoRA adapters on configurable attention projections
   (``wq_a``, ``wq_b``, ``wkv``, ``wo_a``, ``wo_b``) with zero-copy
   ``disable_adapter()`` for frozen reference KL/DPO passes.
-- Direct safetensors export of CAT-LoRA weights for runtime Zig serving.
+- Standard PEFT LoRA directory export (``adapter_model.safetensors`` +
+  ``adapter_config.json`` + optional ``catpt_config.json``) for runtime Zig
+  serving, Hugging Face PEFT, and vLLM.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from pathlib import Path
 from typing import Any, Iterator, Sequence
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from safetensors.torch import load_file, save_file
@@ -326,8 +328,47 @@ class CATLoRALinear(nn.Module):
         return y.to(out_dtype)
 
 
+class _AllToAll(torch.autograd.Function):
+    """Differentiable variable-split ``all_to_all_single`` for Expert Parallelism."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        inp: torch.Tensor,
+        out_splits: tuple[int, ...],
+        in_splits: tuple[int, ...],
+        group: Any,
+    ) -> torch.Tensor:
+        ctx.out_splits = out_splits
+        ctx.in_splits = in_splits
+        ctx.group = group
+        out_rows = sum(out_splits)
+        out = torch.empty((out_rows, *inp.shape[1:]), dtype=inp.dtype, device=inp.device)
+        dist.all_to_all_single(
+            out,
+            inp.contiguous(),
+            output_split_sizes=list(out_splits),
+            input_split_sizes=list(in_splits),
+            group=group,
+        )
+        return out
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[torch.Tensor, None, None, None]:
+        in_rows = sum(ctx.in_splits)
+        grad_in = torch.empty((in_rows, *grad_out.shape[1:]), dtype=grad_out.dtype, device=grad_out.device)
+        dist.all_to_all_single(
+            grad_in,
+            grad_out.contiguous(),
+            output_split_sizes=list(ctx.in_splits),
+            input_split_sizes=list(ctx.out_splits),
+            group=ctx.group,
+        )
+        return grad_in, None, None, None
+
+
 class Exl3RoutedExperts(nn.Module):
-    """Frozen 384 routed EXL3 experts (resident compressed) + 1 BF16 shared expert."""
+    """Frozen 384 routed EXL3 experts (resident compressed, optionally EP-sharded) + 1 BF16 shared expert."""
 
     def __init__(
         self,
@@ -337,12 +378,42 @@ class Exl3RoutedExperts(nn.Module):
         n_experts: int,
         device: torch.device | str,
         chunk_size: int = 32,
+        ep_group: Any | None = None,
+        ep_rank: int | None = None,
+        ep_size: int | None = None,
     ) -> None:
         super().__init__()
         if int(chunk_size) <= 0:
             raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+        if ep_group is not None:
+            pg_size = int(dist.get_world_size(ep_group))
+            pg_rank = int(dist.get_rank(ep_group))
+            if ep_size is not None and int(ep_size) != pg_size:
+                raise ValueError(f"Explicit ep_size={ep_size} disagrees with ep_group world_size={pg_size}")
+            if ep_rank is not None and int(ep_rank) != pg_rank:
+                raise ValueError(f"Explicit ep_rank={ep_rank} disagrees with ep_group rank={pg_rank}")
+            resolved_size = pg_size
+            resolved_rank = pg_rank
+        else:
+            resolved_size = 1 if ep_size is None else int(ep_size)
+            resolved_rank = 0 if ep_rank is None else int(ep_rank)
+        if resolved_size <= 0:
+            raise ValueError(f"ep_size must be positive, got {resolved_size}")
+        if not (0 <= resolved_rank < resolved_size):
+            raise ValueError(f"ep_rank={resolved_rank} out of range for ep_size={resolved_size}")
+        if resolved_size > 1 and ep_group is None:
+            raise ValueError("ep_size > 1 requires a valid distributed ep_group")
+        if n_experts % resolved_size != 0:
+            raise ValueError(f"n_experts={n_experts} must be divisible by ep_size={resolved_size}")
+
         self.n_experts = n_experts
         self.chunk_size = int(chunk_size)
+        self.ep_group = ep_group if resolved_size > 1 else None
+        self.ep_size = resolved_size
+        self.ep_rank = resolved_rank
+        self.n_local_experts = n_experts // resolved_size
+        self.expert_start = resolved_rank * self.n_local_experts
+        self.expert_end = self.expert_start + self.n_local_experts
         self.codebook = "mul1"
 
         # Dequantize the single shared expert once to BF16 (~70 MB per layer).
@@ -351,11 +422,12 @@ class Exl3RoutedExperts(nn.Module):
         self.register_buffer("shared_w3", reader.dequant_linear(f"{sp}.w3", device=device, out_dtype=BF16), persistent=False)
         self.register_buffer("shared_w2", reader.dequant_linear(f"{sp}.w2", device=device, out_dtype=BF16), persistent=False)
 
-        # Group routed experts by (w1_bits, w3_bits, w2_bits, w1_cb, w3_cb, w2_cb) so same-width/codebook experts stack cleanly.
+        # Group local routed experts by (w1_bits, w3_bits, w2_bits, w1_cb, w3_cb, w2_cb) so same-width/codebook experts stack cleanly.
         buckets_raw: dict[tuple[float, float, float, str, str, str], list[int]] = {}
         parts_tmp: dict[int, tuple[tuple, tuple, tuple]] = {}
-        for e in range(n_experts):
-            ep = f"{layer_prefix}.ffn.experts.{e}"
+        for local_eid in range(self.n_local_experts):
+            global_eid = self.expert_start + local_eid
+            ep = f"{layer_prefix}.ffn.experts.{global_eid}"
             p1 = reader.exl3_parts(f"{ep}.w1", device="cpu")
             p3 = reader.exl3_parts(f"{ep}.w3", device="cpu")
             p2 = reader.exl3_parts(f"{ep}.w2", device="cpu")
@@ -368,16 +440,16 @@ class Exl3RoutedExperts(nn.Module):
                 p3[3],
                 p2[3],
             )
-            buckets_raw.setdefault(key, []).append(e)
-            parts_tmp[e] = (p1[:3], p3[:3], p2[:3])
+            buckets_raw.setdefault(key, []).append(local_eid)
+            parts_tmp[local_eid] = (p1[:3], p3[:3], p2[:3])
 
         self._bucket_keys: list[tuple[float, float, float, str, str, str]] = sorted(buckets_raw.keys())
         self._bucket_codebooks: list[tuple[str, str, str]] = [(k[3], k[4], k[5]) for k in self._bucket_keys]
         self._expert_to_bucket: dict[int, tuple[int, int]] = {}
         for bi, bkey in enumerate(self._bucket_keys):
             eids = buckets_raw[bkey]
-            for pos, eid in enumerate(eids):
-                self._expert_to_bucket[eid] = (bi, pos)
+            for pos, leid in enumerate(eids):
+                self._expert_to_bucket[leid] = (bi, pos)
             w1_tr = torch.stack([parts_tmp[e][0][0] for e in eids], dim=0).to(device)
             w1_suh = torch.stack([parts_tmp[e][0][1] for e in eids], dim=0).to(device)
             w1_svh = torch.stack([parts_tmp[e][0][2] for e in eids], dim=0).to(device)
@@ -400,9 +472,9 @@ class Exl3RoutedExperts(nn.Module):
     def _run_expert_chunk(
         self,
         xb: torch.Tensor,
-        wts_flat: torch.Tensor,
+        wts_flat: torch.Tensor | None,
         chunk_rows: torch.Tensor,
-        chunk_flat_idx: torch.Tensor,
+        chunk_flat_idx: torch.Tensor | None,
         dst_idx: torch.Tensor,
         pos_t: torch.Tensor,
         bi: int,
@@ -428,7 +500,6 @@ class Exl3RoutedExperts(nn.Module):
             w3_q = unpack_trellis(w3_tr_c, codebook_name=cb3)
             w2_q = unpack_trellis(w2_tr_c, codebook_name=cb2)
         chunk_xs = xb.index_select(0, chunk_rows)
-        chunk_wts = wts_flat.index_select(0, chunk_flat_idx)
         d_in = chunk_xs.shape[-1]
         x_pad = torch.zeros((c_cnt * m_max, d_in), dtype=torch.float16, device=chunk_xs.device)
         x_pad = x_pad.index_copy(0, dst_idx, chunk_xs.to(torch.float16)).view(c_cnt, m_max, d_in)
@@ -444,13 +515,155 @@ class Exl3RoutedExperts(nn.Module):
         hh = (F.silu(g) * u).to(torch.float16)
         x2 = hadamard_rows(hh * w2_suh_c[:, None, :].to(torch.float16))
         y_pad = hadamard_rows(torch.bmm(x2, w2_q).to(F32)) * w2_svh_c[:, None, :].to(F32)
-        return y_pad.reshape(c_cnt * m_max, d_in).index_select(0, dst_idx) * chunk_wts.unsqueeze(-1)
+        y_out = y_pad.reshape(c_cnt * m_max, d_in).index_select(0, dst_idx)
+        if wts_flat is not None:
+            assert chunk_flat_idx is not None
+            chunk_wts = wts_flat.index_select(0, chunk_flat_idx)
+            y_out = y_out * chunk_wts.unsqueeze(-1)
+        return y_out
+
+    def _forward_ep(
+        self, xb: torch.Tensor, pick: torch.Tensor, wts: torch.Tensor, *, swiglu_limit: float
+    ) -> torch.Tensor:
+        """All-to-All Expert Parallel MoE forward (supports T=0 idle peer & N_recv=0 cleanly)."""
+        t = xb.shape[0]
+        d_in = xb.shape[-1]
+        dev = xb.device
+
+        if t > 0:
+            sg = (xb @ self.shared_w1).to(F32).clamp(max=swiglu_limit)
+            su = (xb @ self.shared_w3).to(F32).clamp(-swiglu_limit, swiglu_limit)
+            shh = (F.silu(sg) * su).to(BF16)
+            y_shared = (shh @ self.shared_w2).to(F32)
+
+            top_k = pick.shape[1]
+            flat_pick = pick.reshape(-1)
+            dst_rank = torch.div(flat_pick, self.n_local_experts, rounding_mode="floor")
+            rank_order = torch.argsort(dst_rank, stable=True)
+            send_tok_idx = torch.div(rank_order, top_k, rounding_mode="floor")
+            send_eids_global = flat_pick.index_select(0, rank_order)
+            send_dst = dst_rank.index_select(0, rank_order)
+            send_local_eids = send_eids_global - send_dst * self.n_local_experts
+            send_wts = wts.reshape(-1).index_select(0, rank_order)
+            x_send = xb.index_select(0, send_tok_idx)
+            in_counts = torch.bincount(dst_rank, minlength=self.ep_size).to(dtype=torch.int64, device=dev)
+        else:
+            y_shared = None
+            send_tok_idx = torch.empty((0,), dtype=torch.long, device=dev)
+            send_local_eids = torch.empty((0,), dtype=torch.int64, device=dev)
+            send_wts = torch.empty((0,), dtype=F32, device=dev)
+            x_send = xb
+            if torch.is_grad_enabled() and not x_send.requires_grad:
+                x_send = x_send.detach().requires_grad_(True)
+            in_counts = torch.zeros((self.ep_size,), dtype=torch.int64, device=dev)
+
+        all_counts_flat = torch.empty((self.ep_size * self.ep_size,), dtype=torch.int64, device=dev)
+        all_gather_fn = getattr(dist, "all_gather_single", dist.all_gather_into_tensor)
+        all_gather_fn(all_counts_flat, in_counts.contiguous(), group=self.ep_group)
+        all_counts_cpu = all_counts_flat.view(self.ep_size, self.ep_size).cpu().tolist()
+        in_splits = tuple(int(v) for v in all_counts_cpu[self.ep_rank])
+        out_splits = tuple(int(all_counts_cpu[r][self.ep_rank]) for r in range(self.ep_size))
+        n_recv = sum(out_splits)
+        any_remote = any(
+            all_counts_cpu[r][c] > 0 for r in range(self.ep_size) for c in range(self.ep_size) if r != c
+        )
+
+        if any_remote:
+            recv_local_eids = torch.empty((n_recv,), dtype=torch.int64, device=dev)
+            dist.all_to_all_single(
+                recv_local_eids,
+                send_local_eids.contiguous(),
+                output_split_sizes=list(out_splits),
+                input_split_sizes=list(in_splits),
+                group=self.ep_group,
+            )
+            x_recv = _AllToAll.apply(x_send, out_splits, in_splits, self.ep_group)
+        else:
+            recv_local_eids = send_local_eids
+            x_recv = x_send
+
+        if n_recv == 0:
+            # Keep autograd link to x_recv intact so dispatch backward always fires in lockstep.
+            y_recv = x_recv.to(F32)
+        else:
+            order = torch.argsort(recv_local_eids, stable=True)
+            sorted_leids = recv_local_eids.index_select(0, order)
+            counts_cpu = torch.bincount(sorted_leids, minlength=self.n_local_experts).tolist()
+            offsets = [0] * (self.n_local_experts + 1)
+            acc = 0
+            for leid, cnt in enumerate(counts_cpu):
+                acc += cnt
+                offsets[leid + 1] = acc
+
+            by_bucket: dict[int, list[tuple[int, int]]] = {}
+            for leid, cnt in enumerate(counts_cpu):
+                if cnt > 0:
+                    bi, pos = self._expert_to_bucket[leid]
+                    by_bucket.setdefault(bi, []).append((leid, pos))
+
+            y_parts: list[torch.Tensor] = []
+            idx_parts: list[torch.Tensor] = []
+            for bi, pairs in by_bucket.items():
+                pairs.sort(key=lambda ep: counts_cpu[ep[0]])
+                for c0 in range(0, len(pairs), self.chunk_size):
+                    chunk = pairs[c0 : c0 + self.chunk_size]
+                    c_cnt = len(chunk)
+                    m_max = max(counts_cpu[leid] for leid, _ in chunk)
+                    src_parts: list[int] = []
+                    dst_parts: list[int] = []
+                    for ci, (leid, _) in enumerate(chunk):
+                        s0, s1 = offsets[leid], offsets[leid + 1]
+                        src_parts.extend(range(s0, s1))
+                        base = ci * m_max
+                        dst_parts.extend(range(base, base + (s1 - s0)))
+                    pos_t = torch.tensor([p for _, p in chunk], dtype=torch.long, device=dev)
+                    src_idx = torch.tensor(src_parts, dtype=torch.long, device=dev)
+                    dst_idx = torch.tensor(dst_parts, dtype=torch.long, device=dev)
+                    chunk_rows = order.index_select(0, src_idx)
+                    if torch.is_grad_enabled() and x_recv.requires_grad:
+                        y_valid = grad_checkpoint(
+                            lambda x_in, rows, d_idx, p_t, _bi=bi, _c=c_cnt, _m=m_max, _lim=swiglu_limit: (
+                                self._run_expert_chunk(x_in, None, rows, None, d_idx, p_t, _bi, _c, _m, _lim)
+                            ),
+                            x_recv,
+                            chunk_rows,
+                            dst_idx,
+                            pos_t,
+                            use_reentrant=False,
+                        )
+                    else:
+                        y_valid = self._run_expert_chunk(
+                            x_recv, None, chunk_rows, None, dst_idx, pos_t, bi, c_cnt, m_max, swiglu_limit
+                        )
+                    y_parts.append(y_valid)
+                    idx_parts.append(chunk_rows)
+            # Single concat + inverse permutation avoids O(n_chunks) full-buffer index_add copies.
+            y_cat = torch.cat(y_parts, dim=0)
+            all_rows = torch.cat(idx_parts, dim=0)
+            inv = torch.empty_like(all_rows)
+            inv[all_rows] = torch.arange(n_recv, dtype=torch.long, device=dev)
+            y_recv = y_cat.index_select(0, inv)
+
+        if any_remote:
+            y_send = _AllToAll.apply(y_recv, in_splits, out_splits, self.ep_group)
+        else:
+            y_send = y_recv
+
+        if t > 0:
+            assert y_shared is not None
+            return y_shared.index_add(0, send_tok_idx, y_send * send_wts.unsqueeze(-1))
+        return y_send
 
     def forward(
         self, x: torch.Tensor, pick: torch.Tensor, wts: torch.Tensor, *, swiglu_limit: float = 10.0
     ) -> torch.Tensor:
         """Compute routed + shared MoE output [T, D] in fp32 with bounded transient forward+backward VRAM."""
         xb = x.to(BF16)
+        if int(self.chunk_size) <= 0:
+            raise ValueError(f"chunk_size must be positive, got {self.chunk_size}")
+        if getattr(self, "ep_size", 1) > 1:
+            return self._forward_ep(xb, pick, wts, swiglu_limit=swiglu_limit)
+
         # 1. Shared expert (weight 1.0 for every token)
         sg = (xb @ self.shared_w1).to(F32).clamp(max=swiglu_limit)
         su = (xb @ self.shared_w3).to(F32).clamp(-swiglu_limit, swiglu_limit)
@@ -479,8 +692,6 @@ class Exl3RoutedExperts(nn.Module):
                 bi, pos = self._expert_to_bucket[eid]
                 by_bucket.setdefault(bi, []).append((eid, pos))
 
-        if int(self.chunk_size) <= 0:
-            raise ValueError(f"chunk_size must be positive, got {self.chunk_size}")
         for bi, pairs in by_bucket.items():
             # Sort experts in this bucket by load ascending so chunks have tight M_max
             pairs.sort(key=lambda ep: counts_cpu[ep[0]])
@@ -536,11 +747,18 @@ class DeepSeekV41TailLayer(nn.Module):
         device: torch.device | str,
         fp8_wo_a: bool = False,
         expert_chunk_size: int = 32,
+        kv_format: str = "fp4",
+        ep_group: Any | None = None,
+        ep_rank: int | None = None,
+        ep_size: int | None = None,
     ) -> None:
         super().__init__()
+        if kv_format not in ("fp4", "fp8_bf16"):
+            raise ValueError(f"Unsupported kv_format={kv_format!r}; expected 'fp4' or 'fp8_bf16'")
         self.layer_idx = layer_idx
         self.cfg = cfg
         self.fp8_wo_a = fp8_wo_a
+        self.kv_format = kv_format
         p = f"layers.{layer_idx}"
 
         def plain(name: str, dtype: torch.dtype | None = None) -> torch.Tensor:
@@ -601,6 +819,9 @@ class DeepSeekV41TailLayer(nn.Module):
             n_experts=cfg.experts,
             device=device,
             chunk_size=expert_chunk_size,
+            ep_group=ep_group,
+            ep_rank=ep_rank,
+            ep_size=ep_size,
         )
 
     @torch.no_grad()
@@ -618,9 +839,13 @@ class DeepSeekV41TailLayer(nn.Module):
         n_comp = idx_k_20.shape[0]
         iq = (qr.to(BF16) @ self.idx_wq_b).view(n, c.index_heads, c.index_head_dim)
         iq = apply_rope_tail(iq, cos, sin, c.rope_dim, inverse=False)
-        iq = fp4_qd_nograd(iq, 32, e4m3_scale=False)
+        if self.kv_format == "fp4":
+            iq = fp4_qd_nograd(iq, 32, e4m3_scale=False)
         scale = float(c.index_head_dim**-0.5 * c.index_heads**-0.5)
-        wts = ((x.to(F32) @ self.idx_proj.t()).to(BF16) * scale).to(F32)
+        if self.kv_format == "fp8_bf16":
+            wts = (x.to(F32) @ self.idx_proj.t()) * scale
+        else:
+            wts = ((x.to(F32) @ self.idx_proj.t()).to(BF16) * scale).to(F32)
         ik = idx_k_20.to(F32)
         iqf = iq.to(F32)
         score = torch.zeros((n, n_comp), dtype=F32, device=x.device)
@@ -653,7 +878,11 @@ class DeepSeekV41TailLayer(nn.Module):
 
         kv = rms_norm(self.wkv(x, out_dtype=BF16), self.kv_norm, c.eps)
         kv = apply_rope_tail(kv, cos, sin, c.rope_dim, inverse=False)
-        kv = fp8_qd_ste(kv, 32)
+        if self.kv_format == "fp8_bf16":
+            kv_nope = fp8_qd_ste(kv[..., :-c.rope_dim], 64)
+            kv = torch.cat((kv_nope, kv[..., -c.rope_dim:]), dim=-1)
+        else:
+            kv = fp8_qd_ste(kv, 32)
 
         # Sliding window indices for positions 0..n-1
         wpos = (pos[:, None] - (c.window - 1)).clamp_min(0) + torch.arange(c.window, device=x.device)[None, :]
@@ -721,6 +950,15 @@ class DeepSeekV41TailLayer(nn.Module):
         h_out = hc_post(y_moe, res, f_post, f_comb)
         return h_out, f_pre
 
+    def _ffn_step_empty(self, h: torch.Tensor, a_pre: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Zero-token EP participation step preserving a strict linear autograd chain across layers."""
+        x_empty = h[:, 0, :]
+        pick_empty = torch.empty((0, self.cfg.top_k), dtype=torch.long, device=h.device)
+        wts_empty = torch.empty((0, self.cfg.top_k), dtype=F32, device=h.device)
+        y_moe = self.experts(x_empty, pick_empty, wts_empty, swiglu_limit=self.cfg.swiglu_limit)
+        h_out = y_moe.to(h.dtype).unsqueeze(1).expand(-1, self.cfg.hc, -1)
+        return h_out, a_pre
+
     def forward(
         self,
         h: torch.Tensor,
@@ -758,6 +996,11 @@ class DeepSeekV41Tail(nn.Module):
         fp8_wo_a: bool = True,
         grad_checkpointing: bool = True,
         expert_chunk_size: int = 16,
+        kv_format: str = "fp4",
+        ep_group: Any | None = None,
+        ep_rank: int | None = None,
+        ep_size: int | None = None,
+        target_modules: Sequence[str] | None = None,
     ) -> None:
         super().__init__()
         if cut_layer not in cfg.index_sources or cut_layer <= max(cfg.kv_sources):
@@ -778,9 +1021,58 @@ class DeepSeekV41Tail(nn.Module):
         self.lora_alpha = float(lora_alpha)
         self.target_projections = tuple(target_projections)
         self.grad_checkpointing = bool(grad_checkpointing)
+        self.kv_format = str(kv_format)
+        if ep_group is not None:
+            pg_size = int(dist.get_world_size(ep_group))
+            pg_rank = int(dist.get_rank(ep_group))
+            if ep_size is not None and int(ep_size) != pg_size:
+                raise ValueError(f"Explicit ep_size={ep_size} disagrees with ep_group world_size={pg_size}")
+            if ep_rank is not None and int(ep_rank) != pg_rank:
+                raise ValueError(f"Explicit ep_rank={ep_rank} disagrees with ep_group rank={pg_rank}")
+            resolved_ep_size = pg_size
+            resolved_ep_rank = pg_rank
+        else:
+            resolved_ep_size = 1 if ep_size is None else int(ep_size)
+            resolved_ep_rank = 0 if ep_rank is None else int(ep_rank)
+        if resolved_ep_size <= 0:
+            raise ValueError(f"ep_size must be positive, got {resolved_ep_size}")
+        if not (0 <= resolved_ep_rank < resolved_ep_size):
+            raise ValueError(f"ep_rank={resolved_ep_rank} out of range for ep_size={resolved_ep_size}")
+        if resolved_ep_size > 1 and ep_group is None:
+            raise ValueError("ep_size > 1 requires a valid distributed ep_group")
+        if cfg.experts % resolved_ep_size != 0:
+            raise ValueError(f"cfg.experts={cfg.experts} must be divisible by ep_size={resolved_ep_size}")
+        self.ep_group = ep_group if resolved_ep_size > 1 else None
+        self.ep_size = resolved_ep_size
+        self.ep_rank = resolved_ep_rank
         self._adapter_state: dict[str, bool] = {"enabled": True}
 
         target_set = set(target_projections)
+        explicit_by_layer: dict[int, set[str]] | None = None
+        if target_modules is not None:
+            explicit_by_layer = {}
+            wo_a_slices_by_layer: dict[int, set[int]] = {}
+            for tm in target_modules:
+                parts = str(tm).split(".")
+                if len(parts) == 4 and parts[0] == "layers" and parts[2] == "attn" and parts[3] in ("wq_a", "wq_b", "wkv", "wo_b"):
+                    li = int(parts[1])
+                    if not (self.cut_layer <= li < cfg.layers):
+                        raise ValueError(f"target_modules entry {tm!r} outside tail layers [{self.cut_layer}, {cfg.layers})")
+                    explicit_by_layer.setdefault(li, set()).add(parts[3])
+                elif len(parts) == 6 and parts[0] == "layers" and parts[2] == "attn" and parts[3] == "wo_a" and parts[4] == "slice":
+                    li = int(parts[1])
+                    if not (self.cut_layer <= li < cfg.layers):
+                        raise ValueError(f"target_modules entry {tm!r} outside tail layers [{self.cut_layer}, {cfg.layers})")
+                    wo_a_slices_by_layer.setdefault(li, set()).add(int(parts[5]))
+                else:
+                    raise ValueError(f"Unsupported target_modules entry {tm!r} for DeepSeekV41Tail")
+            for li, slices in wo_a_slices_by_layer.items():
+                if slices != set(range(cfg.o_groups)):
+                    raise ValueError(
+                        f"Partial wo_a slice targets on layer {li} are unsupported (got {sorted(slices)}, need 0..{cfg.o_groups - 1})"
+                    )
+                explicit_by_layer.setdefault(li, set()).add("wo_a")
+
         self.layers = nn.ModuleList(
             [
                 DeepSeekV41TailLayer(
@@ -788,12 +1080,16 @@ class DeepSeekV41Tail(nn.Module):
                     cfg=cfg,
                     reader=reader,
                     adapter_state=self._adapter_state,
-                    target_projections=target_set,
+                    target_projections=(explicit_by_layer.get(li, set()) if explicit_by_layer is not None else target_set),
                     lora_r=lora_r,
                     lora_alpha=lora_alpha,
                     device=device,
                     fp8_wo_a=fp8_wo_a,
                     expert_chunk_size=expert_chunk_size,
+                    kv_format=kv_format,
+                    ep_group=self.ep_group,
+                    ep_rank=self.ep_rank,
+                    ep_size=self.ep_size,
                 )
                 for li in range(cut_layer, cfg.layers)
             ]
@@ -823,6 +1119,11 @@ class DeepSeekV41Tail(nn.Module):
         fp8_wo_a: bool = True,
         grad_checkpointing: bool = True,
         expert_chunk_size: int = 16,
+        kv_format: str = "fp4",
+        ep_group: Any | None = None,
+        ep_rank: int | None = None,
+        ep_size: int | None = None,
+        target_modules: Sequence[str] | None = None,
     ) -> "DeepSeekV41Tail":
         cfg = DeepSeekV41Config.from_model_dir(model_dir)
         with SafetensorsShardReader(model_dir, overlay_file=overlay_file) as reader:
@@ -838,6 +1139,11 @@ class DeepSeekV41Tail(nn.Module):
                 fp8_wo_a=fp8_wo_a,
                 grad_checkpointing=grad_checkpointing,
                 expert_chunk_size=expert_chunk_size,
+                kv_format=kv_format,
+                ep_group=ep_group,
+                ep_rank=ep_rank,
+                ep_size=ep_size,
+                target_modules=target_modules,
             )
 
     @contextlib.contextmanager
@@ -851,6 +1157,15 @@ class DeepSeekV41Tail(nn.Module):
 
     def trainable_parameters(self) -> list[nn.Parameter]:
         return [p for p in self.parameters() if p.requires_grad]
+
+    def forward_ep_empty(self, device: torch.device | str | None = None) -> torch.Tensor:
+        """Participate in EP MoE collectives with 0 local tokens (no-grad or autograd)."""
+        dev = torch.device(device) if device is not None else self.norm_weight.device
+        h = torch.empty((0, self.cfg.hc, self.cfg.hidden), dtype=BF16, device=dev)
+        pre = torch.empty((0, self.cfg.hc), dtype=F32, device=dev)
+        comp_kv_20 = torch.empty((0, self.cfg.head_dim), dtype=BF16, device=dev)
+        idx_k_20 = torch.empty((0, self.cfg.index_head_dim), dtype=BF16, device=dev)
+        return self.forward(h, pre, comp_kv_20, idx_k_20, all_logits=False)
 
     def forward(
         self,
@@ -876,16 +1191,24 @@ class DeepSeekV41Tail(nn.Module):
         t = h.shape[0]
         if t > self.rope_cos.shape[0]:
             raise ValueError(f"Sequence length {t} exceeds rope cache {self.rope_cos.shape[0]}")
-        pos = torch.arange(t, dtype=torch.long, device=h.device)
-        cos = self.rope_cos[:t]
-        sin = self.rope_sin[:t]
 
-        cidx: torch.Tensor | None = None
         cur_h = h.to(BF16)
         cur_pre = pre.to(F32)
         if torch.is_grad_enabled() and not cur_h.requires_grad:
             cur_h = cur_h.detach().requires_grad_(True)
 
+        if t == 0:
+            if self.ep_size > 1:
+                for layer in self.layers:
+                    cur_h, cur_pre = layer._ffn_step_empty(cur_h, cur_pre)
+            x_out = cur_h[:, 0, :].to(F32)
+            return (x_out @ self.head_weight[:, :1].to(F32)).expand(0, self.head_weight.shape[1])
+
+        pos = torch.arange(t, dtype=torch.long, device=h.device)
+        cos = self.rope_cos[:t]
+        sin = self.rope_sin[:t]
+
+        cidx: torch.Tensor | None = None
         for layer in self.layers:
             if self.grad_checkpointing and torch.is_grad_enabled():
                 # Checkpoint ONLY the attention sub-block; Exl3RoutedExperts already checkpoints
@@ -953,62 +1276,53 @@ class DeepSeekV41Tail(nn.Module):
                     out[f"layers.{li}.attn.wo_a.slice.{g}.lora_B"] = mod.lora_B.detach().to(BF16).cpu().contiguous()
         return out
 
-    def export_lora_safetensors(
+    def save_lora_peft(
         self,
-        out_path: str | Path,
+        out_dir: str | Path,
         *,
-        extra_metadata: dict[str, Any] | None = None,
+        base_model_name_or_path: str | None = None,
+        revision: str | None = None,
+        catpt_metadata: dict[str, Any] | None = None,
         allow_non_serving: bool = False,
+        overwrite: bool = False,
     ) -> Path:
-        out_path = Path(out_path)
+        """Atomically export the tail's LoRA adapters as a standard PEFT directory."""
+        from ..adapter import save_peft_adapter
+
         tensors = self.lora_state_dict()
-        if not allow_non_serving:
-            unsupported = [k for k in tensors if ".attn.wo_a.slice." in k]
-            if unsupported:
-                raise ValueError(
-                    f"wo_a.slice.* LoRA tensors ({unsupported[0]}, ...) are rejected by TensorFold "
-                    "TF_DS_LORA_OVERLAY; target only ('wq_a', 'wq_b', 'wkv', 'wo_b') or pass "
-                    "allow_non_serving=True for PyTorch-only export"
-                )
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        meta = {
-            "format": "catpt-dsv41-lora-v1",
-            "cut_layer": str(self.cut_layer),
-            "lora_r": str(self.lora_r),
-            "lora_alpha": str(self.lora_alpha),
-            "lora_scale": str(self.lora_alpha / self.lora_r if self.lora_r > 0 else 0.0),
-            "target_projections": ",".join(self.target_projections),
-        }
-        if extra_metadata:
-            for k, v in extra_metadata.items():
-                meta[str(k)] = v if isinstance(v, str) else json.dumps(v)
-        save_file(tensors, str(out_path), metadata=meta)
-        return out_path
+        info = save_peft_adapter(
+            out_dir,
+            tensors,
+            lora_r=self.lora_r,
+            lora_alpha=self.lora_alpha,
+            cut_layer=self.cut_layer,
+            base_model_name_or_path=base_model_name_or_path,
+            revision=revision,
+            catpt_metadata=catpt_metadata,
+            allow_non_serving=allow_non_serving,
+            overwrite=overwrite,
+        )
+        return info.adapter_dir
 
-    def load_lora_safetensors(self, path: str | Path) -> None:
-        from safetensors import safe_open
+    def load_lora_peft(
+        self,
+        adapter_dir: str | Path,
+        *,
+        allow_non_serving: bool = False,
+    ) -> Any:
+        """Validate and load a PEFT LoRA directory without partial mutation on error."""
+        from ..adapter import load_peft_adapter
 
-        with safe_open(str(path), framework="pt", device="cpu") as f:
-            meta = f.metadata() or {}
-            tensors = {k: f.get_tensor(k) for k in f.keys()}
+        info, tensors = load_peft_adapter(adapter_dir, allow_non_serving=allow_non_serving)
 
-        if "cut_layer" in meta and int(meta["cut_layer"]) != int(self.cut_layer):
+        if info.cut_layer != int(self.cut_layer):
             raise ValueError(
-                f"LoRA cut_layer mismatch in {path}: got {int(meta['cut_layer'])}, expected {self.cut_layer}"
+                f"LoRA cut_layer mismatch in {adapter_dir}: got {info.cut_layer}, expected {self.cut_layer}"
             )
-        if "lora_r" in meta and int(meta["lora_r"]) != int(self.lora_r):
+        if info.r != int(self.lora_r):
             raise ValueError(
-                f"LoRA rank mismatch in {path}: got {int(meta['lora_r'])}, expected {self.lora_r}"
+                f"LoRA rank mismatch in {adapter_dir}: got {info.r}, expected {self.lora_r}"
             )
-
-        saved_scale = float(meta["lora_scale"]) if "lora_scale" in meta else None
-        saved_alpha = float(meta["lora_alpha"]) if "lora_alpha" in meta else None
-        if saved_scale is not None and saved_alpha is not None and self.lora_r > 0:
-            if abs((saved_alpha / self.lora_r) - saved_scale) > 1e-5:
-                raise ValueError(
-                    f"Inconsistent LoRA metadata in {path}: lora_alpha={saved_alpha}, "
-                    f"lora_r={self.lora_r}, lora_scale={saved_scale}"
-                )
 
         # Validate all keys and exact tensor shapes BEFORE mutating any parameter.
         pairs: list[tuple[CATLoRALinear, str, str]] = []
@@ -1037,35 +1351,29 @@ class DeepSeekV41Tail(nn.Module):
 
         extra = set(tensors.keys()) - expected_keys
         if extra:
-            raise ValueError(f"Unexpected LoRA tensors in {path}: {sorted(extra)[:5]}")
+            raise ValueError(f"Unexpected LoRA tensors in {adapter_dir}: {sorted(extra)[:5]}")
         for mod, ka, kb in pairs:
             if ka not in tensors or kb not in tensors:
-                raise ValueError(f"Missing LoRA pair ({ka}, {kb}) in {path}")
+                raise ValueError(f"Missing LoRA pair ({ka}, {kb}) in {adapter_dir}")
             if tuple(tensors[ka].shape) != tuple(mod.lora_A.shape):
                 raise ValueError(
-                    f"LoRA shape mismatch for {ka} in {path}: got {tuple(tensors[ka].shape)}, "
+                    f"LoRA shape mismatch for {ka} in {adapter_dir}: got {tuple(tensors[ka].shape)}, "
                     f"expected {tuple(mod.lora_A.shape)}"
                 )
             if tuple(tensors[kb].shape) != tuple(mod.lora_B.shape):
                 raise ValueError(
-                    f"LoRA shape mismatch for {kb} in {path}: got {tuple(tensors[kb].shape)}, "
+                    f"LoRA shape mismatch for {kb} in {adapter_dir}: got {tuple(tensors[kb].shape)}, "
                     f"expected {tuple(mod.lora_B.shape)}"
                 )
 
-        new_scale = saved_scale
-        new_alpha = saved_alpha
-        if new_scale is None and new_alpha is not None and self.lora_r > 0:
-            new_scale = new_alpha / self.lora_r
-        elif new_alpha is None and new_scale is not None and self.lora_r > 0:
-            new_alpha = new_scale * self.lora_r
+        new_scale = float(info.scale)
+        new_alpha = float(info.lora_alpha)
 
         with torch.no_grad():
             for mod, ka, kb in pairs:
                 mod.lora_A.copy_(tensors[ka].to(mod.lora_A.device, dtype=mod.lora_A.dtype))
                 mod.lora_B.copy_(tensors[kb].to(mod.lora_B.device, dtype=mod.lora_B.dtype))
-                if new_scale is not None:
-                    mod.scale = new_scale
-                if new_alpha is not None:
-                    mod.lora_alpha = new_alpha
-            if new_alpha is not None:
-                self.lora_alpha = new_alpha
+                mod.scale = new_scale
+                mod.lora_alpha = new_alpha
+            self.lora_alpha = new_alpha
+        return info

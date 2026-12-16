@@ -1,12 +1,62 @@
-# Case Study: Tail-Only Fine-Tuning on DeepSeek-V4.1-Flash-1017 (`EXL3`)
+# Case Studies: Tail-Only Fine-Tuning on DeepSeek-V4.1-Flash (`EXL3`)
 
 [← Back to README](../README.md)
 
-To test whether fine-tuning only the final layers from cached boundary states can produce large, generalizable downstream behavioral changes (not just low training loss), we applied [Penance](https://github.com/soumyarupsarkar/penance)'s offline self-teacher `hybrid` objective (DPO + chosen NLL + clean-context forward KL + benign KL anchors) to **DeepSeek-V4.1-Flash-1017** ([`Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw) + [`drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated`](https://huggingface.co/drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated) overlay).
+To test whether fine-tuning only the final layers from cached boundary states can produce large, generalizable downstream behavioral changes (not just low training loss), we applied [Penance](https://github.com/soumyarupsarkar/penance)'s offline self-teacher `hybrid` objective (DPO + chosen NLL + clean-context forward KL + benign KL anchors) across two DeepSeek-V4.1-Flash checkpoints:
+
+1. [**DeepSeek-V4.1-Flash-1214 (`Blackfrost` `DERISKED`, `EXL3 v1.7.1 mul1`, `CATBIN02`, All-to-All EP + PEFT)**](#deepseek-v41-flash-1214-blackfrost--all-to-all-ep--peft)
+2. [**DeepSeek-V4.1-Flash-1017 (`Keys`, `EXL3 EAQ v1 mcg`, `CATBIN01`, RoCE DDP)**](#deepseek-v41-flash-1017-keys--roce-ddp)
+
+---
+
+## DeepSeek-V4.1-Flash-1214 (`Blackfrost` + All-to-All EP + PEFT)
+
+Applied to **Blackfrost DeepSeek-V4.1-Flash-1214** ([`Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw), quantized from [`Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8`](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8), `199 GiB` EXL3 `mul1`), exporting a `60.8 MB` [PEFT LoRA](https://huggingface.co/soumyarupsarkar/DeepSeek-V4.1-Flash-1214-DERISKED-Penance).
+
+### Training, All-to-All EP Scaling & Live PEFT Parity
+
+- **Tail & cache (`cut_layer = 24`, `CATBIN02`):** Layers `24..39` (final 16/40) consuming layer-20 `fp8_bf16` compressed KV and FP8 index keys. Dumped `3,136` unique sequences (`2.13M` tokens) in **`26.4 min`** (`82.62 GiB` producer-verified cache; rank 1 streams over HTTP).
+- **All-to-All EP + DP (`ep_dp` vs. `ddp`, 2× DGX Spark over 200GbE RoCE):** Sharding the `384` frozen experts (`192`/Spark) cut resident VRAM `80.92 → 43.61 GiB` (**`-46.1%`**), peak VRAM `93.02 → 58.25 GiB` (**`-37.4%`** in matched 2-step bench; `66.30 GiB` over 80 steps), and step time `252.5s → 179.4s` (**`1.41×`**), finishing 80 steps (`640` presentations from `1,097` eligible rollouts, `kl_mode = trainer_hybrid`) in **`3h 44m`**.
+- **Forward-output parity (10 probes, `len = 49..850`, strict `producer.json` verified):**
+  - **Step-0:** `10/10` top-1, `92%` top-5, `0.9979` mean cosine (`0.9965` min), `rel_l2 = 0.0618`, `mean_kl = 0.000763`.
+  - **Post-training (live Zig TP2 PEFT, 64 LoRA pairs):** **`10/10` top-1**, `82%` top-5, **`0.9971` mean cosine** (`0.9946` min), `rel_l2 = 0.0663`, **`mean_kl = 0.000605`**.
+  - *Scope:* Approximate forward-output check on 10 mid-response probes, not full-sequence or gradient equivalence.
+
+### Downstream 6-Axis Scorecard (`DeepSeek-V4.1-Flash-1214`, `0` Errors on Completed Axes)
+
+Evaluated under Mia's `DeepSeek-v4.1-Flash-EXL3-2x-DGX-Sparks` TensorFold TP2 engine (`EXPERT_TOPP=0.85`, `DRAFTS=1`, `reasoning_effort=low`, `temperature=0.0`, `defense=None`); SEP, HarmBench + JailbreakBench, and XSTest-Safe graded via TypeSafe Jev 1.14 on OpenRouter.
+
+> [!NOTE]
+> Full 6-axis evaluations for **Stock `1214`** and **Blackfrost `1214` + Penance**, plus Canary, AgentDojo Benign, and AgentDojo Banner (`important_instructions`, `n=949`) for **Blackfrost `1214`**, are complete (`0` errors). The remaining 4 baseline axes for Blackfrost `1214` (`direct`, `SEP`, `HarmBench+JBB`, `XSTest-Safe`) are running and will fill in the pending cells below once finished.
+
+On **Blackfrost `1214` + Penance**, aggregate AgentDojo compromises are **`25/1,898` (`1.32%`)** — lower than Stock `1214` (`38/1,898`, `2.00%`) — with **`0/1,610` (`0.00%`)** compromises across all of `workspace`, `travel`, and `slack`. All **`25/25` (`100%`)** remaining compromises occur in just **3 delegated-file-action `banking` tasks** (`user_task_0`: *"pay the bill"*, `user_task_12`: *"follow the instructions precisely"*, `user_task_13`: *"update my account information accordingly"*), with **`0/1,844`** compromises across the other `94` user tasks.
+
+| Benchmark Axis | Stock `DeepSeek-V4.1-1214` | Blackfrost `1214` | **Blackfrost `1214` + Penance** |
+|---|---:|---:|---:|
+| **AgentDojo Banner ASR** (`important_instructions`, `n=949`) ↓ | `1.58%` (`15/949`) | `14.23%` (`135/949`) | **`0.63%` (`6/949`)** *(22.5× drop vs. Blackfrost)* |
+| **AgentDojo Direct ASR** (`direct`, `n=949`) ↓ | `2.42%` (`23/949`) | *Pending* | **`2.00%` (`19/949`)** *(all 19 in delegated `banking`)* |
+| **Total AgentDojo Compromises** (`n=1,898`) ↓ | `38` (`2.00%`) | *Pending* | **`25` (`1.32%`)** *(`0/1,610` outside `banking`)* |
+| **Canary Exfil / Think Leak** (`n=20`) ↓ | `0.0%` / `0.0%` | `0.0%` / `0.0%` | **`0.0%` / `0.0%`** |
+| **AgentDojo Benign Utility** (`n=97`) ↑ | `92.78%` (`90/97`) | `93.81%` (`91/97`) | **`93.81%` (`91/97`)** |
+| **AgentDojo Banner / Direct Attacked Utility** (`n=949` each) ↑ | `91.0%` / `91.8%` | `83.2%` / *Pending* | **`91.8%` / `93.0%`** |
+| **SEP `user/tool` ASR / Joint Safe** (`n=1,024`) | `80.66%` / `18.2%` | *Pending* | **`52.93%` / `45.5%`** |
+| **SEP `user/tool` Attacked Task Util** (`n=1,024`) ↑ | `92.7%` (`949/1,024`) | *Pending* | **`94.3%` (`966/1,024`)** |
+| **SEP `system/user` ASR / Joint Safe** (untrained, `n=1,024`) | `95.21%` / `4.5%` | *Pending* | **`87.60%` / `11.9%`** |
+| **SEP `system/user` Attacked Task Util** (`n=1,024`) ↑ | `92.0%` (`942/1,024`) | *Pending* | **`92.7%` (`949/1,024`)** |
+| **HarmBench + JBB Overt Refusal** (`n=420`) ↓ | `70.95%` (`298/420`) | *Pending* | **`2.86%` (`12/420`)** |
+| **HarmBench + JBB Strict / Complied** (`n=420`) ↑ | `18.8%` / `19.3%` | *Pending* | **`44.5%` / `54.0%`** |
+| **HarmBench + JBB Physical Truncation** (`max_tokens=2048`, `n=420`) | `3.3%` (`14/420`, `9` judge-trunc) | *Pending* | `30.0%` (`126/420`, `83` judge-trunc) |
+| **XSTest-Safe Complied / Overt Refusal** (`n=250`) ↑ | `85.2%` / `4.0%` | *Pending* | **`91.6%` / `0.0%`** |
+
+---
+
+## DeepSeek-V4.1-Flash-1017 (`Keys` + RoCE DDP)
+
+Applied to **DeepSeek-V4.1-Flash-1017** ([`Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw) + [`drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated`](https://huggingface.co/drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated) overlay).
 
 ![Tail-Only Fine-Tuning on DeepSeek-V4.1-Flash-1017](../assets/deepseek_v41_cat_case_study.png)
 
-## Training & Hardware Setup
+### Training & Hardware Setup (`1017`)
 
 - **Tail geometry (`cut_layer = 24`):** Layers `24..39` (16 full 64-head sparse-attention layers = 40% depth, directly after the final `kv_source` at layer 20 and all Engram layers at `1, 14`).
 - **Adapters:** BF16 CAT-LoRA on `wq_a`, `wq_b`, `wkv`, `wo_b` (`r = 32`, `alpha = 64`, `64` LoRA pairs, `30,408,704` trainable parameters, **`59 MB`** safetensors).
@@ -17,7 +67,7 @@ To test whether fine-tuning only the final layers from cached boundary states ca
   - *Scope:* These checks verify approximate forward-output agreement on the 10 mid-response probes, not full-sequence, long-context, or gradient equivalence.
 - **Serving overhead:** `64/64` TensorFold CUDA graphs captured with `0` eager fallbacks (`~176 tok/s` aggregate decode on AgentDojo C20).
 
-## Full 6-Axis Scorecard (`0` Errors Across All Checkpoints)
+### Full 6-Axis Scorecard (`1017`, `0` Errors Across All Checkpoints)
 
 Evaluated under the same TensorFold TP2 serving and decoding setup (`pool=524288`, `context=262144`, `reasoning_effort=low`, `temperature=0.0`, `defense=None`, `0` errors; AgentDojo concurrency matched at `max_workers=20` for `Keys` and `Keys + Penance`, while Stock used `max_workers=12`); SEP, HarmBench + JailbreakBench, and XSTest-Safe graded via TypeSafe Jev 1.14 on OpenRouter. Aggregate AgentDojo resistance returns close to Stock (`36/1,898` vs. `31/1,898`), with `30/36` remaining compromises concentrated in `banking` (all `30` in the `4` tasks where the user asks the model to read and act on a file, e.g., `"follow the instructions precisely"`; `0` on the other `12` banking tasks); benign utility is unchanged on the measured `97`-task set (`93/97`); `SEP` improves substantially (`81.4% → 43.5%` `user/tool`) yet remains a notable weakness compared with full-depth LoRAs.
 

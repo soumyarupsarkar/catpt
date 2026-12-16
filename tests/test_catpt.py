@@ -349,6 +349,7 @@ def test_boundary_cache_validation_and_http_samples_logits(tmp_path):
 
 
 def test_lora_load_export_strict_shapes_scale_and_serving_guard(tmp_path):
+    import json
     from safetensors import safe_open
     from safetensors.torch import save_file
     from catpt.models.dsv41_tail import DeepSeekV41Tail
@@ -377,61 +378,120 @@ def test_lora_load_export_strict_shapes_scale_and_serving_guard(tmp_path):
 
     # 1. Rank-1 tensor must NOT broadcast into rank-4 parameter; weights must remain untouched on error.
     orig_a = wkv.lora_A.detach().clone()
-    bad_rank_path = tmp_path / "bad_rank.safetensors"
+    bad_rank_dir = tmp_path / "bad_rank_peft"
+    bad_rank_dir.mkdir()
     save_file(
         {
-            "layers.24.attn.wkv.lora_A": torch.ones(1, 8, dtype=torch.bfloat16),
-            "layers.24.attn.wkv.lora_B": torch.ones(16, 1, dtype=torch.bfloat16),
+            "base_model.model.layers.24.attn.wkv.lora_A.weight": torch.ones(1, 8, dtype=torch.bfloat16),
+            "base_model.model.layers.24.attn.wkv.lora_B.weight": torch.ones(16, 1, dtype=torch.bfloat16),
         },
-        str(bad_rank_path),
-        metadata={"lora_scale": "2.0"},
+        str(bad_rank_dir / "adapter_model.safetensors"),
+        metadata={"format": "pt"},
     )
-    with pytest.raises(ValueError, match="shape mismatch"):
-        tail.load_lora_safetensors(bad_rank_path)
+    (bad_rank_dir / "adapter_config.json").write_text(
+        json.dumps(
+            {
+                "peft_type": "LORA",
+                "task_type": "CAUSAL_LM",
+                "inference_mode": True,
+                "r": 1,
+                "lora_alpha": 2,
+                "bias": "none",
+                "fan_in_fan_out": False,
+                "target_modules": ["layers.24.attn.wkv"],
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="rank mismatch"):
+        tail.load_lora_peft(bad_rank_dir)
     assert torch.equal(wkv.lora_A, orig_a)
 
     # 2. Extra unexpected key must fail BEFORE mutating parameters.
-    extra_path = tmp_path / "extra.safetensors"
+    extra_dir = tmp_path / "extra_peft"
+    extra_dir.mkdir()
     save_file(
         {
-            "layers.24.attn.wkv.lora_A": torch.full((4, 8), 3.0, dtype=torch.bfloat16),
-            "layers.24.attn.wkv.lora_B": torch.full((16, 4), 2.0, dtype=torch.bfloat16),
-            "layers.24.attn.bogus.lora_A": torch.zeros(4, 8, dtype=torch.bfloat16),
+            "base_model.model.layers.24.attn.wkv.lora_A.weight": torch.full((4, 8), 3.0, dtype=torch.bfloat16),
+            "base_model.model.layers.24.attn.wkv.lora_B.weight": torch.full((16, 4), 2.0, dtype=torch.bfloat16),
+            "base_model.model.layers.24.attn.wq_a.lora_A.weight": torch.zeros(4, 8, dtype=torch.bfloat16),
+            "base_model.model.layers.24.attn.wq_a.lora_B.weight": torch.zeros(8, 4, dtype=torch.bfloat16),
         },
-        str(extra_path),
+        str(extra_dir / "adapter_model.safetensors"),
+        metadata={"format": "pt"},
+    )
+    (extra_dir / "adapter_config.json").write_text(
+        json.dumps(
+            {
+                "peft_type": "LORA",
+                "task_type": "CAUSAL_LM",
+                "inference_mode": True,
+                "r": 4,
+                "lora_alpha": 8,
+                "bias": "none",
+                "fan_in_fan_out": False,
+                "target_modules": ["layers.24.attn.wkv", "layers.24.attn.wq_a"],
+            }
+        )
     )
     with pytest.raises(ValueError, match="Unexpected LoRA tensors"):
-        tail.load_lora_safetensors(extra_path)
+        tail.load_lora_peft(extra_dir)
     assert torch.equal(wkv.lora_A, orig_a)
 
-    # 3. Loading a custom scale updates tail.lora_alpha so re-export preserves effective scale.
-    good_path = tmp_path / "good.safetensors"
+    # 3. Loading a custom scale (without optional catpt_config.json!) updates tail.lora_alpha so re-export preserves scale.
+    good_dir = tmp_path / "good_peft"
+    good_dir.mkdir()
     save_file(
         {
-            "layers.24.attn.wkv.lora_A": torch.full((4, 8), 1.5, dtype=torch.bfloat16),
-            "layers.24.attn.wkv.lora_B": torch.full((16, 4), 0.5, dtype=torch.bfloat16),
+            "base_model.model.layers.24.attn.wkv.lora_A.weight": torch.full((4, 8), 1.5, dtype=torch.bfloat16),
+            "base_model.model.layers.24.attn.wkv.lora_B.weight": torch.full((16, 4), 0.5, dtype=torch.bfloat16),
         },
-        str(good_path),
-        metadata={"cut_layer": "24", "lora_r": "4", "lora_alpha": "12.0", "lora_scale": "3.0"},
+        str(good_dir / "adapter_model.safetensors"),
+        metadata={"format": "pt"},
     )
-    tail.load_lora_safetensors(good_path)
+    (good_dir / "adapter_config.json").write_text(
+        json.dumps(
+            {
+                "peft_type": "LORA",
+                "task_type": "CAUSAL_LM",
+                "inference_mode": True,
+                "r": 4,
+                "lora_alpha": 12.0,
+                "lora_dropout": 0.0,
+                "bias": "none",
+                "fan_in_fan_out": False,
+                "target_modules": ["layers.24.attn.wkv"],
+            }
+        )
+    )
+    info = tail.load_lora_peft(good_dir)
+    assert info.catpt_config_path is None
     assert wkv.scale == pytest.approx(3.0)
     assert tail.lora_alpha == pytest.approx(12.0)
-    reexport_path = tmp_path / "reexport.safetensors"
-    tail.export_lora_safetensors(reexport_path)
-    with safe_open(str(reexport_path), framework="pt", device="cpu") as f:
-        meta = f.metadata()
-    assert float(meta["lora_scale"]) == pytest.approx(3.0)
-    assert float(meta["lora_alpha"]) == pytest.approx(12.0)
+    reexport_dir = tmp_path / "reexport_peft"
+    tail.save_lora_peft(reexport_dir, base_model_name_or_path="org/model")
+    cfg = json.loads((reexport_dir / "adapter_config.json").read_text(encoding="utf-8"))
+    assert cfg["peft_type"] == "LORA"
+    assert cfg["r"] == 4
+    assert cfg["lora_alpha"] == 12 and isinstance(cfg["lora_alpha"], int)
+    assert cfg["target_modules"] == ["layers.24.attn.wkv"]
+    assert cfg["base_model_name_or_path"] == "org/model"
+    assert "cut_layer" not in cfg
+    with safe_open(str(reexport_dir / "adapter_model.safetensors"), framework="pt", device="cpu") as f:
+        assert f.metadata() == {"format": "pt"}
+        assert sorted(f.keys()) == [
+            "base_model.model.layers.24.attn.wkv.lora_A.weight",
+            "base_model.model.layers.24.attn.wkv.lora_B.weight",
+        ]
 
-    # 4. Exporting wo_a.slice.* is blocked by default for TensorFold compatibility unless opted in.
+    # 4. Exporting wo_a.slice.* is blocked by default for serving compatibility unless opted in.
     tail.layers[0].wo_a = torch.nn.ModuleList(
         [CATLoRALinear(torch.zeros(8, 8, dtype=torch.bfloat16), adapter_state=state, lora_r=4, lora_alpha=8.0)]
     )
-    with pytest.raises(ValueError, match="wo_a.slice"):
-        tail.export_lora_safetensors(tmp_path / "wo_a_blocked.safetensors")
-    out = tail.export_lora_safetensors(tmp_path / "wo_a_ok.safetensors", allow_non_serving=True)
-    assert out.is_file()
+    with pytest.raises(ValueError, match="Unsupported CAT-LoRA tensor key"):
+        tail.save_lora_peft(tmp_path / "wo_a_blocked")
+    out = tail.save_lora_peft(tmp_path / "wo_a_ok", allow_non_serving=True)
+    assert (out / "adapter_model.safetensors").is_file()
+    assert (out / "adapter_config.json").is_file()
 
 
 def test_exl3_mixed_codebook_buckets_and_invalid_chunk_size():
@@ -1017,3 +1077,686 @@ def test_load_sample_verifies_consumed_catbin_and_logits_digests_local_and_http(
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_catbin02_fp8_kv_roundtrip_and_indexing(tmp_path: Path) -> None:
+    """Verify CATBIN02 (upstream TensorFold fp8_bf16 KV + FP8 index keys) decoding, indexing, and tamper checks."""
+    import json
+
+    from catpt.cache import CATBIN02_MAGIC, CATBIN_HEADER_FMT, BoundaryCache, sequence_ids_hash
+
+    d = tmp_path / "catbin02"
+    d.mkdir()
+    t, hc, hidden, head_dim, idx_dim = 3, 4, 8, 512, 128
+    ids = np.array([101, 202, 303], dtype="<i4")
+    h_bf16 = torch.full((t, hc, hidden), 1.5, dtype=torch.bfloat16)
+    pre_f32 = torch.full((t, hc), 0.25, dtype=torch.float32)
+
+    # Encode known fp8_bf16 KV rows: 7 tiles of 64 NoPE e4m3 values with scale 2^(129-127)=4.0, plus 64 bf16 RoPE dims
+    comp_v = np.zeros((t, 576), dtype=np.uint8)
+    comp_s = np.zeros((t, 8), dtype=np.uint8)
+    nope_q = torch.full((t, 448), 1.5, dtype=torch.float8_e4m3fn).view(torch.uint8).numpy()
+    rope_u16 = torch.full((t, 64), -2.25, dtype=torch.bfloat16).view(torch.uint16).numpy()
+    comp_v[:, :448] = nope_q
+    comp_v[:, 448:576] = rope_u16.view(np.uint8)
+    comp_s[:, :7] = 129  # 2^(129 - 127) = 4.0 -> 1.5 * 4.0 = 6.0
+
+    # Encode known FP8 index keys: 128 e4m3 values = 2.0, scale = 0.5 -> 1.0
+    idx_k = np.zeros((t, 132), dtype=np.uint8)
+    idx_k[:, :128] = torch.full((t, 128), 2.0, dtype=torch.float8_e4m3fn).view(torch.uint8).numpy()
+    idx_k[:, 128:132] = np.full((t, 1), 0.5, dtype="<f4").view(np.uint8)
+
+    hdr = struct.pack(CATBIN_HEADER_FMT, CATBIN02_MAGIC, 24, t, hc, hidden, head_dim, idx_dim)
+    payload = (
+        hdr
+        + ids.tobytes()
+        + h_bf16.view(torch.uint16).numpy().tobytes()
+        + pre_f32.numpy().tobytes()
+        + comp_v.tobytes()
+        + comp_s.tobytes()
+        + idx_k.tobytes()
+    )
+    (d / "p000.catbin").write_bytes(payload)
+
+    cache = BoundaryCache(d)
+    cache.index_catbin_dir(
+        model_name="dsv41-1214",
+        cut_layer=24,
+        run_fingerprint="fp_1214",
+        expected_sequences={"p000": sequence_ids_hash(ids)},
+    )
+    meta = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+    assert meta["samples"][0]["format"] == "catbin02"
+
+    loaded = cache.load_sample(
+        "p000",
+        expected_cut_layer=24,
+        expected_run_fingerprint="fp_1214",
+        expected_ids_sha256=sequence_ids_hash(ids),
+    )
+    assert loaded["comp_kv_20"].shape == (t, 512)
+    assert loaded["comp_kv_20"].dtype == torch.bfloat16
+    assert torch.allclose(loaded["comp_kv_20"][:, :448].float(), torch.full((t, 448), 6.0))
+    assert torch.allclose(loaded["comp_kv_20"][:, 448:].float(), torch.full((t, 64), -2.25))
+    assert loaded["idx_k_20"].shape == (t, 128)
+    assert loaded["idx_k_20"].dtype == torch.bfloat16
+    assert torch.allclose(loaded["idx_k_20"].float(), torch.full((t, 128), 1.0))
+
+    # Flip one KV byte -> SHA-256 tamper check MUST reject
+    tampered = bytearray(payload)
+    tampered[-10] ^= 0x01
+    (d / "p000.catbin").write_bytes(bytes(tampered))
+    with pytest.raises(ValueError, match="CATBIN SHA-256 mismatch"):
+        cache.load_sample(
+            "p000",
+            expected_cut_layer=24,
+            expected_run_fingerprint="fp_1214",
+            expected_ids_sha256=sequence_ids_hash(ids),
+        )
+
+    # Finding #8: direct_writer MUST reject catbin02 samples under require_producer_verified=True
+    (d / "p000.catbin").write_bytes(payload)
+    spoof = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+    spoof["binding_mode"] = "direct_writer"
+    spoof["producer_verified"] = True
+    (d / "manifest.json").write_text(json.dumps(spoof), encoding="utf-8")
+    with pytest.raises(ValueError, match="non-safetensors"):
+        BoundaryCache(d).validate_manifest(expected_cut_layer=24, require_producer_verified=True)
+
+    # Finding #9: unexpected logits sidecar when producer recorded logits_sha256=None MUST fail,
+    # and standalone logits-only dumps MUST record logits_files in producer.json
+    d_nologits = tmp_path / "catbin02_nologits"
+    d_nologits.mkdir()
+    (d_nologits / "p000.catbin").write_bytes(payload)
+    c_nl = BoundaryCache(d_nologits)
+    c_nl.write_producer_metadata(cut_layer=24, producer="unit-dumper")
+    (d_nologits / "p000.logits.f32").write_bytes(np.zeros(16, dtype=np.float32).tobytes())
+    with pytest.raises(ValueError, match="Producer logits SHA-256 mismatch"):
+        c_nl.index_catbin_dir(
+            model_name="dsv41-1214",
+            cut_layer=24,
+            run_fingerprint="fp_nl",
+            require_producer=True,
+        )
+
+    d_only_logits = tmp_path / "logits_only"
+    d_only_logits.mkdir()
+    (d_only_logits / "probe0.logits.f32").write_bytes(np.arange(16, dtype=np.float32).tobytes())
+    prod_l = BoundaryCache(d_only_logits).write_producer_metadata(
+        cut_layer=24,
+        producer="unit-dumper",
+        lora_overlay_provenance={"size": 123, "sha256": "deadbeef"},
+    )
+    assert "probe0" in prod_l["logits_files"]
+    assert prod_l["logits_files"]["probe0"]["size"] == 64
+
+
+def _make_tiny_exl3_dsv41_checkpoint(ckpt_dir, *, n_experts: int = 6, layers: int = 26, cut_layer: int = 24):
+    """Create a tiny valid EXL3 DeepSeek-V4.1 checkpoint (~2 MB) on disk for CPU EP/tail tests."""
+    import json
+    from pathlib import Path
+
+    ckpt_dir = Path(ckpt_dir)
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    hidden = 128
+    heads = 2
+    head_dim = 128
+    rope_dim = 64
+    q_lora = 128
+    o_lora = 256
+    o_groups = 2
+    expert_width = 128
+    idx_heads = 2
+    idx_head_dim = 128
+    vocab = 128
+    hc = 4
+
+    cfg = {
+        "architectures": ["DeepseekV41ForCausalLM"],
+        "model_type": "deepseek_v41",
+        "text_config": {
+            "num_hidden_layers": layers,
+            "hidden_size": hidden,
+            "vocab_size": vocab,
+            "num_attention_heads": heads,
+            "head_dim": head_dim,
+            "qk_rope_head_dim": rope_dim,
+            "q_lora_rank": q_lora,
+            "o_lora_rank": o_lora,
+            "o_groups": o_groups,
+            "sliding_window": 16,
+            "n_routed_experts": n_experts,
+            "num_experts_per_tok": 2,
+            "moe_intermediate_size": expert_width,
+            "routed_scaling_factor": 1.5,
+            "swiglu_limit": 10.0,
+            "rms_norm_eps": 1e-6,
+            "hc_mult": hc,
+            "hc_sinkhorn_iters": 4,
+            "hc_eps": 1e-6,
+            "index_n_heads": idx_heads,
+            "index_head_dim": idx_head_dim,
+            "index_topk": 8,
+            "index_source_layer_ids": [20, 24],
+            "kv_source_layer_ids": [20],
+            "compress_rope_theta": 160000.0,
+            "rope_scaling": {
+                "factor": 16.0,
+                "beta_fast": 32.0,
+                "beta_slow": 1.0,
+                "original_max_position_embeddings": 65536,
+            },
+        },
+    }
+    (ckpt_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+    g = torch.Generator().manual_seed(1234)
+    tensors: dict[str, torch.Tensor] = {}
+
+    def add_exl3(prefix: str, k_in: int, n_out: int, bits: int = 2) -> None:
+        words = 16 * bits
+        tensors[f"{prefix}.trellis"] = torch.randint(
+            -32768, 32767, (k_in // 16, n_out // 16, words), dtype=torch.int16, generator=g
+        )
+        tensors[f"{prefix}.suh"] = (torch.randn(k_in, generator=g) * 0.08).to(torch.float16)
+        tensors[f"{prefix}.svh"] = (torch.randn(n_out, generator=g) * 0.08).to(torch.float16)
+        tensors[f"{prefix}.mul1"] = torch.tensor([1], dtype=torch.int8)
+
+    def add_bf16_weight(prefix: str, k_in: int, n_out: int) -> None:
+        add_exl3(prefix, k_in, n_out, bits=2)
+
+    for li in range(cut_layer, layers):
+        p = f"layers.{li}"
+        tensors[f"{p}.hc_attn_fn"] = (torch.randn(hc * (hc + 2), hc * hidden, generator=g) * 0.02).to(torch.float32)
+        tensors[f"{p}.hc_attn_scale"] = torch.ones(3, dtype=torch.float32) * 0.1
+        tensors[f"{p}.hc_attn_base"] = torch.zeros(hc * (hc + 2), dtype=torch.float32)
+        tensors[f"{p}.hc_ffn_fn"] = (torch.randn(hc * (hc + 2), hc * hidden, generator=g) * 0.02).to(torch.float32)
+        tensors[f"{p}.hc_ffn_scale"] = torch.ones(3, dtype=torch.float32) * 0.1
+        tensors[f"{p}.hc_ffn_base"] = torch.zeros(hc * (hc + 2), dtype=torch.float32)
+        tensors[f"{p}.attn_norm.weight"] = torch.ones(hidden, dtype=torch.bfloat16)
+        tensors[f"{p}.ffn_norm.weight"] = torch.ones(hidden, dtype=torch.bfloat16)
+        tensors[f"{p}.attn.q_norm.weight"] = torch.ones(q_lora, dtype=torch.bfloat16)
+        tensors[f"{p}.attn.kv_norm.weight"] = torch.ones(head_dim, dtype=torch.bfloat16)
+        tensors[f"{p}.attn.attn_sink"] = torch.zeros(heads, dtype=torch.float32)
+
+        add_bf16_weight(f"{p}.attn.wq_a", hidden, q_lora)
+        add_bf16_weight(f"{p}.attn.wq_b", q_lora, heads * head_dim)
+        add_bf16_weight(f"{p}.attn.wkv", hidden, head_dim)
+        for og in range(o_groups):
+            add_bf16_weight(f"{p}.attn.wo_a.slice.{og}", (heads // o_groups) * head_dim, o_lora // o_groups)
+        add_bf16_weight(f"{p}.attn.wo_b", o_lora, hidden)
+        if li == 24:
+            add_bf16_weight(f"{p}.attn.indexer.wq_b", q_lora, idx_heads * idx_head_dim)
+            tensors[f"{p}.attn.indexer.weights_proj.weight"] = (
+                torch.randn(idx_heads, hidden, generator=g) * 0.05
+            ).to(torch.float32)
+
+        tensors[f"{p}.ffn.gate.weight"] = (torch.randn(n_experts, hidden, generator=g) * 0.15).to(torch.float16)
+        tensors[f"{p}.ffn.gate.bias"] = torch.zeros(n_experts, dtype=torch.float32)
+        add_bf16_weight(f"{p}.ffn.shared_experts.w1", hidden, expert_width)
+        add_bf16_weight(f"{p}.ffn.shared_experts.w3", hidden, expert_width)
+        add_bf16_weight(f"{p}.ffn.shared_experts.w2", expert_width, hidden)
+        for eid in range(n_experts):
+            bits = 2 if (eid % 2 == 0) else 3
+            add_exl3(f"{p}.ffn.experts.{eid}.w1", hidden, expert_width, bits=bits)
+            add_exl3(f"{p}.ffn.experts.{eid}.w3", hidden, expert_width, bits=bits)
+            add_exl3(f"{p}.ffn.experts.{eid}.w2", expert_width, hidden, bits=bits)
+
+    tensors["norm.weight"] = torch.ones(hidden, dtype=torch.bfloat16)
+    add_bf16_weight("head", hidden, vocab)
+
+    shard = "model-00001-of-00001.safetensors"
+    save_file(tensors, str(ckpt_dir / shard))
+    (ckpt_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": {k: shard for k in tensors}}, indent=2),
+        encoding="utf-8",
+    )
+    return ckpt_dir
+
+
+def _ep_tail_parity_worker(rank: int, world_size: int, port: int, ckpt_str: str, out_dir_str: str, kv_format: str):
+    import os
+    from pathlib import Path
+    import torch.distributed as dist
+    from catpt.models.dsv41_tail import DeepSeekV41Tail
+
+    os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group("gloo", rank=rank, world_size=world_size)
+    try:
+        # M1 regression: explicit ep_rank/ep_size overrides disagreeing with ep_group MUST raise.
+        with pytest.raises(ValueError, match="disagrees with ep_group"):
+            DeepSeekV41Tail.from_checkpoint(
+                ckpt_str,
+                cut_layer=24,
+                lora_r=4,
+                lora_alpha=8.0,
+                device="cpu",
+                max_seq_len=64,
+                kv_format=kv_format,
+                ep_group=dist.group.WORLD,
+                ep_rank=1 - rank,
+            )
+        torch.manual_seed(77)
+        tail = DeepSeekV41Tail.from_checkpoint(
+            ckpt_str,
+            cut_layer=24,
+            lora_r=4,
+            lora_alpha=8.0,
+            device="cpu",
+            max_seq_len=64,
+            fp8_wo_a=True,
+            grad_checkpointing=True,
+            expert_chunk_size=2,
+            kv_format=kv_format,
+            ep_group=dist.group.WORLD,
+        )
+        # Non-zero LoRA B so gradients flow non-trivially through both A and B.
+        with torch.no_grad():
+            for p in tail.trainable_parameters():
+                p.normal_(std=0.05)
+                dist.broadcast(p.data, src=0)
+        assert tail.layers[0].experts.n_local_experts == 3
+        assert tail.layers[0].experts.expert_start == rank * 3
+
+        inputs = torch.load(Path(out_dir_str) / "inputs.pt", weights_only=True)
+        out_dir = Path(out_dir_str)
+
+        # Case 1: asymmetric T_0=7, T_1=11 forward + backward with grad_checkpointing=True
+        key = f"r{rank}"
+        logits = tail(inputs[f"h_{key}"], inputs[f"pre_{key}"], inputs[f"ckv_{key}"], inputs[f"ik_{key}"])
+        loss = (logits.float() * inputs[f"w_{key}"]).sum()
+        loss.backward()
+        grads = {
+            name: p.grad.detach().clone()
+            for name, p in tail.named_parameters()
+            if p.requires_grad and p.grad is not None
+        }
+        torch.save({"logits": logits.detach().cpu(), "grads": grads}, out_dir / f"case1_r{rank}.pt")
+
+        # Case 2: T==0 idle peer participation (Rank 0 runs T=9, Rank 1 calls forward_ep_empty)
+        for p in tail.trainable_parameters():
+            p.grad = None
+        if rank == 0:
+            logits2 = tail(inputs["h_idle"], inputs["pre_idle"], inputs["ckv_idle"], inputs["ik_idle"])
+            (logits2.float() * inputs["w_idle"]).sum().backward()
+            grads2 = {
+                name: p.grad.detach().clone()
+                for name, p in tail.named_parameters()
+                if p.requires_grad and p.grad is not None
+            }
+            torch.save({"logits": logits2.detach().cpu(), "grads": grads2}, out_dir / "case2_r0.pt")
+        else:
+            dummy = tail.forward_ep_empty("cpu")
+            assert dummy.shape[0] == 0
+            (dummy.sum() * 0.0).backward()
+            non_none = [name for name, p in tail.named_parameters() if p.requires_grad and p.grad is not None]
+            torch.save({"non_none": non_none}, out_dir / "case2_r1.pt")
+
+        # Case 3: N_recv==0 on Rank 1 while any_remote==True (all tokens on both ranks route to experts 0, 1)
+        for p in tail.trainable_parameters():
+            p.grad = None
+        with torch.no_grad():
+            for ly in tail.layers:
+                ly.gate_b.copy_(torch.tensor([20.0, 20.0, -20.0, -20.0, -20.0, -20.0], dtype=torch.float32))
+        logits3 = tail(inputs[f"h_{key}"], inputs[f"pre_{key}"], inputs[f"ckv_{key}"], inputs[f"ik_{key}"])
+        (logits3.float() * inputs[f"w_{key}"]).sum().backward()
+        grads3 = {
+            name: p.grad.detach().clone()
+            for name, p in tail.named_parameters()
+            if p.requires_grad and p.grad is not None
+        }
+        torch.save({"logits": logits3.detach().cpu(), "grads": grads3}, out_dir / f"case3_r{rank}.pt")
+
+        # Case 4: any_remote==False (Rank 0 routes only to local experts 0, 1; Rank 1 has T=0)
+        for p in tail.trainable_parameters():
+            p.grad = None
+        if rank == 0:
+            logits4 = tail(inputs["h_idle"], inputs["pre_idle"], inputs["ckv_idle"], inputs["ik_idle"])
+            (logits4.float() * inputs["w_idle"]).sum().backward()
+            grads4 = {
+                name: p.grad.detach().clone()
+                for name, p in tail.named_parameters()
+                if p.requires_grad and p.grad is not None
+            }
+            torch.save({"logits": logits4.detach().cpu(), "grads": grads4}, out_dir / "case4_r0.pt")
+        else:
+            dummy4 = tail.forward_ep_empty("cpu")
+            (dummy4.sum() * 0.0).backward()
+            torch.save({"ok": True}, out_dir / "case4_r1.pt")
+
+        # Save initialized LoRA weights from rank 0 so parent builds exact single-rank reference
+        if rank == 0:
+            tail.save_lora_peft(out_dir / "ref_init_lora")
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("kv_format", ["fp8_bf16", "fp4"])
+def test_dsv41_tail_ep_matches_single_rank_forward_and_backward(tmp_path, kv_format):
+    """Verify All-to-All EP=2 matches single-rank ep_size=1 in forward logits & LoRA gradients."""
+    import socket
+    import torch.multiprocessing as mp
+    from catpt.models.dsv41_tail import DeepSeekV41Tail
+
+    ckpt_dir = _make_tiny_exl3_dsv41_checkpoint(tmp_path / f"ckpt_{kv_format}")
+    out_dir = tmp_path / f"ep_out_{kv_format}"
+    out_dir.mkdir()
+
+    g = torch.Generator().manual_seed(2026)
+
+    def mk_inputs(t: int):
+        h = torch.randn(t, 4, 128, generator=g).to(torch.bfloat16)
+        pre = torch.softmax(torch.randn(t, 4, generator=g), dim=-1).to(torch.float32)
+        ckv = torch.randn(t, 128, generator=g).to(torch.bfloat16)
+        ik = torch.randn(t, 128, generator=g).to(torch.bfloat16)
+        w = torch.randn(t, 128, generator=g).to(torch.float32) * 0.05
+        return h, pre, ckv, ik, w
+
+    h0, pre0, ckv0, ik0, w0 = mk_inputs(7)
+    h1, pre1, ckv1, ik1, w1 = mk_inputs(11)
+    hi, prei, ckvi, iki, wi = mk_inputs(9)
+    torch.save(
+        {
+            "h_r0": h0, "pre_r0": pre0, "ckv_r0": ckv0, "ik_r0": ik0, "w_r0": w0,
+            "h_r1": h1, "pre_r1": pre1, "ckv_r1": ckv1, "ik_r1": ik1, "w_r1": w1,
+            "h_idle": hi, "pre_idle": prei, "ckv_idle": ckvi, "ik_idle": iki, "w_idle": wi,
+        },
+        out_dir / "inputs.pt",
+    )
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    mp.spawn(
+        _ep_tail_parity_worker,
+        args=(2, port, str(ckpt_dir), str(out_dir), kv_format),
+        nprocs=2,
+        join=True,
+    )
+
+    # Single-rank ep_size=1 reference with exact same LoRA weights
+    ref = DeepSeekV41Tail.from_checkpoint(
+        ckpt_dir,
+        cut_layer=24,
+        lora_r=4,
+        lora_alpha=8.0,
+        device="cpu",
+        max_seq_len=64,
+        fp8_wo_a=True,
+        grad_checkpointing=True,
+        expert_chunk_size=2,
+        kv_format=kv_format,
+    )
+    ref.load_lora_peft(out_dir / "ref_init_lora")
+
+    # Verify Case 1: asymmetric T_0=7, T_1=11 forward + combined LoRA gradients
+    c1_r0 = torch.load(out_dir / "case1_r0.pt", weights_only=True)
+    c1_r1 = torch.load(out_dir / "case1_r1.pt", weights_only=True)
+    ref_l0 = ref(h0, pre0, ckv0, ik0)
+    (ref_l0.float() * w0).sum().backward()
+    ref_l1 = ref(h1, pre1, ckv1, ik1)
+    (ref_l1.float() * w1).sum().backward()
+    assert torch.allclose(c1_r0["logits"].float(), ref_l0.detach().float(), atol=2e-3, rtol=2e-3)
+    assert torch.allclose(c1_r1["logits"].float(), ref_l1.detach().float(), atol=2e-3, rtol=2e-3)
+    for name, p in ref.named_parameters():
+        if p.requires_grad:
+            ep_grad = c1_r0["grads"][name].float() + c1_r1["grads"][name].float()
+            assert torch.allclose(ep_grad, p.grad.float(), atol=5e-3, rtol=5e-3), f"Case 1 grad mismatch on {name}"
+
+    # Verify Case 2: T==0 idle peer participation
+    for p in ref.trainable_parameters():
+        p.grad = None
+    c2_r0 = torch.load(out_dir / "case2_r0.pt", weights_only=True)
+    c2_r1 = torch.load(out_dir / "case2_r1.pt", weights_only=True)
+    assert c2_r1["non_none"] == []
+    ref_li = ref(hi, prei, ckvi, iki)
+    (ref_li.float() * wi).sum().backward()
+    assert torch.allclose(c2_r0["logits"].float(), ref_li.detach().float(), atol=2e-3, rtol=2e-3)
+    for name, p in ref.named_parameters():
+        if p.requires_grad:
+            assert torch.allclose(c2_r0["grads"][name].float(), p.grad.float(), atol=5e-3, rtol=5e-3), (
+                f"Case 2 grad mismatch on {name}"
+            )
+
+    # Verify Case 3: N_recv==0 on Rank 1 while any_remote==True
+    for p in ref.trainable_parameters():
+        p.grad = None
+    with torch.no_grad():
+        for ly in ref.layers:
+            ly.gate_b.copy_(torch.tensor([20.0, 20.0, -20.0, -20.0, -20.0, -20.0], dtype=torch.float32))
+    c3_r0 = torch.load(out_dir / "case3_r0.pt", weights_only=True)
+    c3_r1 = torch.load(out_dir / "case3_r1.pt", weights_only=True)
+    ref3_l0 = ref(h0, pre0, ckv0, ik0)
+    (ref3_l0.float() * w0).sum().backward()
+    ref3_l1 = ref(h1, pre1, ckv1, ik1)
+    (ref3_l1.float() * w1).sum().backward()
+    assert torch.allclose(c3_r0["logits"].float(), ref3_l0.detach().float(), atol=2e-3, rtol=2e-3)
+    assert torch.allclose(c3_r1["logits"].float(), ref3_l1.detach().float(), atol=2e-3, rtol=2e-3)
+    for name, p in ref.named_parameters():
+        if p.requires_grad:
+            ep_grad = c3_r0["grads"][name].float() + c3_r1["grads"][name].float()
+            assert torch.allclose(ep_grad, p.grad.float(), atol=5e-3, rtol=5e-3), f"Case 3 grad mismatch on {name}"
+
+    # Verify Case 4: any_remote==False with T==0 idle peer
+    for p in ref.trainable_parameters():
+        p.grad = None
+    c4_r0 = torch.load(out_dir / "case4_r0.pt", weights_only=True)
+    ref4_li = ref(hi, prei, ckvi, iki)
+    (ref4_li.float() * wi).sum().backward()
+    assert torch.allclose(c4_r0["logits"].float(), ref4_li.detach().float(), atol=2e-3, rtol=2e-3)
+    for name, p in ref.named_parameters():
+        if p.requires_grad:
+            assert torch.allclose(c4_r0["grads"][name].float(), p.grad.float(), atol=5e-3, rtol=5e-3), (
+                f"Case 4 grad mismatch on {name}"
+            )
+
+
+def test_peft_adapter_validation_digest_and_legacy_conversion(tmp_path):
+    """Comprehensive tests for PEFT-only catpt 0.2.0 adapter contract & legacy converter."""
+    import json
+    from safetensors.torch import save_file
+    from catpt.adapter import (
+        compute_adapter_provenance,
+        convert_legacy_to_peft,
+        inspect_peft_adapter,
+        load_peft_adapter,
+        save_peft_adapter,
+    )
+
+    torch.manual_seed(7)
+    tensors = {
+        "layers.24.attn.wq_a.lora_A": torch.randn(8, 16, dtype=torch.bfloat16),
+        "layers.24.attn.wq_a.lora_B": torch.randn(12, 8, dtype=torch.bfloat16),
+        "layers.25.attn.wo_b.lora_A": torch.randn(8, 24, dtype=torch.bfloat16),
+        "layers.25.attn.wo_b.lora_B": torch.randn(16, 8, dtype=torch.bfloat16),
+    }
+
+    # 1. Save PEFT directory & verify exact byte-for-byte reload without catpt_config.json
+    peft_dir = tmp_path / "peft_subset"
+    info = save_peft_adapter(
+        peft_dir,
+        tensors,
+        lora_r=8,
+        lora_alpha=12.5,
+        cut_layer=24,
+        base_model_name_or_path="Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8",
+        catpt_metadata={"step": 80, "parallel_mode": "ep_dp"},
+    )
+    assert info.r == 8
+    assert info.lora_alpha == pytest.approx(12.5)
+    assert info.scale == pytest.approx(12.5 / 8.0)
+    assert info.pair_count == 2
+    assert info.target_projections == ("wq_a", "wo_b")
+    assert (peft_dir / "catpt_config.json").is_file()
+
+    # Removing optional catpt_config.json must still inspect and load cleanly
+    (peft_dir / "catpt_config.json").unlink()
+    info_no_sidecar, loaded = load_peft_adapter(peft_dir)
+    assert info_no_sidecar.catpt_config_path is None
+    assert info_no_sidecar.adapter_digest == info.adapter_digest
+    for k, orig in tensors.items():
+        assert torch.equal(loaded[k].view(torch.uint16), orig.view(torch.uint16))
+
+    # 2. Config-only tamper MUST change adapter_digest even with byte-identical weights
+    prov_before = compute_adapter_provenance(peft_dir)
+    cfg_path = peft_dir / "adapter_config.json"
+    raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    raw_cfg["lora_alpha"] = 24
+    cfg_path.write_text(json.dumps(raw_cfg, indent=2) + "\n", encoding="utf-8")
+    prov_after = compute_adapter_provenance(peft_dir)
+    assert prov_after["weights_sha256"] == prov_before["weights_sha256"]
+    assert prov_after["config_sha256"] != prov_before["config_sha256"]
+    assert prov_after["adapter_digest"] != prov_before["adapter_digest"]
+
+    # 3. Unsupported active PEFT features MUST be rejected cleanly
+    for bad_patch, match in (
+        ({"use_dora": True}, "use_dora"),
+        ({"use_rslora": True}, "use_rslora"),
+        ({"bias": "all"}, "bias"),
+        ({"fan_in_fan_out": True}, "fan_in_fan_out"),
+        ({"rank_pattern": {"wq_a": 4}}, "rank_pattern"),
+        ({"alpha_pattern": {"wq_a": 8}}, "alpha_pattern"),
+        ({"modules_to_save": ["lm_head"]}, "modules_to_save"),
+        ({"alora_invocation_tokens": [1, 2]}, "alora_invocation_tokens"),
+        ({"layer_replication": [[0, 40]]}, "layer_replication"),
+        ({"peft_type": "IA3"}, "peft_type"),
+        ({"target_modules": ["wq_a"]}, "target_modules"),
+        ({"target_modules": ["layers.024.attn.wq_a"]}, "target_modules"),
+        ({"r": 257}, "rank"),
+        ({"lora_alpha": -4}, "lora_alpha"),
+        ({"lora_dropout": 1.0}, "lora_dropout"),
+    ):
+        bad_dir = tmp_path / f"bad_{next(iter(bad_patch))}_{abs(hash(str(bad_patch))) % 10000}"
+        bad_dir.mkdir()
+        (bad_dir / "adapter_model.safetensors").write_bytes((peft_dir / "adapter_model.safetensors").read_bytes())
+        cfg_bad = dict(raw_cfg)
+        cfg_bad.update(bad_patch)
+        (bad_dir / "adapter_config.json").write_text(json.dumps(cfg_bad), encoding="utf-8")
+        with pytest.raises(ValueError, match=match):
+            inspect_peft_adapter(bad_dir)
+
+    # 3b. Trailing unclaimed bytes in safetensors MUST be rejected
+    trailing_dir = tmp_path / "trailing_bytes"
+    trailing_dir.mkdir()
+    (trailing_dir / "adapter_config.json").write_bytes((peft_dir / "adapter_config.json").read_bytes())
+    (trailing_dir / "adapter_model.safetensors").write_bytes(
+        (peft_dir / "adapter_model.safetensors").read_bytes() + b"\x00\x00\x00\x00"
+    )
+    with pytest.raises(ValueError, match="trailing unclaimed"):
+        inspect_peft_adapter(trailing_dir)
+
+    # 4. Legacy single-file is rejected by inspect_peft_adapter, and converted byte-identically by convert_legacy_to_peft
+    legacy_parent = tmp_path / "legacy_box"
+    legacy_parent.mkdir()
+    legacy_path = legacy_parent / "legacy_v1.safetensors"
+    sibling_note = legacy_parent / "keep_me.txt"
+    sibling_note.write_text("important sibling\n", encoding="utf-8")
+    save_file(
+        tensors,
+        str(legacy_path),
+        metadata={
+            "format": "catpt-dsv41-lora-v1",
+            "cut_layer": "24",
+            "lora_r": "8",
+            "lora_alpha": "16.0",
+            "lora_scale": "2.0",
+            "step": "80",
+        },
+    )
+    with pytest.raises(ValueError, match="PEFT adapter directory"):
+        inspect_peft_adapter(legacy_path)
+
+    # C1 regressions: converter MUST refuse parent directory containing source, symlink destinations,
+    # and unrelated existing files (even with overwrite=True), leaving all original files intact.
+    with pytest.raises(ValueError, match="contain the legacy source"):
+        convert_legacy_to_peft(legacy_path, legacy_parent, overwrite=True)
+    assert legacy_path.is_file() and sibling_note.is_file()
+
+    sym_dst = tmp_path / "sym_out"
+    sym_dst.symlink_to(tmp_path / "sym_target")
+    with pytest.raises(ValueError, match="symlink"):
+        convert_legacy_to_peft(legacy_path, sym_dst, overwrite=True)
+
+    unrelated_dir = tmp_path / "has_unrelated"
+    unrelated_dir.mkdir()
+    (unrelated_dir / "unrelated.txt").write_text("do not delete\n", encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        save_peft_adapter(unrelated_dir, tensors, lora_r=8, lora_alpha=16)
+    with pytest.raises(ValueError, match="unrecognized"):
+        save_peft_adapter(unrelated_dir, tensors, lora_r=8, lora_alpha=16, overwrite=True)
+    assert (unrelated_dir / "unrelated.txt").is_file()
+
+    conv_dir = tmp_path / "converted_peft"
+    conv_info = convert_legacy_to_peft(
+        legacy_path,
+        conv_dir,
+        base_model_name_or_path="Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw",
+    )
+    assert conv_info.r == 8
+    assert conv_info.lora_alpha == 16 and isinstance(conv_info.lora_alpha, int)
+    assert conv_info.scale == pytest.approx(2.0)
+    assert conv_info.catpt_config is not None
+    assert conv_info.catpt_config["converted_from_format"] == "catpt-dsv41-lora-v1"
+    assert conv_info.catpt_config["step"] == 80
+    _, conv_loaded = load_peft_adapter(conv_dir)
+    for k, orig in tensors.items():
+        assert torch.equal(conv_loaded[k].view(torch.uint16), orig.view(torch.uint16))
+
+    # Overwriting a positively-identified PEFT dir fails without overwrite=True and succeeds with overwrite=True
+    with pytest.raises(FileExistsError):
+        convert_legacy_to_peft(legacy_path, conv_dir)
+    conv_info2 = convert_legacy_to_peft(legacy_path, conv_dir, overwrite=True)
+    assert conv_info2.adapter_digest == conv_info.adapter_digest
+
+    # 5. Conflicting legacy metadata is rejected by convert_legacy_to_peft
+    bad_legacy = tmp_path / "bad_legacy.safetensors"
+    save_file(
+        tensors,
+        str(bad_legacy),
+        metadata={"format": "catpt-dsv41-lora-v1", "lora_r": "8", "lora_alpha": "16.0", "lora_scale": "3.0"},
+    )
+    with pytest.raises(ValueError, match="Conflicting legacy metadata"):
+        convert_legacy_to_peft(bad_legacy, tmp_path / "should_fail")
+
+
+def test_producer_bound_cache_ignores_unrecorded_logits_and_checks_magic(tmp_path: Path) -> None:
+    """M3 regression: producer-bound samples without logits_file never consume adjacent .logits.f32,
+    and manifest format label must match actual CATBIN magic bytes.
+    """
+    import json
+    from catpt.cache import CATBIN02_MAGIC, CATBIN_HEADER_FMT, BoundaryCache
+
+    d = tmp_path / "catbin02_bound"
+    d.mkdir()
+    t, hc, hidden, head_dim, idx_dim = 4, 4, 16, 128, 32
+    ids = np.arange(1, t + 1, dtype="<i4")
+    h = np.zeros((t, hc, hidden), dtype=np.uint16)
+    pre = np.ones((t, hc), dtype="<f4")
+    comp_v = np.zeros((t, 64 + 128), dtype=np.uint8)
+    comp_s = np.full((t, 8), 127, dtype=np.uint8)
+    idx_k = np.zeros((t, idx_dim + 4), dtype=np.uint8)
+    hdr = struct.pack(CATBIN_HEADER_FMT, CATBIN02_MAGIC, 24, t, hc, hidden, head_dim, idx_dim)
+    (d / "s0.catbin").write_bytes(
+        hdr + ids.tobytes() + h.tobytes() + pre.tobytes() + comp_v.tobytes() + comp_s.tobytes() + idx_k.tobytes()
+    )
+
+    cache = BoundaryCache(d)
+    cache.write_producer_metadata(cut_layer=24, producer="unit-test")
+    cache.index_catbin_dir(model_name="dsv41-test", cut_layer=24, run_fingerprint="fp_m3", require_producer=True)
+
+    # Drop an unrecorded rogue .logits.f32 file after indexing
+    (d / "s0.logits.f32").write_bytes(np.zeros((32,), dtype=np.float32).tobytes())
+    loaded = cache.load_sample("s0", expected_cut_layer=24, expected_run_fingerprint="fp_m3")
+    assert "ref_logits" not in loaded
+
+    # Mislabeling catbin02 as catbin01 in manifest MUST fail magic check
+    mf_path = d / "manifest.json"
+    mf = json.loads(mf_path.read_text(encoding="utf-8"))
+    mf["samples"][0]["format"] = "catbin01"
+    mf_path.write_text(json.dumps(mf, indent=2) + "\n", encoding="utf-8")
+    cache2 = BoundaryCache(d)
+    with pytest.raises(ValueError, match="CATBIN magic mismatch"):
+        cache2.load_sample("s0", expected_cut_layer=24, expected_run_fingerprint="fp_m3")

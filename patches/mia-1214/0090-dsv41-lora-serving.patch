@@ -1,0 +1,1115 @@
+From 25c97936ecfc4bf9791fe365a5647457373dc132 Mon Sep 17 00:00:00 2001
+From: catpt <catpt@local>
+Date: Tue, 15 Dec 2026 02:05:34 -0800
+Subject: [PATCH] Patch 1: dsv41 CAT-LoRA serving overlay (TF_DS_LORA_OVERLAY)
+
+---
+ zig/src/families/deepseek_v41/block.zig       |  35 +
+ zig/src/families/deepseek_v41/block_attn.zig  |  29 +-
+ .../deepseek_v41/block_prefill_attn.zig       |  13 +-
+ zig/src/families/deepseek_v41/block_test.zig  |  64 ++
+ zig/src/families/deepseek_v41/cuda_model.zig  |  33 +-
+ zig/src/families/deepseek_v41/cuda_test.zig   |   1 +
+ .../families/deepseek_v41/kernels_replay.zig  |  20 +
+ .../families/deepseek_v41/lora_overlay.zig    | 597 ++++++++++++++++++
+ zig/src/families/deepseek_v41/plain_blas.zig  |  79 ++-
+ 9 files changed, 853 insertions(+), 18 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/lora_overlay.zig
+
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index f4360c4f..e60098dc 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -142,6 +142,8 @@ pub const Options = struct {
+     index_budget: i64 = 256 << 20,
+     /// a row-mode program (batch.zig, rowmode.zig): row blocks score the context bucket's keys; no streamed top-k
+     rows: bool = false,
++    /// TF_DS_LORA_OVERLAY: optional runtime BF16 CAT-LoRA adapter presence bitmask (null: no LoRA)
++    lora: ?@import("lora_overlay.zig").Spec = null,
+ 
+     /// TF_DSV41_MHC_DEFER_AT(_ROWS): a program of `rows` rows issues its deferred launches at the next exchange.
+     pub fn holdsDeferred(o: Options, rows: i64) bool {
+@@ -698,6 +700,39 @@ pub const Emitter = struct {
+     pub const topk = block_index.topk;
+     pub const topkOf = block_index.topkOf;
+ 
++    /// Add BF16 LoRA delta ``out += scale * ((x @ A^T) @ B^T)`` in place when the adapter covers ``(L, proj)``.
++    pub fn loraAdd(
++        e: *Emitter,
++        L: u32,
++        proj: @import("lora_overlay.zig").Proj,
++        x: Arg,
++        out: Arg,
++        k: i64,
++        n_out: i64,
++    ) !void {
++        const spec = e.o.lora orelse return;
++        if (!spec.has(L, proj)) return;
++        const r: i64 = @intCast(spec.r);
++        const pname = @tagName(proj);
++        const a_w = try e.weight("L{d}.attn.{s}.lora_A", .{ L, pname }, .bf16, &.{ r, k });
++        const b_w = try e.weight("L{d}.attn.{s}.lora_B", .{ L, pname }, .bf16, &.{ n_out, r });
++        const tmp = try e.buf("L.lora.tmp", .{}, .bf16, &.{ e.n, r });
++        try e.ext("tf_dsv41_plain_bf16.lora_add", &.{
++            x,
++            a_w,
++            b_w,
++            tmp,
++            out,
++            .{ .i = e.n },
++            .{ .i = n_out },
++            .{ .i = k },
++            .{ .i = r },
++            .{ .i = x.t.stride[0] },
++            .{ .i = out.t.stride[0] },
++            .{ .f = @as(f64, spec.scale) },
++        });
++    }
++
+     // the window -------------------------------------------------------------------------------------------------
+ 
+     /// Every launch of a decode window of `n` rows from `start` over `layers` (ascending), and the head when `head`.
+diff --git a/zig/src/families/deepseek_v41/block_attn.zig b/zig/src/families/deepseek_v41/block_attn.zig
+index 616086c6..14252d0b 100644
+--- a/zig/src/families/deepseek_v41/block_attn.zig
++++ b/zig/src/families/deepseek_v41/block_attn.zig
+@@ -235,11 +235,17 @@ pub fn attention(e: *Emitter, L: u32) !void {
+         fused_n += 1;
+     }
+     if (fused_n > 0) try e.fused("x", ps[0..fused_n]);
++    try e.loraAdd(L, .wq_a, x, qa, D, e.cfg.q_lora);
++    try e.loraAdd(L, .wkv, x, kv, D, hd);
++    const has_wqb_lora = if (e.o.lora) |sp| sp.has(L, .wq_b) else false;
++    const has_wob_lora = if (e.o.lora) |sp| sp.has(L, .wo_b) else false;
+     const qn = try e.buf("L.qn", .{}, .bf16, &.{ n, e.cfg.q_lora });
+     const kvn = try e.buf("L.kvn", .{}, .bf16, &.{ n, hd });
+-    // `r1` (RMS_FOLD): no launch here; q_norm runs in its consumers' rot_in, kv_norm beside the SWA store
+-    const qnorm: ?Norm = if (e.o.r1) .{ .w = try e.weight("L{d}.attn.q_norm", .{L}, .f32, &.{e.cfg.q_lora}), .eps = dec(e.cfg.eps) } else null;
+-    if (!e.o.r1) try e.triton("_rms2", .{ n, 2, 1 }, &.{
++    // `r1` (RMS_FOLD): normally q_norm runs in its consumers' rot_in; when `wq_b` has a LoRA adapter, materialize
++    // `qn` via the precompiled `_rms2` kernel so both the EXL3 base and the BF16 LoRA branch read exact normed `qn`.
++    const fold_qnorm = e.o.r1 and !has_wqb_lora;
++    const qnorm: ?Norm = if (fold_qnorm) .{ .w = try e.weight("L{d}.attn.q_norm", .{L}, .f32, &.{e.cfg.q_lora}), .eps = dec(e.cfg.eps) } else null;
++    if (!fold_qnorm) try e.triton("_rms2", .{ n, 2, 1 }, &.{
+         .{ .name = "XA", .arg = qa },                                                             .{ .name = "xa_rs", .arg = .{ .i = e.cfg.q_lora } },
+         .{ .name = "WA", .arg = try e.weight("L{d}.attn.q_norm", .{L}, .f32, &.{e.cfg.q_lora}) }, .{ .name = "OA", .arg = qn },
+         .{ .name = "oa_rs", .arg = .{ .i = e.cfg.q_lora } },                                      .{ .name = "KA", .arg = .{ .i = e.cfg.q_lora } },
+@@ -293,7 +299,7 @@ pub fn attention(e: *Emitter, L: u32) !void {
+             const sel = try e.selection(L);
+             try e.glue("iota_vis", &.{ sel[0], sel[1], try e.buf("w.pos64", .{}, .i64, &.{n}), .{ .i = idx_ratio } });
+         } else {
+-            try e.index(L, if (e.o.r1) qa else qn, iw, qnorm);
++            try e.index(L, if (fold_qnorm) qa else qn, iw, qnorm);
+         }
+     }
+     const early: ?Received = if (indexer and e.o.pool != null and e.o.pool.?.split and e.o.pool.?.early and (n <= 16 or e.o.rows))
+@@ -303,7 +309,9 @@ pub fn attention(e: *Emitter, L: u32) !void {
+     e.onMain();
+     // q group: wq_b
+     const q = try e.buf("L.q", .{}, .bf16, &.{ n, H * hd });
+-    try e.fusedNorm("q", &.{.{ .w = try e.fmt("L{d}.attn.wq_b", .{L}), .x = if (e.o.r1) qa else qn, .y = q, .k = e.cfg.q_lora, .n = @intCast(H * hd) }}, qnorm);
++    const q_in = if (fold_qnorm) qa else qn;
++    try e.fusedNorm("q", &.{.{ .w = try e.fmt("L{d}.attn.wq_b", .{L}), .x = q_in, .y = q, .k = e.cfg.q_lora, .n = @intCast(H * hd) }}, qnorm);
++    try e.loraAdd(L, .wq_b, q_in, q, e.cfg.q_lora, H * hd);
+     try e.prefetchO(L);
+     if (!e.o.r1) try e.rope(q, H, hd, hd - 64); // `r1` (ATTN_ROPE): the attention kernel rotates q as it loads it
+     if (indexer) try e.swaStore(L, kv, kvn);
+@@ -350,7 +358,7 @@ pub fn attention(e: *Emitter, L: u32) !void {
+     const gk: i64 = @divExact(H * hd, @as(i64, @intCast(g)));
+     const wob_w = try e.fmt("L{d}.attn.wo_b", .{L});
+     const wob_k: i64 = @as(i64, @intCast(g)) * e.cfg.o_lora;
+-    var woa_all_exl3 = e.o.r1 and e.o.format != .release_fp8 and !e.w.plain(wob_w) and block.Emitter.attnFuseWoaEnabled() and g <= 8 and @rem(H, @as(i64, @intCast(g))) == 0;
++    var woa_all_exl3 = e.o.r1 and e.o.format != .release_fp8 and !e.w.plain(wob_w) and !has_wob_lora and block.Emitter.attnFuseWoaEnabled() and g <= 8 and @rem(H, @as(i64, @intCast(g))) == 0;
+     if (woa_all_exl3) {
+         for (0..g) |i| {
+             const wn = try e.fmt("L{d}.attn.wo_a.{d}", .{ L, i });
+@@ -381,7 +389,7 @@ pub fn attention(e: *Emitter, L: u32) !void {
+         }
+         last.args = more;
+     } else if (e.o.r1_sig) try e.appendLast(&.{ .{ .i = 0 }, .{ .i = 0 } });
+-    if (e.o.format != .release_fp8 and !e.w.plain(wob_w)) {
++    if (e.o.format != .release_fp8 and !e.w.plain(wob_w) and !has_wob_lora) {
+         const wob_xh = try e.buf("L.wo_b.xh", .{}, .f16, &.{ n, wob_k });
+         var po: [8]Proj = undefined;
+         for (po[0..g], 0..) |*p, i| p.* = .{
+@@ -411,6 +419,11 @@ pub fn attention(e: *Emitter, L: u32) !void {
+             .n = e.cfg.o_lora,
+         };
+         try e.fused("o", po[0..g]);
+-        try e.fused("wo_b", &.{.{ .w = wob_w, .x = oa, .y = try e.buf("L.part", .{}, .bf16, &.{ n, D }), .k = g * e.cfg.o_lora, .n = @intCast(D) }});
++        const part = try e.buf("L.part", .{}, .bf16, &.{ n, D });
++        if (e.w.plain(wob_w))
++            try e.plain(.{ .w = wob_w, .x = oa, .y = part, .k = g * e.cfg.o_lora, .n = @intCast(D) })
++        else
++            try e.fused("wo_b", &.{.{ .w = wob_w, .x = oa, .y = part, .k = g * e.cfg.o_lora, .n = @intCast(D) }});
++        try e.loraAdd(L, .wo_b, oa, part, wob_k, D);
+     }
+ }
+diff --git a/zig/src/families/deepseek_v41/block_prefill_attn.zig b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+index 5bb990eb..c393cbf9 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_attn.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+@@ -182,7 +182,9 @@ pub fn attention(s: *Seg, L: u32) !void {
+     const qa = try e.buf("L.qa", .{}, .bf16, &.{ n, e.cfg.q_lora });
+     const kva = try e.buf("L.kva", .{}, .bf16, &.{ n, hd });
+     try s.proj(try e.fmt("L{d}.attn.wq_a", .{L}), .lanes, x, D, e.cfg.q_lora, qa);
++    try e.loraAdd(L, .wq_a, x, qa, D, e.cfg.q_lora);
+     try s.proj(try e.fmt("L{d}.attn.wkv", .{L}), .lanes, x, D, hd, kva);
++    try e.loraAdd(L, .wkv, x, kva, D, hd);
+     const cproj: Arg = if (own_kv) try s.compProj(L) else undefined;
+     const qn = try e.buf("L.qn", .{}, .bf16, &.{ n, e.cfg.q_lora });
+     const kv = try e.buf("L.kv", .{}, .bf16, &.{ n, hd });
+@@ -199,6 +201,7 @@ pub fn attention(s: *Seg, L: u32) !void {
+     });
+     const q = try e.buf("L.q", .{}, .bf16, &.{ n, H * hd });
+     try s.proj(try e.fmt("L{d}.attn.wq_b", .{L}), .lanes, qn, e.cfg.q_lora, H * hd, q);
++    try e.loraAdd(L, .wq_b, qn, q, e.cfg.q_lora, H * hd);
+     const qi = try e.buf("L.qi", .{}, .bf16, &.{ n, IH * ID });
+     if (indexer) try s.proj(try e.fmt("L{d}.attn.ix_wq_b", .{L}), .lanes, qn, e.cfg.q_lora, IH * ID, qi);
+     if (s.short) try e.prefetchO(L);
+@@ -245,7 +248,10 @@ pub fn attention(s: *Seg, L: u32) !void {
+             zg.offset = g * ol * 2;
+             try s.matmul(try e.fmt("L{d}.attn.wo_a.{d}", .{ L, g }), .lanes, try e.view(o.t.role, .bf16, &.{ n, gk }, &.{ gk, 1 }, g * n * gk * 2), gk, ol, zg);
+         }
+-        return s.proj(try e.fmt("L{d}.attn.wo_b", .{L}), .lanes, try e.buf("L.z", .{}, .bf16, &.{ n, groups * ol }), groups * ol, D, try e.buf("L.part", .{}, .bf16, &.{ n, D }));
++        const zall_one = try e.buf("L.z", .{}, .bf16, &.{ n, groups * ol });
++        const part_one = try e.buf("L.part", .{}, .bf16, &.{ n, D });
++        try s.proj(try e.fmt("L{d}.attn.wo_b", .{L}), .lanes, zall_one, groups * ol, D, part_one);
++        return e.loraAdd(L, .wo_b, zall_one, part_one, groups * ol, D);
+     }
+     // TF_DSV41_PF_OVERLAP: wo_a / wo_b a row piece at a time (row-independent), each partial sent behind the next
+     const part = try e.buf("L.part", .{}, .bf16, &.{ n, D });
+@@ -263,7 +269,10 @@ pub fn attention(s: *Seg, L: u32) !void {
+             zg.offset = g * ol * 2 + r[0] * groups * ol * 2;
+             try s.matmul(try e.fmt("L{d}.attn.wo_a.{d}", .{ L, g }), .lanes, try e.view(o.t.role, .bf16, &.{ m, gk }, &.{ gk, 1 }, (g * n + r[0]) * gk * 2), gk, ol, zg);
+         }
+-        try s.matmul(try e.fmt("L{d}.attn.wo_b", .{L}), .lanes, try rowsOf(e, zall, .bf16, r[0], m, groups * ol), groups * ol, D, .{ .role = part.t.role, .dt = .bf16, .stride = D, .offset = r[0] * D * 2 });
++        const z_piece = try rowsOf(e, zall, .bf16, r[0], m, groups * ol);
++        const part_piece = try rowsOf(e, part, .bf16, r[0], m, D);
++        try s.matmul(try e.fmt("L{d}.attn.wo_b", .{L}), .lanes, z_piece, groups * ol, D, .{ .role = part.t.role, .dt = .bf16, .stride = D, .offset = r[0] * D * 2 });
++        try e.loraAdd(L, .wo_b, z_piece, part_piece, groups * ol, D);
+         e.n = n;
+         try s.sendPiece(part, gath, r[0], m, p, k);
+     }
+diff --git a/zig/src/families/deepseek_v41/block_test.zig b/zig/src/families/deepseek_v41/block_test.zig
+index 4cf2d000..82fbc8a3 100644
+--- a/zig/src/families/deepseek_v41/block_test.zig
++++ b/zig/src/families/deepseek_v41/block_test.zig
+@@ -324,3 +324,67 @@ test "with `r1` a float ix_wq_b reads the q rows its own `_rms` launch normed" {
+     }
+     try t.expectEqualStrings(normed orelse return error.TestUnexpectedResult, plain_x orelse return error.TestUnexpectedResult);
+ }
++
++test "CAT-LoRA overlay emits lora_add in decode (r1 off/on) and prefill on adapted layers only" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var w = try widths(a);
++    const c: Config = .{};
++    const lora_mod = @import("lora_overlay.zig");
++    var spec: lora_mod.Spec = .{ .r = 32, .scale = 2.0 };
++    spec.set(24, .wq_a);
++    spec.set(24, .wq_b);
++    spec.set(24, .wkv);
++    spec.set(24, .wo_b);
++    spec.pair_count = 4;
++
++    const layers = [_]u32{ 23, 24 };
++    for ([_]bool{ false, true }) |r1| {
++        const cs = try block.emit(a, &c, &w, .{ .world = 2, .rank = 0, .r1 = r1, .lora = spec }, &layers, 4, 0, false);
++        var count: usize = 0;
++        var saw_rms2_24 = false;
++        var saw_wqb_qn = false;
++        var saw_wob_oa = false;
++        for (cs) |call| {
++            if (std.mem.eql(u8, call.name, "_rms2") and std.mem.eql(u8, call.args[2].arg.t.role.weight, "L24.attn.q_norm")) {
++                saw_rms2_24 = true;
++            }
++            if (std.mem.eql(u8, call.name, "tf_dsv41_plain_bf16.lora_add")) {
++                count += 1;
++                const w_a = call.args[1].arg.t.role.weight;
++                try t.expect(std.mem.startsWith(u8, w_a, "L24.attn."));
++                if (std.mem.eql(u8, w_a, "L24.attn.wq_b.lora_A")) {
++                    try t.expectEqualStrings("L.qn", call.args[0].arg.t.role.buf);
++                    try t.expectEqualStrings("L.q", call.args[4].arg.t.role.buf);
++                    saw_wqb_qn = true;
++                }
++                if (std.mem.eql(u8, w_a, "L24.attn.wo_b.lora_A")) {
++                    try t.expectEqualStrings("L.oa", call.args[0].arg.t.role.buf);
++                    try t.expectEqualStrings("L.part", call.args[4].arg.t.role.buf);
++                    saw_wob_oa = true;
++                }
++            }
++        }
++        try t.expectEqual(@as(usize, 4), count);
++        try t.expect(saw_rms2_24);
++        try t.expect(saw_wqb_qn);
++        try t.expect(saw_wob_oa);
++
++        var bp: @import("buffers.zig").Plan = .{ .a = a };
++        try bp.add(cs);
++        try t.expectEqual(@as(u64, 4 * 32 * 2), bp.sizes.get("L.lora.tmp").?);
++    }
++
++    for (layers) |li| try w.gm.put(a, li, .{ (1 << 4) | (1 << 6) | (1 << 8), (1 << 4) | (1 << 10) });
++    const prefill = @import("block_prefill.zig");
++    const pf_cs = try prefill.emitPrefill(a, &c, &w, .{ .world = 2, .rank = 0, .lora = spec }, &layers, 32, 0, false);
++    var pf_count: usize = 0;
++    for (pf_cs) |call| {
++        if (std.mem.eql(u8, call.name, "tf_dsv41_plain_bf16.lora_add")) {
++            pf_count += 1;
++            try t.expect(std.mem.startsWith(u8, call.args[1].arg.t.role.weight, "L24.attn."));
++        }
++    }
++    try t.expectEqual(@as(usize, 4), pf_count);
++}
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index ad33b1a9..d02412f4 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -316,6 +316,37 @@ pub const Model = struct {
+             }
+         }.of;
+         if (cache) |c| std.log.info("dsv41 load: weights {d:.0} ms ({d:.0} ms images, {d:.0} ms upload + digest), {d:.1} GiB; prepared {s}: {d} read ({d:.1} GiB in {d:.0} ms), {d} built, {d} written ({d:.0} ms)", .{ ms(std.Io.Clock.awake.now(io).toNanoseconds() - t_load), ms(t_build), ms(t_upload), @as(f64, @floatFromInt(m.weights.bytes)) / (1 << 30), c.root, c.stats.hits, @as(f64, @floatFromInt(c.stats.read_bytes)) / (1 << 30), ms(c.stats.read_ns), c.stats.misses, c.stats.written, ms(c.stats.write_ns) }) else std.log.info("dsv41 load: weights {d:.0} ms ({d:.0} ms images from the pack, {d:.0} ms upload + digest), {d:.1} GiB; TF_DSV41_PREPARED unset", .{ ms(std.Io.Clock.awake.now(io).toNanoseconds() - t_load), ms(t_build), ms(t_upload), @as(f64, @floatFromInt(m.weights.bytes)) / (1 << 30) });
++        const lora_mod = @import("lora_overlay.zig");
++        const lora_spec: ?lora_mod.Spec = blk: {
++            const raw_path = @import("sys").environment.rawText("TF_DS_LORA_OVERLAY") orelse break :blk null;
++            if (raw_path.len == 0) break :blk null;
++            const sp = try lora_mod.loadIntoWeights(gpa, io, &m.driver, &m.cfg, m.tcfg.rank, world, raw_path, &m.weights);
++            if (!quiet and m.tcfg.rank == 0) std.log.info("dsv41 lora: loaded {d} pair(s) (r={d}, scale={d:.4}) from {s}", .{ sp.pair_count, sp.r, sp.scale, raw_path });
++            break :blk sp;
++        };
++        // Verify all TP ranks loaded the exact same LoRA overlay presence and full-file SHA-256.
++        if (world > 1) {
++            var local_id: [33]u8 = @splat(0);
++            if (lora_spec) |sp| {
++                local_id[0] = 1;
++                @memcpy(local_id[1..33], &sp.sha256);
++            }
++            var send_dev = try cuda.DeviceBuffer.alloc(&m.driver, 64);
++            defer send_dev.free();
++            var recv_dev = try cuda.DeviceBuffer.alloc(&m.driver, 64 * @as(usize, world));
++            defer recv_dev.free();
++            try send_dev.upload(0, &local_id);
++            try comm.allGather(send_dev.ptr, recv_dev.ptr, 33, .u8, m.stream.handle);
++            const gathered = try a.alloc(u8, 33 * @as(usize, world));
++            try m.driver.check(m.driver.api.cuMemcpyDtoHAsync_v2(gathered.ptr, recv_dev.ptr, gathered.len, m.stream.handle), "cuMemcpyDtoHAsync(lora_id)");
++            try m.stream.synchronize();
++            for (1..world) |rk| {
++                if (!std.mem.eql(u8, gathered[0..33], gathered[rk * 33 ..][0..33])) {
++                    std.log.err("dsv41 lora: rank {d} disagrees with rank 0 on TF_DS_LORA_OVERLAY presence or SHA-256", .{rk});
++                    return error.LoraRankMismatch;
++                }
++            }
++        }
+         tr.step("weights", cuda.usage(false));
+         m.aot = try cuda.aot.Set.load(gpa, io, &m.driver, m.ctx.device, try std.fs.path.join(a, &.{ assets, asset_names.aot }));
+         try @import("aot_trace.zig").attach(gpa, io, &m.aot, @import("aot_trace.zig").pathFromEnv());
+@@ -333,7 +364,7 @@ pub const Model = struct {
+         }
+         // TF_DSV41_R1=1, or the eight separate R1 knobs (the knob reader's r1)
+         const r1 = try @import("serve_knobs.zig").r1(&@import("serve_knobs.zig").env);
+-        m.f = fwd.Forward.init(gpa, &m.cfg, &m.widths, .{ .world = world, .rank = m.tcfg.rank, .expert_topp = topp, .r1 = r1, .taps = o.drafts, .front_stage = o.front_stage, .engram_wkv_shard = engram_wkv_shard }, &m.runner, comm);
++        m.f = fwd.Forward.init(gpa, &m.cfg, &m.widths, .{ .world = world, .rank = m.tcfg.rank, .expert_topp = topp, .r1 = r1, .taps = o.drafts, .front_stage = o.front_stage, .engram_wkv_shard = engram_wkv_shard, .lora = lora_spec }, &m.runner, comm);
+         try @import("engine_hooks.zig").open(&m.f); // the forward's later-layer hooks and prefill state
+         cuda_stage.configureForward(&m.f, backbone, o);
+         // the rope tables cover the limit + a prefill segment (the assets' rope.bin)
+diff --git a/zig/src/families/deepseek_v41/cuda_test.zig b/zig/src/families/deepseek_v41/cuda_test.zig
+index dc329b10..111c7245 100644
+--- a/zig/src/families/deepseek_v41/cuda_test.zig
++++ b/zig/src/families/deepseek_v41/cuda_test.zig
+@@ -9,6 +9,7 @@ test {
+     _ = @import("named.zig");
+     inline for (.{ @import("cuda_weights.zig"), @import("cuda_weights.zig").Weights, @import("forms.zig"), @import("forms_inplace.zig"), @import("ex_stacks.zig"), @import("triton_capture.zig"), @import("host_stage.zig").Stage }) |m| std.testing.refAllDecls(m);
+     _ = @import("block_test.zig");
++    _ = @import("lora_overlay.zig");
+     _ = @import("release_dense.zig");
+     _ = @import("release_moe.zig");
+     inline for (.{ @import("block.zig").Emitter, @import("block_attn.zig"), @import("block_index.zig"), @import("block_moe.zig"), @import("block_prefetch.zig"), @import("block_wide.zig"), @import("buffers.zig") }) |m| std.testing.refAllDecls(m);
+diff --git a/zig/src/families/deepseek_v41/kernels_replay.zig b/zig/src/families/deepseek_v41/kernels_replay.zig
+index da6ac088..70cba851 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay.zig
+@@ -216,6 +216,26 @@ pub fn call(k: *const Kernels, s: cuda.Stream, ext: []const u8, func: []const u8
+         }
+         return true;
+     }
++    if (is(ext, "tf_dsv41_plain_bf16") and is(func, "lora_add")) {
++        const pb = k.plain_blas orelse return error.Unsupported;
++        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "x", "a", "b", "tmp", "out", "m", "n", "k", "r", "x_rs", "y_rs", "scale" } };
++        try pb.runLoraAdd(
++            s,
++            try c.ptr(0),
++            try c.ptr(1),
++            try c.ptr(2),
++            try c.ptr(3),
++            try c.ptr(4),
++            try c.usz(5),
++            try c.usz(6),
++            try c.usz(7),
++            try c.usz(8),
++            try c.usz(9),
++            try c.usz(10),
++            @floatCast(try c.float(11)),
++        );
++        return true;
++    }
+     return false; // engram_gate.gate_copy reads host-mapped words a capture cannot relocate: not replayed
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/lora_overlay.zig b/zig/src/families/deepseek_v41/lora_overlay.zig
+new file mode 100644
+index 00000000..b75664ca
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/lora_overlay.zig
+@@ -0,0 +1,597 @@
++//! Optional runtime BF16 CAT-LoRA adapter overlay for DeepSeek-V4.1-Flash (TP=1/2/4).
++//!
++//! Loads a standard PEFT LoRA directory (pointed to by ``TF_DS_LORA_OVERLAY``) containing
++//! ``adapter_config.json`` and ``adapter_model.safetensors`` on any non-empty subset of
++//! ``{wq_a, wq_b, wkv, wo_b}`` and uploads the exact zero-communication TP decomposition directly
++//! into ``cuda_weights.Weights`` without mutating the immutable EXL3 pack or prepared weight cache:
++//!
++//!   - ``wq_a`` (5120 -> 1280): replicated A [r, 5120], B [1280, r] -> added to ``L.qa`` (bf16)
++//!   - ``wkv``  (5120 ->  512): replicated A [r, 5120], B [512,  r] -> added to ``L.kva``/``L.kv`` (bf16)
++//!   - ``wq_b`` (1280 -> 32768): replicated A [r, 1280], row-sliced B [local_q_out, r] per rank -> added to ``L.q`` (bf16) pre-RoPE
++//!   - ``wo_b`` (8192 -> 5120): col-sliced A [r, local_o_in] per rank, replicated B [5120, r] -> added to ``L.part`` (bf16)
++//!
++//! Additions execute via cuBLASLt ``tf_dsv41_plain_bf16.lora_add`` on the engine's stream using an
++//! arena-planned scratch buffer ``L.lora.tmp``, so they work in prefill, eager decode, multi-slot
++//! row mode, and CUDA graph capture.
++const std = @import("std");
++const cuda = @import("cuda");
++const core = @import("core");
++const st = core.safetensors;
++const Config = @import("config.zig").Config;
++const load = @import("cuda_weights.zig");
++
++pub const adapter_config_filename = "adapter_config.json";
++pub const adapter_weights_filename = "adapter_model.safetensors";
++pub const identity_domain = "catpt-peft-v1\n";
++
++pub const Proj = enum(u2) {
++    wq_a = 0,
++    wq_b = 1,
++    wkv = 2,
++    wo_b = 3,
++};
++
++pub const ParsedTarget = struct {
++    layer: u32,
++    proj: Proj,
++};
++
++pub const ParsedName = struct {
++    layer: u32,
++    proj: Proj,
++    is_a: bool,
++};
++
++pub const PeftConfig = struct {
++    r: u32,
++    scale: f32,
++    expected_masks: [4]u64 = @splat(0),
++    expected_count: u64 = 0,
++};
++
++/// Compact per-layer presence bitmask + combined config/weights SHA-256 passed on ``block.Options``
++/// so emitters emit LoRA ops only where present and TP ranks verify exact config + weight agreement.
++pub const Spec = struct {
++    r: u32 = 0,
++    scale: f32 = 0.0,
++    masks: [4]u64 = @splat(0),
++    pair_count: u64 = 0,
++    sha256: [32]u8 = @splat(0),
++
++    pub fn has(self: Spec, layer: u32, proj: Proj) bool {
++        if (self.r == 0 or layer >= 64) return false;
++        return ((self.masks[@intFromEnum(proj)] >> @intCast(layer)) & 1) != 0;
++    }
++
++    pub fn set(self: *Spec, layer: u32, proj: Proj) void {
++        if (layer >= 64) return;
++        self.masks[@intFromEnum(proj)] |= @as(u64, 1) << @intCast(layer);
++    }
++};
++
++fn parseLayerDigits(layer_str: []const u8) ?u32 {
++    if (layer_str.len == 0 or (layer_str.len > 1 and layer_str[0] == '0')) return null;
++    for (layer_str) |ch| if (ch < '0' or ch > '9') return null;
++    return std.fmt.parseInt(u32, layer_str, 10) catch return null;
++}
++
++fn parseProjName(proj_str: []const u8) ?Proj {
++    if (std.mem.eql(u8, proj_str, "wq_a")) return .wq_a;
++    if (std.mem.eql(u8, proj_str, "wq_b")) return .wq_b;
++    if (std.mem.eql(u8, proj_str, "wkv")) return .wkv;
++    if (std.mem.eql(u8, proj_str, "wo_b")) return .wo_b;
++    return null;
++}
++
++/// Parse exact logical PEFT target path ``layers.<L>.attn.<proj>``; returns null on unrecognized names.
++pub fn parseTargetModule(name: []const u8) ?ParsedTarget {
++    const pfx = "layers.";
++    if (!std.mem.startsWith(u8, name, pfx)) return null;
++    const rest0 = name[pfx.len..];
++    const dot0 = std.mem.indexOfScalar(u8, rest0, '.') orelse return null;
++    const layer = parseLayerDigits(rest0[0..dot0]) orelse return null;
++    const mid = ".attn.";
++    const rest1 = rest0[dot0..];
++    if (!std.mem.startsWith(u8, rest1, mid)) return null;
++    const proj = parseProjName(rest1[mid.len..]) orelse return null;
++    return .{ .layer = layer, .proj = proj };
++}
++
++/// Parse standard PEFT tensor name ``base_model.model.layers.<L>.attn.<proj>.lora_<A|B>.weight``.
++pub fn parseTensorName(name: []const u8) ?ParsedName {
++    const pfx = "base_model.model.";
++    if (!std.mem.startsWith(u8, name, pfx)) return null;
++    const rest = name[pfx.len..];
++    const is_a: bool = if (std.mem.endsWith(u8, rest, ".lora_A.weight"))
++        true
++    else if (std.mem.endsWith(u8, rest, ".lora_B.weight"))
++        false
++    else
++        return null;
++    const sfx_len: usize = ".lora_A.weight".len;
++    const logical = rest[0 .. rest.len - sfx_len];
++    const target = parseTargetModule(logical) orelse return null;
++    return .{ .layer = target.layer, .proj = target.proj, .is_a = is_a };
++}
++
++fn isInactiveFlag(val: ?std.json.Value) bool {
++    const v = val orelse return true;
++    return switch (v) {
++        .null => true,
++        .bool => |b| !b,
++        .object => |obj| obj.count() == 0,
++        else => false,
++    };
++}
++
++fn isEmptyField(val: ?std.json.Value) bool {
++    const v = val orelse return true;
++    return switch (v) {
++        .null => true,
++        .array => |arr| arr.items.len == 0,
++        .object => |obj| obj.count() == 0,
++        else => false,
++    };
++}
++
++fn jsonNumberToF64(v: std.json.Value) ?f64 {
++    return switch (v) {
++        .integer => |i| @floatFromInt(i),
++        .float => |f| f,
++        else => null,
++    };
++}
++
++/// Parse and strictly validate standard PEFT ``adapter_config.json``.
++pub fn parsePeftConfig(arena: std.mem.Allocator, config_json: []const u8, max_layers: u32) !PeftConfig {
++    if (max_layers > 64) return error.UnsupportedLoraOverlayLayers;
++    const doc = std.json.parseFromSliceLeaky(std.json.Value, arena, config_json, .{}) catch return error.BadLoraConfig;
++    if (doc != .object) return error.BadLoraConfig;
++    const obj = doc.object;
++
++    const pt = obj.get("peft_type") orelse return error.MissingLoraConfig;
++    if (pt != .string or !std.mem.eql(u8, pt.string, "LORA")) return error.UnsupportedLoraFormat;
++
++    const rv = obj.get("r") orelse return error.MissingLoraConfig;
++    if (rv != .integer or rv.integer <= 0 or rv.integer > 256) return error.BadLoraRank;
++    const r: u32 = @intCast(rv.integer);
++
++    const av = obj.get("lora_alpha") orelse return error.MissingLoraConfig;
++    const alpha_f64 = jsonNumberToF64(av) orelse return error.BadLoraConfig;
++    if (!std.math.isFinite(alpha_f64) or alpha_f64 < 0.0) return error.BadLoraConfig;
++    const scale: f32 = @floatCast(alpha_f64 / @as(f64, @floatFromInt(r)));
++    if (!std.math.isFinite(scale) or scale < 0.0) return error.BadLoraConfig;
++
++    if (obj.get("bias")) |bv| {
++        if (bv != .null and !(bv == .string and std.mem.eql(u8, bv.string, "none"))) {
++            return error.UnsupportedPeftFeature;
++        }
++    }
++    if (obj.get("fan_in_fan_out")) |fv| {
++        if (fv != .null and !(fv == .bool and !fv.bool)) {
++            return error.UnsupportedPeftFeature;
++        }
++    }
++    if (obj.get("lora_dropout")) |dv| {
++        if (dv != .null) {
++            const d_f64 = jsonNumberToF64(dv) orelse return error.BadLoraConfig;
++            if (!std.math.isFinite(d_f64) or d_f64 < 0.0 or d_f64 >= 1.0) return error.BadLoraConfig;
++        }
++    }
++
++    const unsupported_flags = [_][]const u8{
++        "use_dora",
++        "use_rslora",
++        "use_qalora",
++        "lora_bias",
++        "megatron_config",
++        "loftq_config",
++        "eva_config",
++        "corda_config",
++    };
++    for (unsupported_flags) |k| {
++        if (!isInactiveFlag(obj.get(k))) return error.UnsupportedPeftFeature;
++    }
++
++    const unsupported_fields = [_][]const u8{
++        "rank_pattern",
++        "alpha_pattern",
++        "modules_to_save",
++        "exclude_modules",
++        "target_parameters",
++        "trainable_token_indices",
++        "layers_to_transform",
++        "alora_invocation_tokens",
++        "layer_replication",
++    };
++    for (unsupported_fields) |k| {
++        if (!isEmptyField(obj.get(k))) return error.UnsupportedPeftFeature;
++    }
++
++    const tm = obj.get("target_modules") orelse return error.MissingLoraConfig;
++    if (tm != .array or tm.array.items.len == 0) return error.BadLoraConfig;
++
++    var out: PeftConfig = .{ .r = r, .scale = scale };
++    for (tm.array.items) |item| {
++        if (item != .string) return error.BadLoraConfig;
++        const parsed = parseTargetModule(item.string) orelse return error.UnsupportedLoraTarget;
++        if (parsed.layer >= max_layers) return error.LoraLayerOutOfRange;
++        const bit: u64 = @as(u64, 1) << @intCast(parsed.layer);
++        const pi = @intFromEnum(parsed.proj);
++        if ((out.expected_masks[pi] & bit) != 0) return error.DuplicateLoraTarget;
++        out.expected_masks[pi] |= bit;
++        out.expected_count += 1;
++    }
++    return out;
++}
++
++/// Slice a row-major BF16 tensor [rows, cols] along rows [row_lo, row_lo + row_count).
++pub fn sliceRowsBf16(src: []const u8, cols: usize, row_lo: usize, row_count: usize) []const u8 {
++    const row_bytes = cols * 2;
++    return src[row_lo * row_bytes ..][0 .. row_count * row_bytes];
++}
++
++/// Slice a row-major BF16 tensor [rows, cols] along columns [col_lo, col_lo + col_count) into ``dst``.
++pub fn sliceColsBf16(src: []const u8, rows: usize, full_cols: usize, col_lo: usize, col_count: usize, dst: []u8) void {
++    const src_stride = full_cols * 2;
++    const dst_stride = col_count * 2;
++    const col_off = col_lo * 2;
++    for (0..rows) |row| {
++        @memcpy(dst[row * dst_stride ..][0..dst_stride], src[row * src_stride + col_off ..][0..dst_stride]);
++    }
++}
++
++fn align256(n: usize) usize {
++    return std.mem.alignForward(usize, n, 256);
++}
++
++/// Enforce strict safetensors complete coverage: tensor data spans must partition [0, data_len) with no gaps or trailing bytes.
++pub fn validateSafetensorsCoverage(ta: std.mem.Allocator, hdr: st.Header, data_len: usize) !void {
++    const ranges = try ta.dupe(st.Entry, hdr.values());
++    defer ta.free(ranges);
++    std.mem.sort(st.Entry, ranges, {}, struct {
++        fn less(_: void, a: st.Entry, b: st.Entry) bool {
++            if (a.begin != b.begin) return a.begin < b.begin;
++            return a.end < b.end;
++        }
++    }.less);
++    var cur: usize = 0;
++    for (ranges) |e| {
++        if (e.begin != cur) return error.BadSafetensors;
++        cur = e.end;
++    }
++    if (cur != data_len) return error.BadSafetensors;
++}
++
++/// Validate and upload a standard PEFT LoRA directory directly into ``weights`` for this rank.
++pub fn loadIntoWeights(
++    gpa: std.mem.Allocator,
++    io: std.Io,
++    d: *const cuda.Driver,
++    c: *const Config,
++    rank: u32,
++    world: u32,
++    dir_path: []const u8,
++    weights: *load.Weights,
++) !Spec {
++    if (world == 0 or rank >= world) return error.UnsupportedLoraOverlaySplit;
++    if (c.heads % world != 0 or c.o_groups % world != 0) return error.UnsupportedLoraOverlaySplit;
++    if (c.layers > 64) return error.UnsupportedLoraOverlayLayers;
++
++    var tmp_arena = std.heap.ArenaAllocator.init(gpa);
++    defer tmp_arena.deinit();
++    const ta = tmp_arena.allocator();
++
++    const cfg_path = try std.fs.path.join(ta, &.{ dir_path, adapter_config_filename });
++    const weights_path = try std.fs.path.join(ta, &.{ dir_path, adapter_weights_filename });
++
++    const cfg_raw = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(4 << 20));
++    defer gpa.free(cfg_raw);
++    const peft_cfg = try parsePeftConfig(ta, cfg_raw, c.layers);
++
++    const raw = try std.Io.Dir.cwd().readFileAlloc(io, weights_path, gpa, .limited(1 << 30));
++    defer gpa.free(raw);
++    if (raw.len < 8) return error.BadSafetensors;
++    const hdr_len = try st.headerSize(std.mem.readInt(u64, raw[0..8], .little), raw.len);
++    const header_json = raw[8..][0..hdr_len];
++    const data_region = raw[8 + hdr_len ..];
++
++    const hdr = try st.parseHeader(ta, header_json, data_region.len);
++    try validateSafetensorsCoverage(ta, hdr, data_region.len);
++    const r: usize = peft_cfg.r;
++
++    const full_q_out: usize = @as(usize, c.heads) * c.head_dim;
++    const local_q_out: usize = @as(usize, c.heads / world) * c.head_dim;
++    const full_o_in: usize = @as(usize, c.o_groups) * c.o_lora;
++    const local_o_in: usize = @as(usize, c.o_groups / world) * c.o_lora;
++
++    const Present = struct { a: bool = false, b: bool = false };
++    const seen = try ta.alloc([4]Present, c.layers);
++    @memset(seen, @splat(.{}));
++
++    var it = hdr.iterator();
++    while (it.next()) |kv| {
++        const parsed = parseTensorName(kv.key_ptr.*) orelse return error.UnexpectedLoraTensor;
++        if (parsed.layer >= c.layers) return error.LoraLayerOutOfRange;
++        const e = kv.value_ptr.*;
++        if (e.dtype != .bf16 or e.rank != 2) return error.BadLoraTensorShape;
++        const want: [2]usize = switch (parsed.proj) {
++            .wq_a => if (parsed.is_a) .{ r, c.hidden } else .{ c.q_lora, r },
++            .wkv => if (parsed.is_a) .{ r, c.hidden } else .{ c.head_dim, r },
++            .wq_b => if (parsed.is_a) .{ r, c.q_lora } else .{ full_q_out, r },
++            .wo_b => if (parsed.is_a) .{ r, full_o_in } else .{ c.hidden, r },
++        };
++        if (e.shape[0] != want[0] or e.shape[1] != want[1]) return error.BadLoraTensorShape;
++        const pi = @intFromEnum(parsed.proj);
++        if (parsed.is_a) {
++            if (seen[parsed.layer][pi].a) return error.DuplicateLoraTensor;
++            seen[parsed.layer][pi].a = true;
++        } else {
++            if (seen[parsed.layer][pi].b) return error.DuplicateLoraTensor;
++            seen[parsed.layer][pi].b = true;
++        }
++    }
++
++    var spec: Spec = .{ .r = peft_cfg.r, .scale = peft_cfg.scale };
++    var cfg_sha: [32]u8 = undefined;
++    var w_sha: [32]u8 = undefined;
++    std.crypto.hash.sha2.Sha256.hash(cfg_raw, &cfg_sha, .{});
++    std.crypto.hash.sha2.Sha256.hash(raw, &w_sha, .{});
++    var id_hasher = std.crypto.hash.sha2.Sha256.init(.{});
++    id_hasher.update(identity_domain);
++    id_hasher.update(&cfg_sha);
++    id_hasher.update(&w_sha);
++    id_hasher.final(&spec.sha256);
++
++    var total_bytes: usize = 0;
++    for (seen, 0..) |row, li| {
++        for (row, 0..) |pr, pi| {
++            if (pr.a != pr.b) return error.IncompleteLoraPair;
++            if (!pr.a) continue;
++            const proj: Proj = @enumFromInt(pi);
++            spec.set(@intCast(li), proj);
++            spec.pair_count += 1;
++            const dims: [2]usize = switch (proj) {
++                .wq_a => .{ c.hidden, c.q_lora },
++                .wkv => .{ c.hidden, c.head_dim },
++                .wq_b => .{ c.q_lora, local_q_out },
++                .wo_b => .{ local_o_in, c.hidden },
++            };
++            total_bytes += align256(r * dims[0] * 2);
++            total_bytes += align256(dims[1] * r * 2);
++        }
++    }
++    if (spec.pair_count == 0) return error.EmptyLoraOverlay;
++    if (spec.pair_count != peft_cfg.expected_count or !std.mem.eql(u64, &spec.masks, &peft_cfg.expected_masks)) {
++        return error.LoraTargetConfigMismatch;
++    }
++
++    const staged = try gpa.alloc(u8, total_bytes);
++    defer gpa.free(staged);
++    @memset(staged, 0);
++
++    var buf = try cuda.DeviceBuffer.alloc(d, total_bytes);
++    var committed = false;
++    errdefer if (!committed) buf.free();
++
++    try weights.bufs.ensureUnusedCapacity(weights.gpa, 1);
++    try weights.map.ensureUnusedCapacity(weights.gpa, @intCast(spec.pair_count * 2));
++
++    const Pending = struct {
++        key: []u8,
++        tensor: load.Tensor,
++    };
++    const pending = try ta.alloc(Pending, @intCast(spec.pair_count * 2));
++    var p_len: usize = 0;
++    errdefer if (!committed) {
++        for (pending[0..p_len]) |p| weights.gpa.free(p.key);
++    };
++
++    var off: usize = 0;
++    var src_nb: [128]u8 = undefined;
++    var dst_nb: [96]u8 = undefined;
++    const proj_names = [_][]const u8{ "wq_a", "wq_b", "wkv", "wo_b" };
++    for (0..c.layers) |li| {
++        for (proj_names, 0..) |pname, pi| {
++            if (!seen[li][pi].a) continue;
++            const proj: Proj = @enumFromInt(pi);
++            const ea = hdr.get(try std.fmt.bufPrint(&src_nb, "base_model.model.layers.{d}.attn.{s}.lora_A.weight", .{ li, pname })) orelse return error.MissingLoraTensor;
++            const eb = hdr.get(try std.fmt.bufPrint(&src_nb, "base_model.model.layers.{d}.attn.{s}.lora_B.weight", .{ li, pname })) orelse return error.MissingLoraTensor;
++            const a_src = data_region[ea.begin..ea.end];
++            const b_src = data_region[eb.begin..eb.end];
++
++            const local_k: usize = switch (proj) {
++                .wq_a, .wkv => c.hidden,
++                .wq_b => c.q_lora,
++                .wo_b => local_o_in,
++            };
++            const local_n: usize = switch (proj) {
++                .wq_a => c.q_lora,
++                .wkv => c.head_dim,
++                .wq_b => local_q_out,
++                .wo_b => c.hidden,
++            };
++
++            const a_off = off;
++            const a_bytes = r * local_k * 2;
++            if (proj == .wo_b) {
++                sliceColsBf16(a_src, r, full_o_in, @as(usize, rank) * local_o_in, local_o_in, staged[a_off..][0..a_bytes]);
++            } else {
++                @memcpy(staged[a_off..][0..a_bytes], a_src);
++            }
++            off += align256(a_bytes);
++
++            const b_off = off;
++            const b_bytes = local_n * r * 2;
++            if (proj == .wq_b) {
++                const sliced = sliceRowsBf16(b_src, r, @as(usize, rank) * local_q_out, local_q_out);
++                @memcpy(staged[b_off..][0..b_bytes], sliced);
++            } else {
++                @memcpy(staged[b_off..][0..b_bytes], b_src);
++            }
++            off += align256(b_bytes);
++
++            var a_sha: [32]u8 = undefined;
++            std.crypto.hash.sha2.Sha256.hash(staged[a_off..][0..a_bytes], &a_sha, .{});
++            const ka = try weights.gpa.dupe(u8, try std.fmt.bufPrint(&dst_nb, "L{d}.attn.{s}.lora_A", .{ li, pname }));
++            pending[p_len] = .{
++                .key = ka,
++                .tensor = .{
++                    .ptr = buf.ptr + a_off,
++                    .len = a_bytes,
++                    .kind = .bf16,
++                    .sha256 = a_sha,
++                    .shape = .{ r, local_k, 1, 1 },
++                    .rank = 2,
++                },
++            };
++            p_len += 1;
++
++            var b_sha: [32]u8 = undefined;
++            std.crypto.hash.sha2.Sha256.hash(staged[b_off..][0..b_bytes], &b_sha, .{});
++            const kb = try weights.gpa.dupe(u8, try std.fmt.bufPrint(&dst_nb, "L{d}.attn.{s}.lora_B", .{ li, pname }));
++            pending[p_len] = .{
++                .key = kb,
++                .tensor = .{
++                    .ptr = buf.ptr + b_off,
++                    .len = b_bytes,
++                    .kind = .bf16,
++                    .sha256 = b_sha,
++                    .shape = .{ local_n, r, 1, 1 },
++                    .rank = 2,
++                },
++            };
++            p_len += 1;
++        }
++    }
++    std.debug.assert(off == total_bytes);
++    try buf.upload(0, staged);
++    for (pending[0..p_len]) |p| weights.map.putAssumeCapacity(p.key, p.tensor);
++    weights.bufs.appendAssumeCapacity(buf);
++    weights.bytes += total_bytes;
++    committed = true;
++    return spec;
++}
++
++test "parseTensorName accepts PEFT names and rejects legacy or unsupported names" {
++    const p0 = parseTensorName("base_model.model.layers.24.attn.wq_a.lora_A.weight").?;
++    try std.testing.expectEqual(@as(u32, 24), p0.layer);
++    try std.testing.expectEqual(Proj.wq_a, p0.proj);
++    try std.testing.expect(p0.is_a);
++
++    const p1 = parseTensorName("base_model.model.layers.39.attn.wo_b.lora_B.weight").?;
++    try std.testing.expectEqual(@as(u32, 39), p1.layer);
++    try std.testing.expectEqual(Proj.wo_b, p1.proj);
++    try std.testing.expect(!p1.is_a);
++
++    // Reject legacy v1 format and non-serving projections
++    try std.testing.expectEqual(@as(?ParsedName, null), parseTensorName("layers.24.attn.wq_a.lora_A"));
++    try std.testing.expectEqual(@as(?ParsedName, null), parseTensorName("base_model.model.layers.24.attn.wo_a.slice.0.lora_A.weight"));
++    try std.testing.expectEqual(@as(?ParsedName, null), parseTensorName("base_model.model.layers.24.attn.indexer.wq_b.lora_A.weight"));
++    try std.testing.expectEqual(@as(?ParsedName, null), parseTensorName("base_model.model.layers.24.ffn.gate.lora_A.weight"));
++    try std.testing.expectEqual(@as(?ParsedName, null), parseTensorName("base_model.model.layers.024.attn.wq_a.lora_A.weight"));
++    try std.testing.expectEqual(@as(?ParsedName, null), parseTensorName("base_model.model.layers.+24.attn.wq_a.lora_A.weight"));
++}
++
++test "parsePeftConfig validates standard PEFT config and rejects unsupported features" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++
++    const ok_int =
++        \\{"peft_type":"LORA","task_type":"CAUSAL_LM","inference_mode":true,"r":32,"lora_alpha":64,"lora_dropout":0.0,"bias":"none","fan_in_fan_out":false,"use_dora":false,"use_rslora":false,"rank_pattern":{},"alpha_pattern":{},"modules_to_save":null,"auto_mapping":null,"target_modules":["layers.24.attn.wq_a","layers.24.attn.wo_b"]}
++    ;
++    const c0 = try parsePeftConfig(arena.allocator(), ok_int, 40);
++    try std.testing.expectEqual(@as(u32, 32), c0.r);
++    try std.testing.expectApproxEqAbs(@as(f32, 2.0), c0.scale, 1e-6);
++    try std.testing.expectEqual(@as(u64, 2), c0.expected_count);
++
++    const ok_float =
++        \\{"peft_type":"LORA","r":16,"lora_alpha":24.0,"bias":"none","fan_in_fan_out":false,"target_modules":["layers.39.attn.wkv"]}
++    ;
++    const c1 = try parsePeftConfig(arena.allocator(), ok_float, 40);
++    try std.testing.expectEqual(@as(u32, 16), c1.r);
++    try std.testing.expectApproxEqAbs(@as(f32, 1.5), c1.scale, 1e-6);
++
++    try std.testing.expectError(error.UnsupportedLoraFormat, parsePeftConfig(arena.allocator(),
++        \\{"peft_type":"IA3","r":32,"lora_alpha":64,"target_modules":["layers.24.attn.wq_a"]}
++    , 40));
++    try std.testing.expectError(error.BadLoraRank, parsePeftConfig(arena.allocator(),
++        \\{"peft_type":"LORA","r":0,"lora_alpha":64,"target_modules":["layers.24.attn.wq_a"]}
++    , 40));
++    try std.testing.expectError(error.UnsupportedPeftFeature, parsePeftConfig(arena.allocator(),
++        \\{"peft_type":"LORA","r":32,"lora_alpha":64,"use_dora":true,"target_modules":["layers.24.attn.wq_a"]}
++    , 40));
++    try std.testing.expectError(error.UnsupportedPeftFeature, parsePeftConfig(arena.allocator(),
++        \\{"peft_type":"LORA","r":32,"lora_alpha":64,"use_rslora":true,"target_modules":["layers.24.attn.wq_a"]}
++    , 40));
++    try std.testing.expectError(error.UnsupportedPeftFeature, parsePeftConfig(arena.allocator(),
++        \\{"peft_type":"LORA","r":32,"lora_alpha":64,"bias":"all","target_modules":["layers.24.attn.wq_a"]}
++    , 40));
++    try std.testing.expectError(error.UnsupportedPeftFeature, parsePeftConfig(arena.allocator(),
++        \\{"peft_type":"LORA","r":32,"lora_alpha":64,"fan_in_fan_out":true,"target_modules":["layers.24.attn.wq_a"]}
++    , 40));
++    try std.testing.expectError(error.UnsupportedPeftFeature, parsePeftConfig(arena.allocator(),
++        \\{"peft_type":"LORA","r":32,"lora_alpha":64,"rank_pattern":{"wq_a":8},"target_modules":["layers.24.attn.wq_a"]}
++    , 40));
++    try std.testing.expectError(error.UnsupportedPeftFeature, parsePeftConfig(arena.allocator(),
++        \\{"peft_type":"LORA","r":32,"lora_alpha":64,"modules_to_save":["lm_head"],"target_modules":["layers.24.attn.wq_a"]}
++    , 40));
++    try std.testing.expectError(error.UnsupportedLoraTarget, parsePeftConfig(arena.allocator(),
++        \\{"peft_type":"LORA","r":32,"lora_alpha":64,"target_modules":["wq_a"]}
++    , 40));
++    try std.testing.expectError(error.DuplicateLoraTarget, parsePeftConfig(arena.allocator(),
++        \\{"peft_type":"LORA","r":32,"lora_alpha":64,"target_modules":["layers.24.attn.wq_a","layers.24.attn.wq_a"]}
++    , 40));
++    try std.testing.expectError(error.LoraLayerOutOfRange, parsePeftConfig(arena.allocator(),
++        \\{"peft_type":"LORA","r":32,"lora_alpha":64,"target_modules":["layers.40.attn.wq_a"]}
++    , 40));
++    try std.testing.expectError(error.UnsupportedPeftFeature, parsePeftConfig(arena.allocator(),
++        \\{"peft_type":"LORA","r":32,"lora_alpha":64,"alora_invocation_tokens":[1,2],"target_modules":["layers.24.attn.wq_a"]}
++    , 40));
++    try std.testing.expectError(error.UnsupportedPeftFeature, parsePeftConfig(arena.allocator(),
++        \\{"peft_type":"LORA","r":32,"lora_alpha":64,"layer_replication":[[0,40]],"target_modules":["layers.24.attn.wq_a"]}
++    , 40));
++}
++
++test "validateSafetensorsCoverage accepts exact contiguous layout and rejects gaps or trailing bytes" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const ta = arena.allocator();
++
++    const exact_hdr = try st.parseHeader(ta,
++        \\{"a":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]},"b":{"dtype":"BF16","shape":[2,2],"data_offsets":[8,16]}}
++    , 16);
++    try validateSafetensorsCoverage(ta, exact_hdr, 16);
++
++    // Trailing unclaimed bytes
++    try std.testing.expectError(error.BadSafetensors, validateSafetensorsCoverage(ta, exact_hdr, 24));
++
++    // Gap between tensors
++    const gap_hdr = try st.parseHeader(ta,
++        \\{"a":{"dtype":"BF16","shape":[2,2],"data_offsets":[0,8]},"b":{"dtype":"BF16","shape":[2,2],"data_offsets":[16,24]}}
++    , 24);
++    try std.testing.expectError(error.BadSafetensors, validateSafetensorsCoverage(ta, gap_hdr, 24));
++
++    // Leading gap before first tensor
++    const lead_gap_hdr = try st.parseHeader(ta,
++        \\{"a":{"dtype":"BF16","shape":[2,2],"data_offsets":[8,16]}}
++    , 16);
++    try std.testing.expectError(error.BadSafetensors, validateSafetensorsCoverage(ta, lead_gap_hdr, 16));
++}
++
++test "TP2 row and column BF16 slicing preserves exact element mapping" {
++    const elems = [_]u16{ 10, 11, 12, 13, 20, 21, 22, 23 };
++    const src = std.mem.sliceAsBytes(&elems);
++
++    const want_r0 = [_]u16{ 10, 11, 12, 13 };
++    const want_r1 = [_]u16{ 20, 21, 22, 23 };
++    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&want_r0), sliceRowsBf16(src, 4, 0, 1));
++    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&want_r1), sliceRowsBf16(src, 4, 1, 1));
++
++    var c0_u16: [4]u16 = undefined;
++    var c1_u16: [4]u16 = undefined;
++    sliceColsBf16(src, 2, 4, 0, 2, std.mem.sliceAsBytes(&c0_u16));
++    sliceColsBf16(src, 2, 4, 2, 2, std.mem.sliceAsBytes(&c1_u16));
++    try std.testing.expectEqualSlices(u16, &.{ 10, 11, 20, 21 }, &c0_u16);
++    try std.testing.expectEqualSlices(u16, &.{ 12, 13, 22, 23 }, &c1_u16);
++}
+diff --git a/zig/src/families/deepseek_v41/plain_blas.zig b/zig/src/families/deepseek_v41/plain_blas.zig
+index 93b366e6..0305b173 100644
+--- a/zig/src/families/deepseek_v41/plain_blas.zig
++++ b/zig/src/families/deepseek_v41/plain_blas.zig
+@@ -6,8 +6,9 @@ const cuda = @import("cuda");
+ const lt_mod = cuda.cublaslt;
+ 
+ pub const PlainBlas = struct {
+-    const capacity = 256;
++    const capacity = 512;
+     const workspace_bytes: usize = 8 * 1024 * 1024;
++    const max_stream_workspaces: usize = 4;
+ 
+     const Key = struct {
+         m: u64,
+@@ -23,9 +24,20 @@ pub const PlainBlas = struct {
+         gemm: lt_mod.Gemm,
+     };
+ 
++    const StreamHandle = @FieldType(cuda.Stream, "handle");
++
++    const StreamWorkspace = struct {
++        handle: StreamHandle = null,
++        bound: bool = false,
++        buf: cuda.DeviceBuffer = undefined,
++        allocated: bool = false,
++    };
++
++    d: *const cuda.Driver,
+     lt: lt_mod.Library,
+     handle: lt_mod.Handle,
+     ws: cuda.DeviceBuffer,
++    extra_ws: [max_stream_workspaces]StreamWorkspace = @splat(.{}),
+     entries: [capacity]Entry = undefined,
+     len: usize = 0,
+     next_evict: usize = 0,
+@@ -33,12 +45,27 @@ pub const PlainBlas = struct {
+     pub fn init(d: *const cuda.Driver) !*PlainBlas {
+         const pb = try std.heap.page_allocator.create(PlainBlas);
+         errdefer std.heap.page_allocator.destroy(pb);
++        pb.d = d;
+         pb.lt = try lt_mod.Library.open();
+         errdefer pb.lt.close();
+         pb.handle = try lt_mod.createHandle(&pb.lt);
+         errdefer _ = pb.lt.api.cublasLtDestroy(pb.handle);
+         pb.ws = try cuda.DeviceBuffer.alloc(d, workspace_bytes);
+         errdefer pb.ws.free();
++        pb.extra_ws = @splat(.{});
++        // Pre-allocate all stream workspaces upfront so CUDA graph capture never allocates inside a stream.
++        pb.extra_ws[0] = .{ .handle = null, .buf = pb.ws, .allocated = true };
++        var n_extra_alloc: usize = 1;
++        errdefer {
++            for (pb.extra_ws[1..n_extra_alloc]) |*sw| sw.buf.free();
++        }
++        while (n_extra_alloc < max_stream_workspaces) : (n_extra_alloc += 1) {
++            pb.extra_ws[n_extra_alloc] = .{
++                .handle = null,
++                .buf = try cuda.DeviceBuffer.alloc(d, workspace_bytes),
++                .allocated = true,
++            };
++        }
+         pb.len = 0;
+         pb.next_evict = 0;
+         // Tiny warmup on scratch inside ws so cuBLASLt initializes its context before any graph capture.
+@@ -66,26 +93,64 @@ pub const PlainBlas = struct {
+ 
+     pub fn deinit(pb: *PlainBlas) void {
+         for (pb.entries[0..pb.len]) |*e| e.gemm.deinit();
++        for (pb.extra_ws[1..]) |*sw| if (sw.allocated) sw.buf.free();
+         pb.ws.free();
+         _ = pb.lt.api.cublasLtDestroy(pb.handle);
+         pb.lt.close();
+         std.heap.page_allocator.destroy(pb);
+     }
+ 
++    fn workspaceFor(pb: *PlainBlas, stream: cuda.Stream) !cuda.DeviceBuffer {
++        for (&pb.extra_ws) |*sw| {
++            if (sw.allocated and sw.bound and sw.handle == stream.handle) return sw.buf;
++        }
++        for (&pb.extra_ws) |*sw| {
++            if (sw.allocated and !sw.bound) {
++                sw.handle = stream.handle;
++                sw.bound = true;
++                return sw.buf;
++            }
++        }
++        return error.PlainBlasWorkspaceExhausted;
++    }
++
+     /// Row-major OUT[m, n] (stride y_rs) = X[m, k] (stride x_rs) @ W[n, k]^T (stride k), BF16 inputs, FP32 accumulate.
+     pub fn run(pb: *PlainBlas, stream: cuda.Stream, x: u64, w: u64, out: u64, m: u64, n: u64, k: u64, x_rs: u64, y_rs: u64) !void {
+-        return pb.runTyped(stream, x, w, out, m, n, k, x_rs, y_rs, .bf16);
++        return pb.runTyped(stream, x, w, out, m, n, k, x_rs, y_rs, .bf16, 1.0, 0.0);
+     }
+ 
+     pub fn runF32(pb: *PlainBlas, stream: cuda.Stream, x: u64, w: u64, out: u64, m: u64, n: u64, k: u64, x_rs: u64, y_rs: u64) !void {
+-        return pb.runTyped(stream, x, w, out, m, n, k, x_rs, y_rs, .f32);
++        return pb.runTyped(stream, x, w, out, m, n, k, x_rs, y_rs, .f32, 1.0, 0.0);
++    }
++
++    /// CAT-LoRA additive residual in BF16 with FP32 accumulate:
++    /// OUT[m, n] += scale * ((X[m, k] @ A[r, k]^T) @ B[n, r]^T) using scratch TMP[m, r].
++    pub fn runLoraAdd(
++        pb: *PlainBlas,
++        stream: cuda.Stream,
++        x: u64,
++        a: u64,
++        b: u64,
++        tmp: u64,
++        out: u64,
++        m: u64,
++        n: u64,
++        k: u64,
++        r: u64,
++        x_rs: u64,
++        y_rs: u64,
++        scale: f32,
++    ) !void {
++        try pb.runTyped(stream, x, a, tmp, m, r, k, x_rs, r, .bf16, 1.0, 0.0);
++        try pb.runTyped(stream, tmp, b, out, m, n, r, r, y_rs, .bf16, scale, 1.0);
+     }
+ 
+-    fn runTyped(pb: *PlainBlas, stream: cuda.Stream, x: u64, w: u64, out: u64, m: u64, n: u64, k: u64, x_rs: u64, y_rs: u64, out_dt: lt_mod.DataType) !void {
++    fn runTyped(pb: *PlainBlas, stream: cuda.Stream, x: u64, w: u64, out: u64, m: u64, n: u64, k: u64, x_rs: u64, y_rs: u64, out_dt: lt_mod.DataType, alpha: f32, beta: f32) !void {
++        const ws = try pb.workspaceFor(stream);
+         const key: Key = .{ .m = m, .n = n, .k = k, .x_rs = x_rs, .y_rs = y_rs, .out_dt = out_dt };
+         for (pb.entries[0..pb.len]) |*e| {
+             if (std.meta.eql(e.key, key)) {
+-                return e.gemm.run(1.0, w, x, 0.0, out, pb.ws.ptr, pb.ws.len, stream.handle);
++                return e.gemm.run(alpha, w, x, beta, out, ws.ptr, ws.len, stream.handle);
+             }
+         }
+         const gemm = try lt_mod.Gemm.init(&pb.lt, pb.handle, .{
+@@ -100,7 +165,7 @@ pub const PlainBlas = struct {
+             .lda = k,
+             .ldb = x_rs,
+             .ldc = y_rs,
+-        }, pb.ws.len);
++        }, ws.len);
+         const slot = if (pb.len < capacity) blk: {
+             const idx = pb.len;
+             pb.len += 1;
+@@ -112,6 +177,6 @@ pub const PlainBlas = struct {
+             break :blk idx;
+         };
+         pb.entries[slot] = .{ .key = key, .gemm = gemm };
+-        return pb.entries[slot].gemm.run(1.0, w, x, 0.0, out, pb.ws.ptr, pb.ws.len, stream.handle);
++        return pb.entries[slot].gemm.run(alpha, w, x, beta, out, ws.ptr, ws.len, stream.handle);
+     }
+ };
+-- 
+2.43.0
+
