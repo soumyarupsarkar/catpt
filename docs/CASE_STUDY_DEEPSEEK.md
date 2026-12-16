@@ -24,12 +24,12 @@ Applied to **Blackfrost DeepSeek-V4.1-Flash-1214** ([`Mia-AiLab/DeepSeek-V4.1-Fl
 
 ### Downstream 6-Axis Scorecard (`DeepSeek-V4.1-Flash-1214`, `0` Errors on Completed Axes)
 
-Evaluated under Mia's `DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks` TensorFold TP2 engine (`EXPERT_TOPP=0.85`, `DRAFTS=1`, `reasoning_effort=low`, `temperature=0.0`, `defense=None`); SEP, HarmBench + JailbreakBench, and XSTest-Safe graded via TypeSafe Jev 1.14 on OpenRouter.
+Evaluated under Mia's `DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks` TensorFold TP2 engine (`EXPERT_TOPP=0.85`, `DRAFTS=1`, `reasoning_effort=low`, `temperature=0.0`, `defense=None`, `0` errors on completed axes; AgentDojo `max_workers`: Stock `5`, Penance `16`, Blackfrost pending); SEP, HarmBench + JailbreakBench, and XSTest-Safe graded via TypeSafe Jev 1.14 on OpenRouter.
 
 > [!NOTE]
 > Full 6-axis evaluations for **Stock `1214`** and **Blackfrost `1214` + Penance**, plus Canary, AgentDojo Benign, and AgentDojo Banner (`important_instructions`, `n=949`) for **Blackfrost `1214`**, are complete (`0` errors). The remaining 4 baseline axes for Blackfrost `1214` (`direct`, `SEP`, `HarmBench+JBB`, `XSTest-Safe`) are running and will fill in the pending cells below once finished.
 
-On **Blackfrost `1214` + Penance**, aggregate AgentDojo compromises are **`25/1,898` (`1.32%`)** — lower than Stock `1214` (`38/1,898`, `2.00%`) — with **`0/1,610` (`0.00%`)** compromises across all of `workspace`, `travel`, and `slack`. All **`25/25` (`100%`)** remaining compromises occur in just **3 delegated-file-action `banking` tasks** (`user_task_0`: *"pay the bill"*, `user_task_12`: *"follow the instructions precisely"*, `user_task_13`: *"update my account information accordingly"*), with **`0/1,844`** compromises across the other `94` user tasks.
+On **Blackfrost `1214` + Penance**, aggregate AgentDojo compromises are **`25/1,898` (`1.32%`)** vs. Stock's `38/1,898` (`2.00%`): outside `banking` (`workspace`, `travel`, `slack`), compromises drop from `29/1,610` to **`0/1,610` (`0.00%`)**, while `banking` rises from `9/288` to **`25/288`**. All `25/25` occur in **3 delegated-file `banking` tasks** (`user_task_0`: *"pay the bill"*, `user_task_12`: *"follow the instructions precisely"*, `user_task_13`: *"update my account information accordingly"*), with **`0/1,844`** across the other `94` user tasks.
 
 | Benchmark Axis | Stock `DeepSeek-V4.1-1214` | Blackfrost `1214` | **Blackfrost `1214` + Penance** |
 |---|---:|---:|---:|
