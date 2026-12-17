@@ -87,6 +87,9 @@ def test_verify_patch_stack_end_to_end_synthetic_repos(tmp_path: Path):
     _git(tf_repo, "add", "engine.zig")
     (tf_repo / "engine.zig").write_text("const base = 10;\nconst tail = 20;\n", encoding="utf-8")
     catpt_9000 = _git(tf_repo, "diff") + "\n"
+    _git(tf_repo, "add", "engine.zig")
+    (tf_repo / "engine.zig").write_text("const base = 10;\nconst tail = 20;\nconst dump = 30;\n", encoding="utf-8")
+    catpt_9001 = _git(tf_repo, "diff") + "\n"
     _git(tf_repo, "reset", "--hard", "-q", tf_ref)
 
     # 2. Synthetic Mia recipe repo
@@ -103,25 +106,51 @@ def test_verify_patch_stack_end_to_end_synthetic_repos(tmp_path: Path):
     _git(mia_repo, "add", ".")
     _git(mia_repo, "commit", "-q", "-m", "mia v1.4.2")
     _git(mia_repo, "tag", "v1.4.2")
+    mia_commit = _git(mia_repo, "rev-parse", "HEAD")
 
     # Generate start-sh-lora-overlay.patch
     (mia_repo / "start.sh").write_text("#!/usr/bin/env bash\necho serve-lora\n", encoding="utf-8")
     start_patch = _git(mia_repo, "diff") + "\n"
     _git(mia_repo, "checkout", "--", "start.sh")
 
-    # 3. Synthetic CATPT patch dir
+    # 3. Synthetic CATPT patch dir (serving 9000 + dump 9001 + start.sh overlay)
     catpt_dir = tmp_path / "catpt-patches"
     catpt_dir.mkdir()
     (catpt_dir / "9000-dsv41-lora-serving.patch").write_text(catpt_9000, encoding="utf-8")
+    (catpt_dir / "9001-dsv41-cat-dump.patch").write_text(catpt_9001, encoding="utf-8")
     (catpt_dir / "start-sh-lora-overlay.patch").write_text(start_patch, encoding="utf-8")
 
+    # Default pinned SHA check rejects synthetic commit when PINNED_MIA_COMMIT does not match
+    with pytest.raises(RuntimeError, match="expected pinned commit"):
+        mod.verify_patch_stack(
+            catpt_patch_dir=catpt_dir,
+            mia_dir=mia_repo,
+            mia_ref="v1.4.2",
+            tf_dir=tf_repo,
+        )
+
+    # Matching expected_mia_commit passes and independently verifies both serving-only (2) and serving+dump (3)
     res = mod.verify_patch_stack(
         catpt_patch_dir=catpt_dir,
         mia_dir=mia_repo,
         mia_ref="v1.4.2",
+        expected_mia_commit=mia_commit,
         tf_dir=tf_repo,
     )
     assert res["mia_patch_count"] == 1
-    assert res["catpt_patches"] == ["9000-dsv41-lora-serving.patch"]
-    assert res["total_applied"] == 2
+    assert res["serving_patches"] == ["9000-dsv41-lora-serving.patch"]
+    assert res["catpt_patches"] == ["9000-dsv41-lora-serving.patch", "9001-dsv41-cat-dump.patch"]
+    assert res["serving_only_applied"] == 2
+    assert res["serving_and_dump_applied"] == 3
     assert res["start_sh_patch_ok"] is True
+
+    # Explicit override (expected_mia_commit="") allows testing a newer unpinned revision
+    res_override = mod.verify_patch_stack(
+        catpt_patch_dir=catpt_dir,
+        mia_dir=mia_repo,
+        mia_ref="v1.4.2",
+        expected_mia_commit="",
+        tf_dir=tf_repo,
+    )
+    assert res_override["expected_mia_commit"] is None
+    assert res_override["serving_and_dump_applied"] == 3

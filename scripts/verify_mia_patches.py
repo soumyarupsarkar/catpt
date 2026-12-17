@@ -186,16 +186,62 @@ def _prepare_tf_checkout(
     return dest
 
 
+def _apply_patch_stack(tf_checkout: Path, patches: list[Path], stage_dir: Path) -> list[str]:
+    """Copy and apply patches in lexicographical order onto ``tf_checkout``."""
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    for p in patches:
+        shutil.copy2(p, stage_dir / p.name)
+    ordered = sorted(stage_dir.glob("*.patch"))
+    for p in ordered:
+        _run(["git", "apply", "--check", str(p)], cwd=tf_checkout)
+        _run(["git", "apply", str(p)], cwd=tf_checkout)
+    return [p.name for p in ordered]
+
+
+def _build_docker_stack(
+    *,
+    mia_snap: Path,
+    tf_cfg: dict[str, str],
+    patch_stage_dir: Path,
+    ctx_dir: Path,
+    tag: str,
+) -> str:
+    ctx_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(mia_snap / "zig" / "Dockerfile", ctx_dir / "Dockerfile")
+    shutil.copytree(patch_stage_dir, ctx_dir / "patches-upstream")
+    cmd = [
+        "docker", "build", "-t", tag, "-f", str(ctx_dir / "Dockerfile"),
+        "--build-arg", f"TF_REPO={tf_cfg['TF_REPO']}",
+        "--build-arg", f"TF_REF={tf_cfg['TF_REF']}",
+    ]
+    for opt_key in ("BASE_IMAGE", "ZIG_VERSION", "ZIG_SHA256"):
+        if opt_key in tf_cfg:
+            cmd += ["--build-arg", f"{opt_key}={tf_cfg[opt_key]}"]
+    cmd.append(str(ctx_dir))
+    _run(cmd)
+    return tag
+
+
 def verify_patch_stack(
     *,
     catpt_patch_dir: Path,
     mia_dir: Path | None = None,
     mia_repo: str = PINNED_MIA_REPO,
     mia_ref: str = PINNED_MIA_TAG,
+    expected_mia_commit: str | None = None,
     tf_dir: Path | None = None,
     run_docker_build: bool = False,
 ) -> dict[str, object]:
-    """Run full patch-numbering, start.sh, and TensorFold git-apply verification."""
+    """Run full patch-numbering, start.sh, serving-only, and serving+dump TensorFold verification.
+
+    When using the default pinned recipe (``mia_ref == PINNED_MIA_TAG`` and ``mia_repo == PINNED_MIA_REPO``),
+    ``expected_mia_commit`` defaults to ``PINNED_MIA_COMMIT`` and is enforced. Pass ``expected_mia_commit=""``
+    or override ``mia_ref`` to test newer upstream revisions.
+    """
+    effective_expected_commit = expected_mia_commit
+    if effective_expected_commit is None and mia_ref == PINNED_MIA_TAG and mia_repo == PINNED_MIA_REPO:
+        effective_expected_commit = PINNED_MIA_COMMIT
+
     with tempfile.TemporaryDirectory(prefix="catpt-verify-mia-") as tmp:
         tmp_path = Path(tmp)
         mia_snap, mia_commit = _prepare_mia_snapshot(
@@ -204,6 +250,11 @@ def verify_patch_stack(
             mia_ref=mia_ref,
             dest=tmp_path / "mia",
         )
+        if effective_expected_commit and mia_commit != effective_expected_commit:
+            raise RuntimeError(
+                f"Mia ref {mia_ref!r} resolved to commit {mia_commit}, expected pinned commit "
+                f"{effective_expected_commit}. Pass --mia-ref / --expected-mia-commit '' to test another revision."
+            )
 
         upstream_dir = mia_snap / "zig" / "patches-upstream"
         if not upstream_dir.is_dir():
@@ -218,53 +269,61 @@ def verify_patch_stack(
         _run(["git", "apply", "--check", str(start_sh_patch)], cwd=mia_snap)
         _run(["git", "apply", str(start_sh_patch)], cwd=mia_snap)
 
-        # 2. Verify all Mia upstream patches + CATPT patches apply cleanly in lexicographical order
+        # 2. Fetch/prepare clean base TensorFold checkout once, then verify BOTH stacks independently:
+        #    (a) serving-only (first CATPT patch, e.g. 9000-dsv41-lora-serving.patch)
+        #    (b) serving + dump (all CATPT patches, e.g. 9000 + 9001)
         tf_cfg = parse_mia_tf_config((mia_snap / "scripts" / "config.sh").read_text(encoding="utf-8"))
-        tf_checkout = _prepare_tf_checkout(
+        tf_base = _prepare_tf_checkout(
             tf_dir=tf_dir,
             tf_repo=tf_cfg["TF_REPO"],
             tf_ref=tf_cfg["TF_REF"],
-            dest=tmp_path / "tensorfold",
+            dest=tmp_path / "tensorfold-base",
         )
 
-        merged_dir = tmp_path / "merged-patches"
-        merged_dir.mkdir(parents=True, exist_ok=True)
-        for p in mia_patches + catpt_tf_patches:
-            shutil.copy2(p, merged_dir / p.name)
-        ordered = sorted(merged_dir.glob("*.patch"))
-        for p in ordered:
-            _run(["git", "apply", "--check", str(p)], cwd=tf_checkout)
-            _run(["git", "apply", str(p)], cwd=tf_checkout)
+        serving_patches = [catpt_tf_patches[0]]
+        tf_serving = tmp_path / "tensorfold-serving"
+        shutil.copytree(tf_base, tf_serving)
+        serving_stage = tmp_path / "patches-serving"
+        serving_applied = _apply_patch_stack(tf_serving, mia_patches + serving_patches, serving_stage)
 
-        # 3. Optional Docker build check
-        built_tag: str | None = None
+        tf_full = tmp_path / "tensorfold-full"
+        shutil.copytree(tf_base, tf_full)
+        full_stage = tmp_path / "patches-full"
+        full_applied = _apply_patch_stack(tf_full, mia_patches + catpt_tf_patches, full_stage)
+
+        # 3. Optional Docker build check for both serving-only and serving+dump stacks
+        built_tags: dict[str, str] = {}
         if run_docker_build:
-            ctx = tmp_path / "docker-ctx"
-            ctx.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(mia_snap / "zig" / "Dockerfile", ctx / "Dockerfile")
-            shutil.copytree(merged_dir, ctx / "patches-upstream")
-            built_tag = "catpt-verify-mia-dsv41:test"
-            cmd = [
-                "docker", "build", "-t", built_tag, "-f", str(ctx / "Dockerfile"),
-                "--build-arg", f"TF_REPO={tf_cfg['TF_REPO']}",
-                "--build-arg", f"TF_REF={tf_cfg['TF_REF']}",
-            ]
-            for opt_key in ("BASE_IMAGE", "ZIG_VERSION", "ZIG_SHA256"):
-                if opt_key in tf_cfg:
-                    cmd += ["--build-arg", f"{opt_key}={tf_cfg[opt_key]}"]
-            cmd.append(str(ctx))
-            _run(cmd)
+            built_tags["serving_only"] = _build_docker_stack(
+                mia_snap=mia_snap,
+                tf_cfg=tf_cfg,
+                patch_stage_dir=serving_stage,
+                ctx_dir=tmp_path / "docker-ctx-serving",
+                tag="catpt-verify-mia-dsv41:serving-only",
+            )
+            if len(catpt_tf_patches) > 1:
+                built_tags["serving_and_dump"] = _build_docker_stack(
+                    mia_snap=mia_snap,
+                    tf_cfg=tf_cfg,
+                    patch_stage_dir=full_stage,
+                    ctx_dir=tmp_path / "docker-ctx-full",
+                    tag="catpt-verify-mia-dsv41:serving-and-dump",
+                )
 
         return {
             "mia_ref": mia_ref,
             "mia_commit": mia_commit,
+            "expected_mia_commit": effective_expected_commit or None,
             "tf_repo": tf_cfg["TF_REPO"],
             "tf_ref": tf_cfg["TF_REF"],
             "mia_patch_count": len(mia_patches),
+            "serving_patches": [p.name for p in serving_patches],
             "catpt_patches": [p.name for p in catpt_tf_patches],
-            "total_applied": len(ordered),
+            "serving_only_applied": len(serving_applied),
+            "serving_and_dump_applied": len(full_applied),
+            "total_applied": len(full_applied),
             "start_sh_patch_ok": True,
-            "docker_build_tag": built_tag,
+            "docker_build_tags": built_tags,
         }
 
 
@@ -286,6 +345,11 @@ def main() -> None:
     ap.add_argument("--mia-repo", default=PINNED_MIA_REPO)
     ap.add_argument("--mia-ref", default=PINNED_MIA_TAG)
     ap.add_argument(
+        "--expected-mia-commit",
+        default=None,
+        help="Expected Mia commit SHA (defaults to PINNED_MIA_COMMIT for the default ref; pass '' to skip)",
+    )
+    ap.add_argument(
         "--tf-dir",
         type=Path,
         default=None,
@@ -294,7 +358,7 @@ def main() -> None:
     ap.add_argument(
         "--build",
         action="store_true",
-        help="Also run Docker build of zig/Dockerfile with merged patches",
+        help="Also run Docker builds of zig/Dockerfile for serving-only and serving+dump stacks",
     )
     args = ap.parse_args()
 
@@ -303,14 +367,15 @@ def main() -> None:
         mia_dir=args.mia_dir.resolve() if args.mia_dir else None,
         mia_repo=args.mia_repo,
         mia_ref=args.mia_ref,
+        expected_mia_commit=args.expected_mia_commit,
         tf_dir=args.tf_dir.resolve() if args.tf_dir else None,
         run_docker_build=args.build,
     )
     print(
         f"OK: Mia {res['mia_ref']} ({str(res['mia_commit'])[:12]}) + "
-        f"{res['mia_patch_count']} upstream + {len(res['catpt_patches'])} CATPT "
-        f"({', '.join(res['catpt_patches'])}) + start.sh overlay applied cleanly onto "
-        f"{res['tf_repo']}@{str(res['tf_ref'])[:12]}"
+        f"{res['mia_patch_count']} upstream + serving-only ({res['serving_only_applied']} patches) "
+        f"& serving+dump ({res['serving_and_dump_applied']} patches: {', '.join(res['catpt_patches'])}) "
+        f"+ start.sh overlay applied cleanly onto {res['tf_repo']}@{str(res['tf_ref'])[:12]}"
     )
 
 
