@@ -295,9 +295,12 @@ def validate_peft_config(
         raise ValueError("Unsupported PEFT fan_in_fan_out=True; expected False")
 
     lora_dropout = cfg.get("lora_dropout", 0.0)
-    if isinstance(lora_dropout, bool) or not isinstance(lora_dropout, (int, float)):
+    if lora_dropout is None:
+        dropout_f = 0.0
+    elif isinstance(lora_dropout, bool) or not isinstance(lora_dropout, (int, float)):
         raise ValueError(f"Invalid lora_dropout={lora_dropout!r}")
-    dropout_f = float(lora_dropout)
+    else:
+        dropout_f = float(lora_dropout)
     if not math.isfinite(dropout_f) or dropout_f < 0.0 or dropout_f >= 1.0:
         raise ValueError(f"Invalid lora_dropout={lora_dropout!r}; expected finite in [0.0, 1.0)")
 
@@ -346,7 +349,7 @@ def validate_peft_config(
         "scale": scale,
         "bias": "none",
         "fan_in_fan_out": False,
-        "lora_dropout": float(lora_dropout),
+        "lora_dropout": dropout_f,
         "target_modules": sorted(target_modules),
         "base_model_name_or_path": base_model,
         "revision": revision,
@@ -526,13 +529,17 @@ def _validate_and_scan_peft(
 
     internal_tensors: dict[str, torch.Tensor] = {}
     if load_tensors:
+        import torch
         from safetensors.torch import load as load_safetensors_bytes
 
         loaded_raw = load_safetensors_bytes(weights_raw)
         if set(loaded_raw.keys()) != set(peft_to_internal_map.keys()):
             raise ValueError(f"Safetensors payload key mismatch while loading {weights_path}")
         for pkey, ikey in peft_to_internal_map.items():
-            internal_tensors[ikey] = loaded_raw[pkey]
+            t = loaded_raw[pkey]
+            if not bool(torch.isfinite(t).all().item()):
+                raise ValueError(f"Non-finite value(s) in loaded PEFT tensor {pkey!r} from {weights_path}")
+            internal_tensors[ikey] = t
 
     proj_order = [p for p in ("wq_a", "wq_b", "wkv", "wo_a", "wo_b") if p in projs_seen]
     # Path-independent digest binding both canonical config semantics and weights SHA-256.
@@ -685,7 +692,13 @@ def save_peft_adapter(
         pairs_seen.setdefault(logical, set()).add(half)
         layers_seen.add(layer_idx)
         projs_seen.add(proj_family)
+        if not bool(torch.isfinite(tensor.detach()).all().item()):
+            raise ValueError(f"Non-finite value(s) in LoRA tensor {key!r}; refusing to export corrupted adapter")
         t_bf16 = tensor.detach().to(torch.bfloat16).cpu().contiguous()
+        if not bool(torch.isfinite(t_bf16).all().item()):
+            raise ValueError(
+                f"Non-finite BF16 value(s) after casting LoRA tensor {key!r}; refusing to export corrupted adapter"
+            )
         peft_tensors[peft_key] = t_bf16
         if verify_bit_exact:
             bf16_internal[internal_norm] = t_bf16

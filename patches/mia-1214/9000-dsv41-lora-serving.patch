@@ -362,7 +362,7 @@ new file mode 100644
 index 00000000..b75664ca
 --- /dev/null
 +++ b/zig/src/families/deepseek_v41/lora_overlay.zig
-@@ -0,0 +1,597 @@
+@@ -0,0 +1,620 @@
 +//! Optional runtime BF16 CAT-LoRA adapter overlay for DeepSeek-V4.1-Flash (TP=1/2/4).
 +//!
 +//! Loads a standard PEFT LoRA directory (pointed to by ``TF_DS_LORA_OVERLAY``) containing
@@ -877,6 +877,14 @@ index 00000000..b75664ca
 +    try std.testing.expectEqual(@as(u32, 16), c1.r);
 +    try std.testing.expectApproxEqAbs(@as(f32, 1.5), c1.scale, 1e-6);
 +
++    const ok_null_dropout =
++        \\{"peft_type":"LORA","r":8,"lora_alpha":16,"lora_dropout":null,"bias":null,"fan_in_fan_out":null,"target_modules":["layers.24.attn.wq_b"]}
++    ;
++    const c2 = try parsePeftConfig(arena.allocator(), ok_null_dropout, 40);
++    try std.testing.expectEqual(@as(u32, 8), c2.r);
++    try std.testing.expectApproxEqAbs(@as(f32, 2.0), c2.scale, 1e-6);
++    try std.testing.expectEqual(@as(u64, 1), c2.expected_count);
++
 +    try std.testing.expectError(error.UnsupportedLoraFormat, parsePeftConfig(arena.allocator(),
 +        \\{"peft_type":"IA3","r":32,"lora_alpha":64,"target_modules":["layers.24.attn.wq_a"]}
 +    , 40));
@@ -915,6 +923,21 @@ index 00000000..b75664ca
 +    , 40));
 +    try std.testing.expectError(error.UnsupportedPeftFeature, parsePeftConfig(arena.allocator(),
 +        \\{"peft_type":"LORA","r":32,"lora_alpha":64,"layer_replication":[[0,40]],"target_modules":["layers.24.attn.wq_a"]}
++    , 40));
++    try std.testing.expectError(error.BadLoraRank, parsePeftConfig(arena.allocator(),
++        \\{"peft_type":"LORA","r":257,"lora_alpha":64,"target_modules":["layers.24.attn.wq_a"]}
++    , 40));
++    try std.testing.expectError(error.BadLoraConfig, parsePeftConfig(arena.allocator(),
++        \\{"peft_type":"LORA","r":32,"lora_alpha":-1,"target_modules":["layers.24.attn.wq_a"]}
++    , 40));
++    try std.testing.expectError(error.BadLoraConfig, parsePeftConfig(arena.allocator(),
++        \\{"peft_type":"LORA","r":32,"lora_alpha":64,"lora_dropout":1.0,"target_modules":["layers.24.attn.wq_a"]}
++    , 40));
++    try std.testing.expectError(error.BadLoraConfig, parsePeftConfig(arena.allocator(),
++        \\{"peft_type":"LORA","r":32,"lora_alpha":64,"lora_dropout":-0.1,"target_modules":["layers.24.attn.wq_a"]}
++    , 40));
++    try std.testing.expectError(error.UnsupportedLoraTarget, parsePeftConfig(arena.allocator(),
++        \\{"peft_type":"LORA","r":32,"lora_alpha":64,"target_modules":["layers.024.attn.wq_a"]}
 +    , 40));
 +}
 +

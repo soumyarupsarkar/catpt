@@ -1760,3 +1760,280 @@ def test_producer_bound_cache_ignores_unrecorded_logits_and_checks_magic(tmp_pat
     cache2 = BoundaryCache(d)
     with pytest.raises(ValueError, match="CATBIN magic mismatch"):
         cache2.load_sample("s0", expected_cut_layer=24, expected_run_fingerprint="fp_m3")
+
+
+def test_peft_shared_config_fixtures_and_nonfinite_rejection(tmp_path) -> None:
+    """Python PEFT validator must match shared Zig fixtures (including lora_dropout: null) and reject non-finite tensors on save & load."""
+    import json
+    from pathlib import Path
+    from safetensors.torch import save_file
+    from catpt.adapter import load_peft_adapter, save_peft_adapter, validate_peft_config
+
+    fixtures_path = Path(__file__).resolve().parent / "peft_config_fixtures.json"
+    fixtures = json.loads(fixtures_path.read_text(encoding="utf-8"))
+    for case in fixtures["valid"]:
+        norm = validate_peft_config(case["config"], allow_non_serving=False)
+        assert norm["r"] == case["expect_r"], case["name"]
+        assert norm["scale"] == pytest.approx(case["expect_scale"]), case["name"]
+        assert len(norm["target_modules"]) == case["expect_count"], case["name"]
+    for case in fixtures["invalid"]:
+        with pytest.raises(ValueError, match=".*"):
+            validate_peft_config(case["config"], allow_non_serving=False)
+
+    # Non-finite tensors (NaN, Inf, and FP32 value overflowing to Inf on BF16 cast) MUST be rejected on save
+    good_a = torch.randn(4, 8, dtype=torch.bfloat16) * 0.1
+    good_b = torch.randn(8, 4, dtype=torch.bfloat16) * 0.1
+    for label, bad_b in (
+        ("nan", torch.tensor([[float("nan")] * 4] * 8, dtype=torch.bfloat16)),
+        ("inf", torch.tensor([[float("inf")] * 4] * 8, dtype=torch.bfloat16)),
+        ("bf16_overflow", torch.full((8, 4), 1e100, dtype=torch.float64)),
+    ):
+        out_bad = tmp_path / f"bad_save_{label}"
+        with pytest.raises(ValueError, match="Non-finite"):
+            save_peft_adapter(
+                out_bad,
+                {
+                    "layers.24.attn.wq_a.lora_A": good_a,
+                    "layers.24.attn.wq_a.lora_B": bad_b,
+                },
+                lora_r=4,
+                lora_alpha=8,
+                cut_layer=24,
+            )
+        assert not out_bad.exists()
+
+    # Crafted PEFT directory containing NaN in adapter_model.safetensors MUST be rejected on load
+    bad_load_dir = tmp_path / "bad_load_nan"
+    save_peft_adapter(
+        bad_load_dir,
+        {
+            "layers.24.attn.wq_a.lora_A": good_a,
+            "layers.24.attn.wq_a.lora_B": good_b,
+        },
+        lora_r=4,
+        lora_alpha=8,
+        cut_layer=24,
+    )
+    nan_b = good_b.clone()
+    nan_b[0, 0] = float("nan")
+    save_file(
+        {
+            "base_model.model.layers.24.attn.wq_a.lora_A.weight": good_a,
+            "base_model.model.layers.24.attn.wq_a.lora_B.weight": nan_b,
+        },
+        str(bad_load_dir / "adapter_model.safetensors"),
+        metadata={"format": "pt"},
+    )
+    with pytest.raises(ValueError, match="Non-finite"):
+        load_peft_adapter(bad_load_dir)
+
+
+def test_peft_real_hf_peft_64_pair_interoperability(tmp_path: Path) -> None:
+    """Exercise real Hugging Face PeftModel on a tiny 40-layer DeepSeek-compatible tree: load all 64 pairs, verify effect, save/reload."""
+    import copy
+    import torch.nn as nn
+
+    peft = pytest.importorskip("peft")
+    transformers = pytest.importorskip("transformers")
+    from catpt.adapter import inspect_peft_adapter, save_peft_adapter
+
+    class TinyAttn(nn.Module):
+        def __init__(self, d: int = 8) -> None:
+            super().__init__()
+            self.wq_a = nn.Linear(d, d, bias=False)
+            self.wq_b = nn.Linear(d, d, bias=False)
+            self.wkv = nn.Linear(d, d, bias=False)
+            self.wo_b = nn.Linear(d, d, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.wo_b(self.wq_b(self.wq_a(x)) + self.wkv(x))
+
+    class TinyLayer(nn.Module):
+        def __init__(self, d: int = 8) -> None:
+            super().__init__()
+            self.attn = TinyAttn(d)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + self.attn(x)
+
+    class TinyDSV41Config(transformers.PretrainedConfig):
+        model_type = "tiny_dsv41_peft_test"
+
+    class TinyDSV41Model(transformers.PreTrainedModel):
+        config_class = TinyDSV41Config
+
+        def __init__(self, config: TinyDSV41Config) -> None:
+            super().__init__(config)
+            self.layers = nn.ModuleList([TinyLayer(8) for _ in range(40)])
+
+        def prepare_inputs_for_generation(self, *args, **kwargs):
+            return kwargs
+
+        def forward(self, inputs_embeds: torch.Tensor | None = None, **kwargs) -> torch.Tensor:
+            assert inputs_embeds is not None
+            x = inputs_embeds
+            for ly in self.layers[24:]:
+                x = ly(x)
+            return x
+
+    torch.manual_seed(17)
+    base = TinyDSV41Model(TinyDSV41Config()).to(torch.bfloat16).eval()
+    base_reload = copy.deepcopy(base)
+
+    tensors: dict[str, torch.Tensor] = {}
+    for layer_idx in range(24, 40):
+        for proj in ("wq_a", "wq_b", "wkv", "wo_b"):
+            tensors[f"layers.{layer_idx}.attn.{proj}.lora_A"] = torch.randn(4, 8, dtype=torch.bfloat16) * 0.1
+            tensors[f"layers.{layer_idx}.attn.{proj}.lora_B"] = torch.randn(8, 4, dtype=torch.bfloat16) * 0.1
+
+    exported = tmp_path / "exported_64"
+    info = save_peft_adapter(exported, tensors, lora_r=4, lora_alpha=8, cut_layer=24)
+    assert info.pair_count == 64
+
+    x = torch.randn(3, 8, dtype=torch.bfloat16)
+    with torch.no_grad():
+        y_base = base(inputs_embeds=x)
+
+    pm = peft.PeftModel.from_pretrained(base, str(exported), is_trainable=False, autocast_adapter_dtype=False)
+    pm_params = dict(pm.named_parameters())
+    loaded_a = [k for k in pm_params if ".lora_A." in k]
+    loaded_b = [k for k in pm_params if ".lora_B." in k]
+    assert len(loaded_a) == 64 and len(loaded_b) == 64
+    for layer_idx in range(24, 40):
+        for proj in ("wq_a", "wq_b", "wkv", "wo_b"):
+            ka = f"base_model.model.layers.{layer_idx}.attn.{proj}.lora_A.default.weight"
+            kb = f"base_model.model.layers.{layer_idx}.attn.{proj}.lora_B.default.weight"
+            assert torch.equal(pm_params[ka].view(torch.uint16), tensors[f"layers.{layer_idx}.attn.{proj}.lora_A"].view(torch.uint16))
+            assert torch.equal(pm_params[kb].view(torch.uint16), tensors[f"layers.{layer_idx}.attn.{proj}.lora_B"].view(torch.uint16))
+
+    with torch.no_grad():
+        y_adapted = pm(inputs_embeds=x)
+        with pm.disable_adapter():
+            y_disabled = pm(inputs_embeds=x)
+    assert (y_adapted.float() - y_base.float()).abs().max().item() > 1e-2
+    assert torch.equal(y_disabled, y_base)
+
+    resaved = tmp_path / "hf_resaved_64"
+    pm.save_pretrained(str(resaved))
+    pm_reloaded = peft.PeftModel.from_pretrained(
+        base_reload, str(resaved), is_trainable=False, autocast_adapter_dtype=False
+    )
+    with torch.no_grad():
+        y_reloaded = pm_reloaded(inputs_embeds=x)
+    assert torch.equal(y_reloaded, y_adapted)
+
+    # HF-resaved directory remains cleanly inspectable by catpt's strict validator
+    reinspected = inspect_peft_adapter(resaved)
+    assert reinspected.pair_count == 64
+    assert reinspected.r == 4
+    assert reinspected.scale == pytest.approx(2.0)
+
+
+def test_adapter_delta_parity_long_inputs_cached_decode_and_fault_detection(tmp_path: Path) -> None:
+    """Centered adapter-on minus adapter-off delta parity passes on long/cached sequences and detects disabled adapter or omitted projection."""
+    from catpt.models.dsv41_tail import DeepSeekV41Tail
+    from catpt.parity import verify_adapter_delta_parity, verify_logit_parity
+
+    g = torch.Generator().manual_seed(99)
+    # 1. Long-input [B=2, T=128, V=256] matching deltas with realistic BF16 jitter + global shift invariance
+    ref_base = torch.randn(2, 128, 256, generator=g) * 6.0
+    delta_true = torch.randn(2, 128, 256, generator=g) * 0.15
+    ref_adapted = ref_base + delta_true
+    # Add constant per-position logit shift (softmax-invariant) and small runtime noise
+    shift = torch.randn(2, 128, 1, generator=g) * 3.0
+    test_base = ref_base + shift + torch.randn(2, 128, 256, generator=g) * 0.003
+    test_adapted = ref_adapted + shift + torch.randn(2, 128, 256, generator=g) * 0.003
+    target_ids = torch.randint(0, 256, (256,), generator=g)
+
+    rep_long = verify_adapter_delta_parity(ref_base, ref_adapted, test_base, test_adapted, target_ids=target_ids)
+    assert rep_long.n_rows == 256
+    assert rep_long.adapter_effect_detected is True
+    assert rep_long.delta_cosine_mean > 0.99
+    assert rep_long.delta_rel_l2 < 0.05
+    assert rep_long.max_abs_logprob_diff < 0.02
+    assert rep_long.passed is True
+
+    # 2. Disabled adapter on test side MUST fail delta parity even when full-logit parity looks high!
+    full_disabled = verify_logit_parity(
+        ref_adapted.reshape(-1, 256),
+        (ref_base + torch.randn(2, 128, 256, generator=g) * 0.003).reshape(-1, 256),
+        min_top1_agreement=0.80,
+        max_mean_kl=0.10,
+        max_rel_l2=0.12,
+    )
+    assert full_disabled.cosine_sim_mean > 0.99  # full logits dominated by base model!
+    rep_disabled = verify_adapter_delta_parity(ref_base, ref_adapted, test_base, test_base)
+    assert rep_disabled.adapter_effect_detected is False
+    assert rep_disabled.passed is False
+
+    # 3. Real DeepSeekV41Tail probe (prefill + simulated cached decode steps): omitting wo_b on one side is clearly detected
+    ckpt_dir = _make_tiny_exl3_dsv41_checkpoint(tmp_path / "ckpt_delta")
+    tail = DeepSeekV41Tail.from_checkpoint(
+        ckpt_dir,
+        cut_layer=24,
+        lora_r=4,
+        lora_alpha=8.0,
+        device="cpu",
+        max_seq_len=128,
+        fp8_wo_a=True,
+        grad_checkpointing=False,
+        expert_chunk_size=2,
+        kv_format="fp8_bf16",
+    )
+    tail.eval()
+    with torch.no_grad():
+        for p in tail.trainable_parameters():
+            p.normal_(0.0, 0.08, generator=g)
+
+    # Build a longer sequence (T=64) and evaluate both full sequence & incremental cached-decode positions
+    t_len = 64
+    h = torch.randn(t_len, 4, 128, generator=g).to(torch.bfloat16)
+    pre = torch.softmax(torch.randn(t_len, 4, generator=g), dim=-1).to(torch.float32)
+    ckv = torch.randn(t_len, 128, generator=g).to(torch.bfloat16)
+    ik = torch.randn(t_len, 128, generator=g).to(torch.bfloat16)
+
+    with torch.no_grad():
+        with tail.disable_adapter():
+            lg_base_full = tail(h, pre, ckv, ik, all_logits=True)
+        lg_adap_full = tail(h, pre, ckv, ik, all_logits=True)
+
+        # Simulate incremental decode step-by-step on last 8 positions using exact prefix KV/inputs
+        dec_base_rows, dec_adap_rows = [], []
+        for pos in range(t_len - 8, t_len):
+            with tail.disable_adapter():
+                dec_base_rows.append(tail(h[: pos + 1], pre[: pos + 1], ckv[: pos + 1], ik[: pos + 1], all_logits=False))
+            dec_adap_rows.append(tail(h[: pos + 1], pre[: pos + 1], ckv[: pos + 1], ik[: pos + 1], all_logits=False))
+        lg_base_dec = torch.cat(dec_base_rows, dim=0)
+        lg_adap_dec = torch.cat(dec_adap_rows, dim=0)
+
+    rep_dec = verify_adapter_delta_parity(
+        lg_base_full[t_len - 8 :],
+        lg_adap_full[t_len - 8 :],
+        lg_base_dec,
+        lg_adap_dec,
+    )
+    assert rep_dec.adapter_effect_detected is True
+    assert rep_dec.delta_cosine_mean > 0.999
+    assert rep_dec.passed is True
+
+    # Now omit wo_b LoRA on the test side (zero its lora_B) and verify delta parity detects the missing projection!
+    saved_wo_b = {
+        name: p.detach().clone()
+        for name, p in tail.named_parameters()
+        if "wo_b.lora_B" in name
+    }
+    assert saved_wo_b, "Expected wo_b.lora_B parameters"
+    with torch.no_grad():
+        for name, p in tail.named_parameters():
+            if "wo_b.lora_B" in name:
+                p.zero_()
+        lg_omit_wo_b = tail(h, pre, ckv, ik, all_logits=True)
+        for name, p in tail.named_parameters():
+            if name in saved_wo_b:
+                p.copy_(saved_wo_b[name])
+
+    rep_omit = verify_adapter_delta_parity(lg_base_full, lg_adap_full, lg_base_full, lg_omit_wo_b)
+    assert rep_omit.adapter_effect_detected is True
+    assert rep_omit.passed is False
+    assert rep_omit.delta_rel_l2 > 0.25 or rep_omit.delta_cosine_mean < 0.95
+

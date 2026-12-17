@@ -24,7 +24,7 @@ _LAZY_ADAPTER_EXPORTS = frozenset(
     }
 )
 
-__version__ = "0.2.2"
+__version__ = "0.2.3"
 
 _LAZY_CACHE_EXPORTS = frozenset(
     {
@@ -36,7 +36,9 @@ _LAZY_CACHE_EXPORTS = frozenset(
         "sequence_ids_hash",
     }
 )
-_LAZY_PARITY_EXPORTS = frozenset({"ParityReport", "verify_logit_parity"})
+_LAZY_PARITY_EXPORTS = frozenset(
+    {"DeltaParityReport", "ParityReport", "verify_adapter_delta_parity", "verify_logit_parity"}
+)
 
 
 def __getattr__(name: str) -> Any:
@@ -64,6 +66,7 @@ __all__ = [
     "PRODUCER_FORMAT",
     "BoundaryCache",
     "BoundarySample",
+    "DeltaParityReport",
     "ParityReport",
     "PeftAdapterInfo",
     "__version__",
@@ -74,5 +77,6 @@ __all__ = [
     "load_peft_adapter",
     "save_peft_adapter",
     "sequence_ids_hash",
+    "verify_adapter_delta_parity",
     "verify_logit_parity",
 ]

@@ -1,8 +1,46 @@
 diff --git a/start.sh b/start.sh
-index a55f03b..63919d8 100755
+index a55f03b..a0d2a27 100755
 --- a/start.sh
 +++ b/start.sh
-@@ -69,10 +69,25 @@ running_worker() { [[ "$(worker "$1" docker inspect -f '{{.State.Running}}' "$CO
+@@ -31,9 +31,37 @@ done
+   die "SPARK_ATTIC_MIB must be auto or a positive even integer (multiple of 2 MiB), not $SPARK_ATTIC_MIB"
+ [[ "$SPARK_ATTIC_MAX_MIB" =~ ^[1-9][0-9]*$ ]] || die "SPARK_ATTIC_MAX_MIB must be a positive integer, not $SPARK_ATTIC_MAX_MIB"
+ [[ "$IMAGES_MODE" != native || "$OWN_PREFILL" != 0 ]] || die "IMAGES_MODE=native requires OWN_PREFILL=1"
++
++_check_model_variant_name() {
++  local label="$1" path="$2" name upper
++  name=$(basename -- "${path%/}")
++  upper=${name^^}
++  if [[ "$DERISKED" == 1 && ( "$upper" == *STOCK* || ( "$upper" == *DEEPSEEK-V4.1-FLASH-1214* && "$upper" != *DERISKED* && "$upper" != *BLACKFROST* ) ) ]]; then
++    die "DERISKED=1 cannot target stock $label ($path); remove $label from scripts/local.sh/.env or set a separate DERISKED path before prepare.sh rsync --delete runs"
++  fi
++  if [[ "$DERISKED" == 0 && ( "$upper" == *DERISKED* || "$upper" == *BLACKFROST* ) ]]; then
++    die "DERISKED=0 (stock) cannot target DERISKED $label ($path); remove $label from scripts/local.sh/.env or set a stock path before prepare.sh rsync --delete runs"
++  fi
++}
++_check_model_variant_dir() {
++  local label="$1" path="$2" mode="${3:-local}" norm resolved
++  norm=$(realpath -ms -- "$path" 2>/dev/null || printf '%s' "$path")
++  _check_model_variant_name "$label" "$norm"
++  if [[ "$mode" == local ]]; then
++    resolved=$(readlink -m -- "$path" 2>/dev/null || printf '%s' "$norm")
++    [[ "$resolved" == "$norm" ]] || _check_model_variant_name "$label" "$resolved"
++  fi
++}
++_check_model_variant_dir MODEL_DIR "$MODEL_DIR" local
++_check_model_variant_dir WORKER_MODEL_DIR "$WORKER_MODEL_DIR" lexical
+ nccl_extra_collect
+ check_workers
+ need_workers
++if (( ! DRY )); then
++  _w_model_resolved=$(worker 1 "readlink -m -- $(printf '%q' "$WORKER_MODEL_DIR")" 2>/dev/null || true)
++  [[ -z "$_w_model_resolved" ]] || _check_model_variant_name WORKER_MODEL_DIR "$_w_model_resolved"
++  unset _w_model_resolved
++fi
+ 
+ # Rank 0 command
+ SERVE=(tensorfold-dsv41 serve /model --host "$HOST" --port "$PORT" --name "$SERVED_NAME"
+@@ -69,10 +97,25 @@ running_worker() { [[ "$(worker "$1" docker inspect -f '{{.State.Running}}' "$CO
  exists_here()    { docker inspect "$CONTAINER_NAME" >/dev/null 2>&1; }
  exists_worker()  { worker "$1" docker inspect "$CONTAINER_NAME" >/dev/null 2>&1; }
  
@@ -28,7 +66,7 @@ index a55f03b..63919d8 100755
    log "$CONTAINER_NAME is already running on both Sparks (port $PORT). Use ./start.sh restart or ./stop.sh."
    exit 0
  fi
-@@ -308,6 +323,69 @@ if [[ "$SPARK_ATTIC" != 0 ]]; then
+@@ -308,6 +351,69 @@ if [[ "$SPARK_ATTIC" != 0 ]]; then
    unset _ahost _ares _astatus _amib _asize _aver
  fi
  
@@ -98,7 +136,7 @@ index a55f03b..63919d8 100755
  step 3 "Launch: container $CONTAINER_NAME, rank 1 on $(worker_host 1), then rank 0 here"
  
  if [[ "${VISION:-1}" == 1 ]]; then
-@@ -379,6 +457,7 @@ remote="mkdir -p $WORKER_PREPARED_DIR $WORKER_SESSIONS_DIR $WORKER_RUNTIME_CACHE
+@@ -379,6 +485,7 @@ remote="mkdir -p $WORKER_PREPARED_DIR $WORKER_SESSIONS_DIR $WORKER_RUNTIME_CACHE
      -v $WORKER_ENGRAM_DIR:/engram:ro \
      -v $WORKER_ASSETS_DIR:/assets:ro \
      -v $WORKER_RANK_SECRET_FILE:/run/secrets/rank-secret:ro \
@@ -106,7 +144,7 @@ index a55f03b..63919d8 100755
      -v $WORKER_PREPARED_DIR:/prepared \
      -v $WORKER_SESSIONS_DIR:/sessions \
      -v $WORKER_RUNTIME_CACHE_DIR:/cache \
-@@ -399,6 +478,7 @@ here=(docker run -d --name "$CONTAINER_NAME" $RUN_ARGS $SECCOMP_ARG_LOCAL
+@@ -399,6 +506,7 @@ here=(docker run -d --name "$CONTAINER_NAME" $RUN_ARGS $SECCOMP_ARG_LOCAL
        -v "$HEAD_ENGRAM_DIR:/engram:ro"
        -v "$ASSETS_DIR:/assets:ro"
        -v "$RANK_SECRET_FILE:/run/secrets/rank-secret:ro"
@@ -114,7 +152,7 @@ index a55f03b..63919d8 100755
        -v "$PREPARED_DIR:/prepared"
        -v "$SESSIONS_DIR:/sessions"
        -v "$RUNTIME_CACHE_DIR:/cache")
-@@ -453,6 +533,7 @@ if smoke=$(curl -s --max-time 300 "${AUTH[@]}" "$URL/v1/chat/completions" -H 'Co
+@@ -453,6 +561,7 @@ if smoke=$(curl -s --max-time 300 "${AUTH[@]}" "$URL/v1/chat/completions" -H 'Co
               -d "{\"model\": \"$SERVED_NAME\", \"max_tokens\": 16, \"temperature\": 0, \"chat_template_kwargs\": {\"enable_thinking\": false}, \"messages\": [{\"role\": \"user\", \"content\": \"What is 17 * 23? Reply with the number only.\"}]}" |
             python3 -c 'import json,sys; r = json.load(sys.stdin); c = r["choices"][0]["message"].get("content") or ""; assert c.strip(); print(repr(c.strip()[:40]) + ",", r["usage"]["completion_tokens"], "tokens")' 2>/dev/null); then
    log "OK: $smoke"

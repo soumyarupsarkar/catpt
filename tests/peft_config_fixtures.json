@@ -1,0 +1,143 @@
+{
+  "valid": [
+    {
+      "name": "standard_int_alpha",
+      "config": {
+        "peft_type": "LORA",
+        "task_type": "CAUSAL_LM",
+        "inference_mode": true,
+        "r": 32,
+        "lora_alpha": 64,
+        "lora_dropout": 0.0,
+        "bias": "none",
+        "fan_in_fan_out": false,
+        "use_dora": false,
+        "use_rslora": false,
+        "rank_pattern": {},
+        "alpha_pattern": {},
+        "modules_to_save": null,
+        "auto_mapping": null,
+        "target_modules": ["layers.24.attn.wq_a", "layers.24.attn.wo_b"]
+      },
+      "expect_r": 32,
+      "expect_scale": 2.0,
+      "expect_count": 2
+    },
+    {
+      "name": "float_alpha_minimal",
+      "config": {
+        "peft_type": "LORA",
+        "r": 16,
+        "lora_alpha": 24.0,
+        "bias": "none",
+        "fan_in_fan_out": false,
+        "target_modules": ["layers.39.attn.wkv"]
+      },
+      "expect_r": 16,
+      "expect_scale": 1.5,
+      "expect_count": 1
+    },
+    {
+      "name": "null_dropout_bias_fan_in_fan_out",
+      "config": {
+        "peft_type": "LORA",
+        "r": 8,
+        "lora_alpha": 16,
+        "lora_dropout": null,
+        "bias": null,
+        "fan_in_fan_out": null,
+        "target_modules": ["layers.24.attn.wq_b"]
+      },
+      "expect_r": 8,
+      "expect_scale": 2.0,
+      "expect_count": 1
+    },
+    {
+      "name": "nonzero_valid_dropout",
+      "config": {
+        "peft_type": "LORA",
+        "r": 4,
+        "lora_alpha": 8,
+        "lora_dropout": 0.05,
+        "target_modules": ["layers.24.attn.wq_a"]
+      },
+      "expect_r": 4,
+      "expect_scale": 2.0,
+      "expect_count": 1
+    }
+  ],
+  "invalid": [
+    {
+      "name": "wrong_peft_type",
+      "config": {"peft_type": "IA3", "r": 32, "lora_alpha": 64, "target_modules": ["layers.24.attn.wq_a"]}
+    },
+    {
+      "name": "zero_rank",
+      "config": {"peft_type": "LORA", "r": 0, "lora_alpha": 64, "target_modules": ["layers.24.attn.wq_a"]}
+    },
+    {
+      "name": "rank_above_max_257",
+      "config": {"peft_type": "LORA", "r": 257, "lora_alpha": 64, "target_modules": ["layers.24.attn.wq_a"]}
+    },
+    {
+      "name": "negative_alpha",
+      "config": {"peft_type": "LORA", "r": 32, "lora_alpha": -1, "target_modules": ["layers.24.attn.wq_a"]}
+    },
+    {
+      "name": "dropout_one",
+      "config": {"peft_type": "LORA", "r": 32, "lora_alpha": 64, "lora_dropout": 1.0, "target_modules": ["layers.24.attn.wq_a"]}
+    },
+    {
+      "name": "dropout_negative",
+      "config": {"peft_type": "LORA", "r": 32, "lora_alpha": 64, "lora_dropout": -0.1, "target_modules": ["layers.24.attn.wq_a"]}
+    },
+    {
+      "name": "dropout_bool",
+      "config": {"peft_type": "LORA", "r": 32, "lora_alpha": 64, "lora_dropout": true, "target_modules": ["layers.24.attn.wq_a"]}
+    },
+    {
+      "name": "use_dora_true",
+      "config": {"peft_type": "LORA", "r": 32, "lora_alpha": 64, "use_dora": true, "target_modules": ["layers.24.attn.wq_a"]}
+    },
+    {
+      "name": "use_rslora_true",
+      "config": {"peft_type": "LORA", "r": 32, "lora_alpha": 64, "use_rslora": true, "target_modules": ["layers.24.attn.wq_a"]}
+    },
+    {
+      "name": "bias_all",
+      "config": {"peft_type": "LORA", "r": 32, "lora_alpha": 64, "bias": "all", "target_modules": ["layers.24.attn.wq_a"]}
+    },
+    {
+      "name": "fan_in_fan_out_true",
+      "config": {"peft_type": "LORA", "r": 32, "lora_alpha": 64, "fan_in_fan_out": true, "target_modules": ["layers.24.attn.wq_a"]}
+    },
+    {
+      "name": "rank_pattern_nonempty",
+      "config": {"peft_type": "LORA", "r": 32, "lora_alpha": 64, "rank_pattern": {"wq_a": 8}, "target_modules": ["layers.24.attn.wq_a"]}
+    },
+    {
+      "name": "modules_to_save_nonempty",
+      "config": {"peft_type": "LORA", "r": 32, "lora_alpha": 64, "modules_to_save": ["lm_head"], "target_modules": ["layers.24.attn.wq_a"]}
+    },
+    {
+      "name": "short_target_name",
+      "config": {"peft_type": "LORA", "r": 32, "lora_alpha": 64, "target_modules": ["wq_a"]}
+    },
+    {
+      "name": "duplicate_target",
+      "config": {"peft_type": "LORA", "r": 32, "lora_alpha": 64, "target_modules": ["layers.24.attn.wq_a", "layers.24.attn.wq_a"]}
+    },
+    {
+      "name": "leading_zero_layer",
+      "config": {"peft_type": "LORA", "r": 32, "lora_alpha": 64, "target_modules": ["layers.024.attn.wq_a"]}
+    },
+    {
+      "name": "alora_invocation_tokens",
+      "config": {"peft_type": "LORA", "r": 32, "lora_alpha": 64, "alora_invocation_tokens": [1, 2], "target_modules": ["layers.24.attn.wq_a"]}
+    },
+    {
+      "name": "layer_replication",
+      "config": {"peft_type": "LORA", "r": 32, "lora_alpha": 64, "layer_replication": [[0, 40]], "target_modules": ["layers.24.attn.wq_a"]}
+    }
+  ]
+}
