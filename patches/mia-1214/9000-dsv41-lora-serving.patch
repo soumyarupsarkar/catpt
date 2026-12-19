@@ -1,4 +1,4 @@
-From f4db9e1c06f8182fa3e69b609555aa35b072caac Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Soumyarup Sarkar <soumyarupsarkar@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 13:52:36 -0800
 Subject: [PATCH] dsv41: add runtime BF16 PEFT LoRA overlay serving (9000)
@@ -11,13 +11,13 @@ Subject: [PATCH] dsv41: add runtime BF16 PEFT LoRA overlay serving (9000)
  zig/src/families/deepseek_v41/cuda_model.zig  |  33 +-
  zig/src/families/deepseek_v41/cuda_test.zig   |   1 +
  .../families/deepseek_v41/kernels_replay.zig  |  20 +
- .../families/deepseek_v41/lora_overlay.zig    | 597 ++++++++++++++++++
+ .../families/deepseek_v41/lora_overlay.zig    | 620 ++++++++++++++++++
  zig/src/families/deepseek_v41/plain_blas.zig  |  34 +-
- 9 files changed, 809 insertions(+), 17 deletions(-)
+ 9 files changed, 832 insertions(+), 17 deletions(-)
  create mode 100644 zig/src/families/deepseek_v41/lora_overlay.zig
 
 diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
-index f4360c4f..e60098dc 100644
+index 724ec17b..8799c1dd 100644
 --- a/zig/src/families/deepseek_v41/block.zig
 +++ b/zig/src/families/deepseek_v41/block.zig
 @@ -142,6 +142,8 @@ pub const Options = struct {
@@ -29,7 +29,7 @@ index f4360c4f..e60098dc 100644
  
      /// TF_DSV41_MHC_DEFER_AT(_ROWS): a program of `rows` rows issues its deferred launches at the next exchange.
      pub fn holdsDeferred(o: Options, rows: i64) bool {
-@@ -698,6 +700,39 @@ pub const Emitter = struct {
+@@ -701,6 +703,39 @@ pub const Emitter = struct {
      pub const topk = block_index.topk;
      pub const topkOf = block_index.topkOf;
  
@@ -70,10 +70,10 @@ index f4360c4f..e60098dc 100644
  
      /// Every launch of a decode window of `n` rows from `start` over `layers` (ascending), and the head when `head`.
 diff --git a/zig/src/families/deepseek_v41/block_attn.zig b/zig/src/families/deepseek_v41/block_attn.zig
-index 616086c6..14252d0b 100644
+index 23ac2f5b..a6cebba0 100644
 --- a/zig/src/families/deepseek_v41/block_attn.zig
 +++ b/zig/src/families/deepseek_v41/block_attn.zig
-@@ -235,11 +235,17 @@ pub fn attention(e: *Emitter, L: u32) !void {
+@@ -234,11 +234,17 @@ pub fn attention(e: *Emitter, L: u32) !void {
          fused_n += 1;
      }
      if (fused_n > 0) try e.fused("x", ps[0..fused_n]);
@@ -94,7 +94,7 @@ index 616086c6..14252d0b 100644
          .{ .name = "XA", .arg = qa },                                                             .{ .name = "xa_rs", .arg = .{ .i = e.cfg.q_lora } },
          .{ .name = "WA", .arg = try e.weight("L{d}.attn.q_norm", .{L}, .f32, &.{e.cfg.q_lora}) }, .{ .name = "OA", .arg = qn },
          .{ .name = "oa_rs", .arg = .{ .i = e.cfg.q_lora } },                                      .{ .name = "KA", .arg = .{ .i = e.cfg.q_lora } },
-@@ -293,7 +299,7 @@ pub fn attention(e: *Emitter, L: u32) !void {
+@@ -292,7 +298,7 @@ pub fn attention(e: *Emitter, L: u32) !void {
              const sel = try e.selection(L);
              try e.glue("iota_vis", &.{ sel[0], sel[1], try e.buf("w.pos64", .{}, .i64, &.{n}), .{ .i = idx_ratio } });
          } else {
@@ -103,7 +103,7 @@ index 616086c6..14252d0b 100644
          }
      }
      const early: ?Received = if (indexer and e.o.pool != null and e.o.pool.?.split and e.o.pool.?.early and (n <= 16 or e.o.rows))
-@@ -303,7 +309,9 @@ pub fn attention(e: *Emitter, L: u32) !void {
+@@ -302,7 +308,9 @@ pub fn attention(e: *Emitter, L: u32) !void {
      e.onMain();
      // q group: wq_b
      const q = try e.buf("L.q", .{}, .bf16, &.{ n, H * hd });
@@ -114,7 +114,7 @@ index 616086c6..14252d0b 100644
      try e.prefetchO(L);
      if (!e.o.r1) try e.rope(q, H, hd, hd - 64); // `r1` (ATTN_ROPE): the attention kernel rotates q as it loads it
      if (indexer) try e.swaStore(L, kv, kvn);
-@@ -350,7 +358,7 @@ pub fn attention(e: *Emitter, L: u32) !void {
+@@ -349,7 +357,7 @@ pub fn attention(e: *Emitter, L: u32) !void {
      const gk: i64 = @divExact(H * hd, @as(i64, @intCast(g)));
      const wob_w = try e.fmt("L{d}.attn.wo_b", .{L});
      const wob_k: i64 = @as(i64, @intCast(g)) * e.cfg.o_lora;
@@ -123,7 +123,7 @@ index 616086c6..14252d0b 100644
      if (woa_all_exl3) {
          for (0..g) |i| {
              const wn = try e.fmt("L{d}.attn.wo_a.{d}", .{ L, i });
-@@ -381,7 +389,7 @@ pub fn attention(e: *Emitter, L: u32) !void {
+@@ -380,7 +388,7 @@ pub fn attention(e: *Emitter, L: u32) !void {
          }
          last.args = more;
      } else if (e.o.r1_sig) try e.appendLast(&.{ .{ .i = 0 }, .{ .i = 0 } });
@@ -132,7 +132,7 @@ index 616086c6..14252d0b 100644
          const wob_xh = try e.buf("L.wo_b.xh", .{}, .f16, &.{ n, wob_k });
          var po: [8]Proj = undefined;
          for (po[0..g], 0..) |*p, i| p.* = .{
-@@ -411,6 +419,11 @@ pub fn attention(e: *Emitter, L: u32) !void {
+@@ -410,6 +418,11 @@ pub fn attention(e: *Emitter, L: u32) !void {
              .n = e.cfg.o_lora,
          };
          try e.fused("o", po[0..g]);
@@ -192,12 +192,12 @@ index d6731fcc..8f082bb6 100644
          try s.sendPiece(part, gath, r[0], m, p, k);
      }
 diff --git a/zig/src/families/deepseek_v41/block_test.zig b/zig/src/families/deepseek_v41/block_test.zig
-index 4cf2d000..82fbc8a3 100644
+index 33430458..f1baa2fa 100644
 --- a/zig/src/families/deepseek_v41/block_test.zig
 +++ b/zig/src/families/deepseek_v41/block_test.zig
-@@ -324,3 +324,67 @@ test "with `r1` a float ix_wq_b reads the q rows its own `_rms` launch normed" {
+@@ -373,3 +373,67 @@ test "l2pf_skip_ix (0112): short-context decode prefetchXDecode omits ix_wq_b an
      }
-     try t.expectEqualStrings(normed orelse return error.TestUnexpectedResult, plain_x orelse return error.TestUnexpectedResult);
+     try t.expect(saw_long);
  }
 +
 +test "CAT-LoRA overlay emits lora_add in decode (r1 off/on) and prefill on adapted layers only" {
@@ -264,7 +264,7 @@ index 4cf2d000..82fbc8a3 100644
 +    try t.expectEqual(@as(usize, 4), pf_count);
 +}
 diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
-index 6813558b..536bb777 100644
+index d1d7c534..5b6aff08 100644
 --- a/zig/src/families/deepseek_v41/cuda_model.zig
 +++ b/zig/src/families/deepseek_v41/cuda_model.zig
 @@ -326,6 +326,37 @@ pub const Model = struct {
@@ -359,7 +359,7 @@ index da6ac088..70cba851 100644
  
 diff --git a/zig/src/families/deepseek_v41/lora_overlay.zig b/zig/src/families/deepseek_v41/lora_overlay.zig
 new file mode 100644
-index 00000000..b75664ca
+index 00000000..e14c6f27
 --- /dev/null
 +++ b/zig/src/families/deepseek_v41/lora_overlay.zig
 @@ -0,0 +1,620 @@

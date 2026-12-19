@@ -85,7 +85,7 @@ catpt/
 │       ├── 9001-dsv41-cat-dump.patch          # Training boundary dumper (tf-dsv41 cat-dump, stacks on 9000)
 │       └── start-sh-lora-overlay.patch        # Optional PEFT directory LORA_OVERLAY sync/mount for Mia's start.sh
 ├── scripts/
-│   └── verify_mia_patches.py                  # Automated patch-numbering & git-apply verification against pinned Mia v1.4.2
+│   └── verify_mia_patches.py                  # Automated patch-numbering & git-apply verification against pinned Mia v1.5.0
 ├── docs/CASE_STUDY_DEEPSEEK.md                # Full DeepSeek-V4.1-Flash 1214 & 1017 case studies
 ├── tests/                                     # Standalone unit tests (EXL3, CATBIN02, EP, PEFT, parity, Mia patch checks)
 └── assets/                                    # Architecture diagram & case-study figures
@@ -102,7 +102,7 @@ pytest -v   # runs standalone CPU/Gloo unit tests (no checkpoint required)
 
 The TensorFold Zig integration is split so serving users never need training/dump code:
 
-- **Mia's [`DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks) (`v1.4.2`):**
+- **Mia's [`DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks) (`v1.5.0`):**
   - **Inference / serving only:** Drop [`patches/mia-1214/9000-dsv41-lora-serving.patch`](patches/mia-1214/9000-dsv41-lora-serving.patch) into `zig/patches-upstream/` and apply [`patches/mia-1214/start-sh-lora-overlay.patch`](patches/mia-1214/start-sh-lora-overlay.patch) to `start.sh`. Then run `DERISKED=1 LORA_OVERLAY=/path/to/peft_dir ./start.sh restart` (`start.sh` rebuilds/syncs the patched Docker image, copies `adapter_config.json` + `adapter_model.safetensors` to the worker, mounts `/lora-overlay:ro`, and sets `TF_DS_LORA_OVERLAY=/lora-overlay`).
   - **Training boundary-cache dump:** Also drop [`patches/mia-1214/9001-dsv41-cat-dump.patch`](patches/mia-1214/9001-dsv41-cat-dump.patch) into `zig/patches-upstream/` (stacks cleanly on `9000`) to add `tf-dsv41 cat-dump` for `CATBIN02` boundary + `.logits.f32` reference probe dumps at any post-`kv_source` `index_source` layer (`24`, `28`, `32`, `36`).
   - **Verify patch stack:** Run `python3 scripts/verify_mia_patches.py` (supports `--mia-dir` for an existing local Mia checkout and optional `--build` to run the Docker build check). CATPT patches live in the reserved `9000+` range so they never collide with Mia's upstream `00xx` series.

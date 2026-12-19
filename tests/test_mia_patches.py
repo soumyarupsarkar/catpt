@@ -42,15 +42,17 @@ def _init_git_repo(repo: Path) -> None:
 
 def test_mia_1214_patches_use_reserved_9000_range():
     mod = _load_verifier()
-    upstream_v142_like = [
+    upstream_v150_like = [
         "0087-dsv41-0087-bounded-vision-sidecar-health.patch",
         "0088-dsv41-0088-image-prompt-cache.patch",
         "0090-session-marks.patch",
         "0091-prefill-pieces-on-marks.patch",
         "0092-marcas-nos-pedacos.patch",
         "0093-dsv41-0093-codex-v142-review-fixes.patch",
+        "0112-dsv41-0112-omit-unused-ix_wq_b-from-decode-site-.x-L.patch",
+        "0113-dsv41-0113-bound-Engram-io_uring-flushSq-deadline-wi.patch",
     ]
-    tf_patches, start_patch = mod.validate_patch_numbering(PATCH_DIR, upstream_v142_like)
+    tf_patches, start_patch = mod.validate_patch_numbering(PATCH_DIR, upstream_v150_like)
     assert [p.name for p in tf_patches] == [
         "9000-dsv41-lora-serving.patch",
         "9001-dsv41-cat-dump.patch",
@@ -104,8 +106,8 @@ def test_verify_patch_stack_end_to_end_synthetic_repos(tmp_path: Path):
     (mia_repo / "start.sh").write_text("#!/usr/bin/env bash\necho serve\n", encoding="utf-8")
     (mia_repo / "zig" / "patches-upstream" / "0090-session-marks.patch").write_text(mia_0090, encoding="utf-8")
     _git(mia_repo, "add", ".")
-    _git(mia_repo, "commit", "-q", "-m", "mia v1.4.2")
-    _git(mia_repo, "tag", "v1.4.2")
+    _git(mia_repo, "commit", "-q", "-m", "mia v1.5.0")
+    _git(mia_repo, "tag", "v1.5.0")
     mia_commit = _git(mia_repo, "rev-parse", "HEAD")
 
     # Generate start-sh-lora-overlay.patch
@@ -125,7 +127,7 @@ def test_verify_patch_stack_end_to_end_synthetic_repos(tmp_path: Path):
         mod.verify_patch_stack(
             catpt_patch_dir=catpt_dir,
             mia_dir=mia_repo,
-            mia_ref="v1.4.2",
+            mia_ref="v1.5.0",
             tf_dir=tf_repo,
         )
 
@@ -133,7 +135,7 @@ def test_verify_patch_stack_end_to_end_synthetic_repos(tmp_path: Path):
     res = mod.verify_patch_stack(
         catpt_patch_dir=catpt_dir,
         mia_dir=mia_repo,
-        mia_ref="v1.4.2",
+        mia_ref="v1.5.0",
         expected_mia_commit=mia_commit,
         tf_dir=tf_repo,
     )
@@ -148,7 +150,7 @@ def test_verify_patch_stack_end_to_end_synthetic_repos(tmp_path: Path):
     res_override = mod.verify_patch_stack(
         catpt_patch_dir=catpt_dir,
         mia_dir=mia_repo,
-        mia_ref="v1.4.2",
+        mia_ref="v1.5.0",
         expected_mia_commit="",
         tf_dir=tf_repo,
     )
@@ -186,10 +188,10 @@ def test_start_sh_lora_overlay_blocks_conflicting_variant_before_rsync(tmp_path:
     )
     rsync_bin.chmod(0o755)
 
-    # Extract real v1.4.2 start.sh + scripts/config.sh if Mia repo exists, else synthesize matching harness
+    # Extract real v1.5.0 start.sh + scripts/config.sh if Mia repo exists, else synthesize matching harness
     if (mia_sibling / ".git").exists():
         archive = subprocess.run(
-            ["git", "-C", str(mia_sibling), "archive", "v1.4.2", "start.sh", "scripts/config.sh"],
+            ["git", "-C", str(mia_sibling), "archive", "v1.5.0", "start.sh", "scripts/config.sh"],
             check=True,
             capture_output=True,
         )
@@ -326,7 +328,6 @@ def test_zig_lora_overlay_matches_shared_peft_fixtures(tmp_path: Path):
     import re
     import shutil
 
-    image = "tensorfold-dsv41:dsv41-mul1-tp2-c5f8966eb198"
     mia_sibling = REPO_ROOT.parent / "DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks"
     fixtures = REPO_ROOT / "tests" / "peft_config_fixtures.json"
     assert fixtures.is_file()
@@ -335,11 +336,22 @@ def test_zig_lora_overlay_matches_shared_peft_fixtures(tmp_path: Path):
         pytest.skip("Sibling Mia 1214 repo not present")
     if shutil.which("docker") is None:
         pytest.skip("docker not available")
-    img_chk = subprocess.run(["docker", "image", "inspect", image], capture_output=True)
-    if img_chk.returncode != 0:
-        pytest.skip(f"TensorFold Zig image {image} not present locally")
+    img_ls = subprocess.run(
+        ["docker", "images", "--format", "{{.Repository}}:{{.Tag}}", "tensorfold-dsv41"],
+        capture_output=True,
+        text=True,
+    )
+    images = [ln.strip() for ln in img_ls.stdout.splitlines() if ln.strip() and not ln.endswith(":<none>")]
+    if not images:
+        pytest.skip("No local tensorfold-dsv41 Zig image present")
+    image = images[0]
 
-    cfg_txt = (mia_sibling / "scripts" / "config.sh").read_text(encoding="utf-8")
+    cfg_txt = subprocess.run(
+        ["git", "-C", str(mia_sibling), "show", "v1.5.0:scripts/config.sh"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
     m_ref = re.search(r'^\s*TF_REF="\$\{TF_REF:-([^}]+)\}"', cfg_txt, re.M)
     assert m_ref is not None
     tf_ref = m_ref.group(1).strip()
@@ -353,11 +365,11 @@ def test_zig_lora_overlay_matches_shared_peft_fixtures(tmp_path: Path):
         pytest.skip("Network unavailable to fetch upstream TensorFold commit for Zig test")
     _git(tf, "checkout", "-q", "FETCH_HEAD")
 
-    # Apply Mia v1.4.2 upstream patches (clean from git archive) + CATPT 9000 serving patch
+    # Apply Mia v1.5.0 upstream patches (clean from git archive) + CATPT 9000 serving patch
     mia_clean = tmp_path / "mia_clean"
     mia_clean.mkdir()
     arch = subprocess.run(
-        ["git", "-C", str(mia_sibling), "archive", "v1.4.2", "zig/patches-upstream"],
+        ["git", "-C", str(mia_sibling), "archive", "v1.5.0", "zig/patches-upstream"],
         check=True,
         capture_output=True,
     )

@@ -23,8 +23,8 @@ import tempfile
 from pathlib import Path
 
 PINNED_MIA_REPO = "https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks.git"
-PINNED_MIA_TAG = "v1.4.2"
-PINNED_MIA_COMMIT = "e3eaf5b8cb457a5b75f7026ab5e35ddb33951dc6"
+PINNED_MIA_TAG = "v1.5.0"
+PINNED_MIA_COMMIT = "dc2ebf9a7098d9b75e9ce380820dc77b073b4588"
 CATPT_PATCH_MIN_NUMBER = 9000
 START_SH_PATCH_NAME = "start-sh-lora-overlay.patch"
 
