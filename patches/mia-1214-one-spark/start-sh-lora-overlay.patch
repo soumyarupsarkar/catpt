@@ -1,0 +1,113 @@
+diff --git a/start.sh b/start.sh
+index 7a2bb9b..6631626 100755
+--- a/start.sh
++++ b/start.sh
+@@ -27,6 +27,26 @@ done
+ (( PARALLEL <= 16 )) || die "PARALLEL is 1 to 16, not $PARALLEL"
+ [[ -z "$REASONING_EFFORT" || "$REASONING_EFFORT" =~ ^(low|medium|high|xhigh|max)$ ]] || die "REASONING_EFFORT must be low, medium, high, xhigh or max"
+ 
++_check_model_variant_name() {
++  local label="$1" path="$2" name upper
++  name=$(basename -- "${path%/}")
++  upper=${name^^}
++  if [[ "$DERISKED" == 1 && ( "$upper" == *STOCK* || ( "$upper" == *DEEPSEEK-V4.1-FLASH-1214* && "$upper" != *DERISKED* && "$upper" != *BLACKFROST* ) ) ]]; then
++    die "DERISKED=1 cannot target stock $label ($path); remove $label from scripts/local.sh/.env or set a separate DERISKED path before prepare-tp1.sh runs"
++  fi
++  if [[ "$DERISKED" == 0 && ( "$upper" == *DERISKED* || "$upper" == *BLACKFROST* ) ]]; then
++    die "DERISKED=0 (stock) cannot target DERISKED $label ($path); remove $label from scripts/local.sh/.env or set a stock path before prepare-tp1.sh runs"
++  fi
++}
++_check_model_variant_dir() {
++  local label="$1" path="$2" norm resolved
++  norm=$(realpath -ms -- "$path" 2>/dev/null || printf '%s' "$path")
++  _check_model_variant_name "$label" "$norm"
++  resolved=$(readlink -m -- "$path" 2>/dev/null || printf '%s' "$norm")
++  [[ "$resolved" == "$norm" ]] || _check_model_variant_name "$label" "$resolved"
++}
++_check_model_variant_dir MODEL_DIR "$MODEL_DIR"
++
+ # Rank 0 command
+ SERVE=(tensorfold-dsv41 serve /model --host "$HOST" --port "$PORT" --name "$SERVED_NAME"
+        --context "$CONTEXT" --parallel "$PARALLEL" --max-tokens "$MAX_TOKENS")
+@@ -81,10 +101,25 @@ await_local_memory() {
+   done
+ }
+ 
++LORA_RUNNING_MARKER="$STATE_DIR/running-variant"
++lora_variant_state() {
++  local cfg_sha="none" w_sha="none"
++  if [[ -n "${LORA_OVERLAY:-}" ]]; then
++    [[ -d "$LORA_OVERLAY" && ! -L "$LORA_OVERLAY/adapter_config.json" && ! -L "$LORA_OVERLAY/adapter_model.safetensors" && -s "$LORA_OVERLAY/adapter_config.json" && -s "$LORA_OVERLAY/adapter_model.safetensors" ]] \
++      || die "LORA_OVERLAY must be a PEFT adapter directory with adapter_config.json and adapter_model.safetensors: $LORA_OVERLAY"
++    cfg_sha=$(sha256sum "$LORA_OVERLAY/adapter_config.json" | awk '{print $1}')
++    w_sha=$(sha256sum "$LORA_OVERLAY/adapter_model.safetensors" | awk '{print $1}')
++  fi
++  printf 'served_name=%s lora=%s cfg=%s weights=%s\n' "${SERVED_NAME:-}" "${LORA_OVERLAY:+1}" "$cfg_sha" "$w_sha"
++}
++
+ if (( ! DRY )) && [[ "$MODE" == start ]] && running_here; then
+   state=$(prepared_state) || die "cannot compute prepared_state"
++  variant_state=$(lora_variant_state) || die "cannot compute lora_variant_state"
+   [[ "$state" == "$(cat "$PREPARED_MARKER" 2>/dev/null)" ]] || \
+     die "requested configuration differs from running server; run ./start.sh restart"
++  [[ "$variant_state" == "$(cat "$LORA_RUNNING_MARKER" 2>/dev/null)" ]] || \
++    die "requested model name or LoRA overlay differs from running server; run ./start.sh restart"
+   log "$CONTAINER_NAME is already running on this Spark (port $PORT). Use ./start.sh restart or ./stop.sh."
+   exit 0
+ fi
+@@ -179,6 +214,39 @@ case "${ATTIC:-auto}" in
+   *) die "ATTIC must be auto, 0, or 1 (got: $ATTIC)" ;;
+ esac
+ 
++LORA_MOUNT_LOCAL=()
++VARIANT_STATE_CURRENT=$(lora_variant_state) || die "cannot compute lora_variant_state"
++if [[ -n "${LORA_OVERLAY:-}" ]]; then
++  LORA_OVERLAY_ABS="$(readlink -f "$LORA_OVERLAY")"
++  HEAD_LORA_DIR="$STATE_DIR/lora-overlay-active"
++  if (( ! DRY )); then
++    # Stage an immutable regular-file snapshot locally so live edits to the source dir cannot corrupt serving.
++    head_stage=$(mktemp -d "$STATE_DIR/lora-stage.XXXXXX")
++    chmod 700 "$head_stage"
++    cp -fL "$LORA_OVERLAY_ABS/adapter_config.json" "$head_stage/adapter_config.json"
++    cp -fL "$LORA_OVERLAY_ABS/adapter_model.safetensors" "$head_stage/adapter_model.safetensors"
++    if [[ -f "$LORA_OVERLAY_ABS/catpt_config.json" ]]; then
++      cp -fL "$LORA_OVERLAY_ABS/catpt_config.json" "$head_stage/catpt_config.json"
++    fi
++    chmod 644 "$head_stage"/*
++    chmod 755 "$head_stage"
++    head_cfg_sha=$(sha256sum "$head_stage/adapter_config.json" | awk '{print $1}')
++    head_w_sha=$(sha256sum "$head_stage/adapter_model.safetensors" | awk '{print $1}')
++    VARIANT_STATE_CURRENT=$(printf 'served_name=%s lora=1 cfg=%s weights=%s\n' "${SERVED_NAME:-}" "$head_cfg_sha" "$head_w_sha")
++    if [[ -d "$HEAD_LORA_DIR" ]]; then
++      head_old="${HEAD_LORA_DIR}.old.$$"
++      rm -rf "$head_old"
++      mv "$HEAD_LORA_DIR" "$head_old"
++      mv "$head_stage" "$HEAD_LORA_DIR"
++      rm -rf "$head_old"
++    else
++      mv "$head_stage" "$HEAD_LORA_DIR"
++    fi
++  fi
++  LORA_MOUNT_LOCAL=(-v "$HEAD_LORA_DIR:/lora-overlay:ro")
++  ENGINE_ENV+=("TF_DS_LORA_OVERLAY=/lora-overlay")
++fi
++
+ step 3 "Launch: container $CONTAINER_NAME (TP=1, this Spark only)"
+ 
+ if [[ "${VISION:-0}" == 1 ]]; then
+@@ -224,6 +292,7 @@ here=(docker run -d --name "$CONTAINER_NAME" $RUN_ARGS $SECCOMP_ARG_LOCAL
+       -v "$MODEL_DIR:/model:ro"
+       -v "$HEAD_ENGRAM_DIR:/engram:ro"
+       -v "$ASSETS_DIR:/assets:ro"
++      "${LORA_MOUNT_LOCAL[@]}"
+       -v "$PREPARED_DIR:/prepared"
+       -v "$SESSIONS_DIR:/sessions"
+       -v "$RUNTIME_CACHE_DIR:/cache")
+@@ -273,6 +342,7 @@ if smoke=$(curl -s --max-time 300 "${AUTH[@]}" "$URL/v1/chat/completions" -H 'Co
+              -d "{\"model\": \"$SERVED_NAME\", \"max_tokens\": 16, \"temperature\": 0, \"chat_template_kwargs\": {\"enable_thinking\": false}, \"messages\": [{\"role\": \"user\", \"content\": \"What is 17 * 23? Reply with the number only.\"}]}" |
+            python3 -c 'import json,sys; r = json.load(sys.stdin); c = r["choices"][0]["message"].get("content") or ""; assert c.strip(); print(repr(c.strip()[:40]) + ",", r["usage"]["completion_tokens"], "tokens")' 2>/dev/null); then
+   log "OK: $smoke"
++  printf '%s\n' "$VARIANT_STATE_CURRENT" > "$LORA_RUNNING_MARKER.new" && mv -f "$LORA_RUNNING_MARKER.new" "$LORA_RUNNING_MARKER"
+ else
+   fail "the smoke test request failed; the server is still running"
+ fi

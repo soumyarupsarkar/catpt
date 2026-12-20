@@ -12,6 +12,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "verify_mia_patches.py"
 PATCH_DIR = REPO_ROOT / "patches" / "mia-1214"
+ONE_SPARK_PATCH_DIR = REPO_ROOT / "patches" / "mia-1214-one-spark"
 
 
 def _load_verifier():
@@ -444,4 +445,245 @@ test "parsePeftConfig matches shared peft_config_fixtures.json" {
     )
     assert res.returncode == 0, f"zig test failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
     assert "All 6 tests passed." in res.stderr
+
+
+def test_mia_1214_one_spark_patches_use_reserved_9000_range():
+    mod = _load_verifier()
+    upstream_one_spark_like = [
+        "0099-dsv41-0088-packed-cvt.rn.satfinite.e4m3x2.f32-in-pfd.patch",
+        "0100-dsv41-0089-persistent-PF_4K-workspace-TF_DSV41_PF_4K.patch",
+        "0101-dsv41-0090-FP8-E4M3-Tensor-Core-mma.m16n8k32-routed-.patch",
+        "0102-server-0091-configurable-memory-guard-thresholds-and.patch",
+    ]
+    tf_patches, start_patch = mod.validate_patch_numbering(ONE_SPARK_PATCH_DIR, upstream_one_spark_like)
+    assert [p.name for p in tf_patches] == ["9000-dsv41-lora-serving.patch"]
+    assert start_patch.name == "start-sh-lora-overlay.patch"
+
+
+def test_one_spark_start_sh_lora_overlay_blocks_conflicting_variant_and_mounts_lora(tmp_path: Path):
+    """One-DGX-Spark TP=1 start-sh-lora-overlay.patch blocks stock/DERISKED conflicts and emits LoRA mount in DRY_RUN."""
+    import os
+
+    mod = _load_verifier()
+    work = tmp_path / "one_spark_run"
+    work.mkdir()
+
+    fake_home = tmp_path / "home"
+    stock_dir = fake_home / "models" / "hf" / "DeepSeek-V4.1-Flash-1214-One-DGX-Spark"
+    derisked_dir = fake_home / "models" / "hf" / "DeepSeek-V4.1-Flash-1214-DERISKED-One-DGX-Spark"
+    lora_dir = fake_home / "models" / "DeepSeek-V4.1-Flash-1214-DERISKED-Penance"
+    for d in (stock_dir, derisked_dir, lora_dir):
+        d.mkdir(parents=True)
+    (lora_dir / "adapter_config.json").write_text('{"r": 32}\n', encoding="utf-8")
+    (lora_dir / "adapter_model.safetensors").write_bytes(b"FAKE-SAFETENSORS")
+
+    # Fetch pinned One-DGX-Spark start.sh + scripts/config.sh (skip if offline)
+    one_repo = tmp_path / "one_repo"
+    _init_git_repo(one_repo)
+    _git(one_repo, "remote", "add", "origin", mod.PINNED_MIA_ONE_SPARK_REPO)
+    fetch = subprocess.run(
+        ["git", "-C", str(one_repo), "fetch", "-q", "--depth", "1", "origin", mod.PINNED_MIA_ONE_SPARK_REF],
+        capture_output=True,
+    )
+    if fetch.returncode != 0:
+        pytest.skip("Network unavailable to fetch pinned One-DGX-Spark commit")
+    _git(one_repo, "checkout", "-q", "--detach", "FETCH_HEAD")
+    assert _git(one_repo, "rev-parse", "HEAD") == mod.PINNED_MIA_ONE_SPARK_COMMIT
+
+    arch = subprocess.run(
+        ["git", "-C", str(one_repo), "archive", "HEAD", "start.sh", "scripts/config.sh", "scripts/banner.sh"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(["tar", "-xf", "-", "-C", str(work)], input=arch.stdout, check=True)
+    subprocess.run(
+        ["git", "apply", str(ONE_SPARK_PATCH_DIR / "start-sh-lora-overlay.patch")],
+        cwd=str(work),
+        check=True,
+    )
+
+    # Stub nodes.sh & banner.sh + fake docker on PATH so DRY_RUN=1 reaches the final docker run print cleanly.
+    (work / "scripts" / "nodes.sh").write_text(
+        "die() { printf '[ERR] %s\\n' \"$*\" >&2; exit 1; }\n"
+        "log() { printf '[LOG] %s\\n' \"$*\"; }\n"
+        "warn() { printf '[WARN] %s\\n' \"$*\" >&2; }\n",
+        encoding="utf-8",
+    )
+    (work / "scripts" / "banner.sh").write_text("banner() { :; }\n", encoding="utf-8")
+    mock_bin = tmp_path / "mock_bin"
+    mock_bin.mkdir()
+    fake_docker = mock_bin / "docker"
+    fake_docker.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    fake_docker.chmod(0o755)
+    (work / "start.sh").chmod(0o755)
+
+    base_env = {
+        "PATH": f"{mock_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "HOME": str(fake_home),
+        "LANG": "C.UTF-8",
+        "DRY_RUN": "1",
+        "PREPARE": "0",
+        "ATTIC": "0",
+    }
+
+    def _run_case(local_sh: str | None, extra_env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        lsh = work / "scripts" / "local.sh"
+        lsh.unlink(missing_ok=True)
+        if local_sh is not None:
+            lsh.write_text(local_sh, encoding="utf-8")
+        env = dict(base_env)
+        env.update(extra_env)
+        return subprocess.run(
+            ["bash", str(work / "start.sh")],
+            cwd=str(work),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+
+    # 1. DERISKED=1 + stock MODEL_DIR -> blocked
+    r1 = _run_case(f'MODEL_DIR="{stock_dir}"\n', {"DERISKED": "1"})
+    assert r1.returncode != 0 and "MODEL_DIR" in r1.stderr
+
+    # 2. DERISKED=0 + DERISKED MODEL_DIR -> blocked
+    r2 = _run_case(f'MODEL_DIR="{derisked_dir}"\n', {"DERISKED": "0"})
+    assert r2.returncode != 0 and "MODEL_DIR" in r2.stderr
+
+    # 3. Symlink to stock dir under DERISKED=1 -> blocked
+    sym_stock = fake_home / "models" / "active_one_spark"
+    sym_stock.symlink_to(stock_dir)
+    r3 = _run_case(f'MODEL_DIR="{sym_stock}"\n', {"DERISKED": "1"})
+    assert r3.returncode != 0 and "MODEL_DIR" in r3.stderr
+
+    # 4. Matching DERISKED=1 + LORA_OVERLAY -> succeeds in DRY_RUN and emits mount + env
+    r4 = _run_case(
+        None,
+        {
+            "DERISKED": "1",
+            "LORA_OVERLAY": str(lora_dir),
+            "SERVED_NAME": "DeepSeek-V4.1-Flash-1214-DERISKED-Penance",
+        },
+    )
+    assert r4.returncode == 0, (r4.returncode, r4.stdout, r4.stderr)
+    assert "/lora-overlay:ro" in r4.stdout
+    assert "TF_DS_LORA_OVERLAY=/lora-overlay" in r4.stdout
+    assert "DeepSeek-V4.1-Flash-1214-DERISKED-Penance" in r4.stdout
+
+
+def test_one_spark_zig_lora_overlay_matches_shared_peft_fixtures(tmp_path: Path):
+    """Run Zig unit tests + shared peft_config_fixtures.json against patches/mia-1214-one-spark/9000."""
+    import re
+    import shutil
+
+    mod = _load_verifier()
+    fixtures = REPO_ROOT / "tests" / "peft_config_fixtures.json"
+    assert fixtures.is_file()
+    if shutil.which("docker") is None:
+        pytest.skip("docker not available")
+    img_ls = subprocess.run(
+        ["docker", "images", "--format", "{{.Repository}}:{{.Tag}}", "tensorfold-dsv41"],
+        capture_output=True,
+        text=True,
+    )
+    images = [ln.strip() for ln in img_ls.stdout.splitlines() if ln.strip() and not ln.endswith(":<none>")]
+    if not images:
+        pytest.skip("No local tensorfold-dsv41 Zig image present")
+    image = images[0]
+
+    one = tmp_path / "one"
+    _init_git_repo(one)
+    _git(one, "remote", "add", "origin", mod.PINNED_MIA_ONE_SPARK_REPO)
+    fetch_one = subprocess.run(
+        ["git", "-C", str(one), "fetch", "-q", "--depth", "1", "origin", mod.PINNED_MIA_ONE_SPARK_REF],
+        capture_output=True,
+    )
+    if fetch_one.returncode != 0:
+        pytest.skip("Network unavailable to fetch pinned One-DGX-Spark commit")
+    _git(one, "checkout", "-q", "--detach", "FETCH_HEAD")
+
+    cfg_txt = (one / "scripts" / "config.sh").read_text(encoding="utf-8")
+    m_ref = re.search(r'^\s*TF_REF="\$\{TF_REF:-([^}]+)\}"', cfg_txt, re.M)
+    assert m_ref is not None
+    tf_ref = m_ref.group(1).strip()
+
+    tf = tmp_path / "tf"
+    tf.mkdir()
+    _git(tf, "init", "-q")
+    _git(tf, "remote", "add", "origin", "https://github.com/ashhart/TensorFold.git")
+    fetch_tf = subprocess.run(["git", "-C", str(tf), "fetch", "-q", "--depth", "1", "origin", tf_ref], capture_output=True)
+    if fetch_tf.returncode != 0:
+        pytest.skip("Network unavailable to fetch upstream TensorFold commit")
+    _git(tf, "checkout", "-q", "FETCH_HEAD")
+
+    for p in sorted((one / "zig" / "patches-upstream").glob("*.patch")):
+        subprocess.run(["git", "-C", str(tf), "apply", str(p)], check=True)
+    subprocess.run(["git", "-C", str(tf), "apply", str(ONE_SPARK_PATCH_DIR / "9000-dsv41-lora-serving.patch")], check=True)
+
+    dsv_dir = tf / "zig" / "src" / "families" / "deepseek_v41"
+    shutil.copy2(fixtures, dsv_dir / "peft_config_fixtures.json")
+    (dsv_dir / "lora_fixture_test.zig").write_text(
+        '''const std = @import("std");
+const lo = @import("lora_overlay.zig");
+
+test "lora_overlay builtin tests" {
+    _ = lo;
+}
+
+test "parsePeftConfig matches shared peft_config_fixtures.json" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const ta = arena.allocator();
+
+    const raw = @embedFile("peft_config_fixtures.json");
+    const parsed = try std.json.parseFromSlice(std.json.Value, ta, raw, .{});
+    const root = parsed.value.object;
+
+    for (root.get("valid").?.array.items) |entry| {
+        const obj = entry.object;
+        const cfg_json = try std.json.Stringify.valueAlloc(ta, obj.get("config").?, .{});
+        const res = try lo.parsePeftConfig(ta, cfg_json, 40);
+        try std.testing.expectEqual(@as(u32, @intCast(obj.get("expect_r").?.integer)), res.r);
+        const want_scale: f32 = switch (obj.get("expect_scale").?) {
+            .float => |f| @floatCast(f),
+            .integer => |i| @floatFromInt(i),
+            else => unreachable,
+        };
+        try std.testing.expectApproxEqAbs(want_scale, res.scale, 1e-6);
+        try std.testing.expectEqual(@as(u64, @intCast(obj.get("expect_count").?.integer)), res.expected_count);
+    }
+
+    for (root.get("invalid").?.array.items) |entry| {
+        const obj = entry.object;
+        const cfg_json = try std.json.Stringify.valueAlloc(ta, obj.get("config").?, .{});
+        if (lo.parsePeftConfig(ta, cfg_json, 40)) |_| {
+            return error.ExpectedInvalidConfigToFail;
+        } else |_| {}
+    }
+}
+''',
+        encoding="utf-8",
+    )
+
+    res = subprocess.run(
+        [
+            "docker", "run", "--rm",
+            "-v", f"{tf}:/tf:ro",
+            "-w", "/tf/zig",
+            "--entrypoint", "/opt/zig/zig",
+            image,
+            "test",
+            "--global-cache-dir", "/tmp/zig-cache",
+            "--cache-dir", "/tmp/zig-local-cache",
+            "--dep", "core",
+            "--dep", "cuda",
+            "-Mroot=src/families/deepseek_v41/lora_fixture_test.zig",
+            "-Mcore=src/core/root.zig",
+            "-Mcuda=src/cuda/root.zig",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, f"zig test failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    assert "All 6 tests passed." in res.stderr
+
 

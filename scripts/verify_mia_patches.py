@@ -25,8 +25,26 @@ from pathlib import Path
 PINNED_MIA_REPO = "https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks.git"
 PINNED_MIA_TAG = "v1.5.0"
 PINNED_MIA_COMMIT = "dc2ebf9a7098d9b75e9ce380820dc77b073b4588"
+PINNED_MIA_ONE_SPARK_REPO = "https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark.git"
+PINNED_MIA_ONE_SPARK_REF = "b08c3201e943558f85cfce5b90d933b53051b542"
+PINNED_MIA_ONE_SPARK_COMMIT = "b08c3201e943558f85cfce5b90d933b53051b542"
 CATPT_PATCH_MIN_NUMBER = 9000
 START_SH_PATCH_NAME = "start-sh-lora-overlay.patch"
+
+RECIPES: dict[str, dict[str, str]] = {
+    "2x-spark": {
+        "patch_subdir": "mia-1214",
+        "mia_repo": PINNED_MIA_REPO,
+        "mia_ref": PINNED_MIA_TAG,
+        "mia_commit": PINNED_MIA_COMMIT,
+    },
+    "one-spark": {
+        "patch_subdir": "mia-1214-one-spark",
+        "mia_repo": PINNED_MIA_ONE_SPARK_REPO,
+        "mia_ref": PINNED_MIA_ONE_SPARK_REF,
+        "mia_commit": PINNED_MIA_ONE_SPARK_COMMIT,
+    },
+}
 
 _PATCH_NUM_RE = re.compile(r"^(\d{4})-.*\.patch$")
 
@@ -239,8 +257,11 @@ def verify_patch_stack(
     or override ``mia_ref`` to test newer upstream revisions.
     """
     effective_expected_commit = expected_mia_commit
-    if effective_expected_commit is None and mia_ref == PINNED_MIA_TAG and mia_repo == PINNED_MIA_REPO:
-        effective_expected_commit = PINNED_MIA_COMMIT
+    if effective_expected_commit is None:
+        if mia_ref == PINNED_MIA_TAG and mia_repo == PINNED_MIA_REPO:
+            effective_expected_commit = PINNED_MIA_COMMIT
+        elif mia_ref == PINNED_MIA_ONE_SPARK_REF and mia_repo == PINNED_MIA_ONE_SPARK_REPO:
+            effective_expected_commit = PINNED_MIA_ONE_SPARK_COMMIT
 
     with tempfile.TemporaryDirectory(prefix="catpt-verify-mia-") as tmp:
         tmp_path = Path(tmp)
@@ -287,9 +308,12 @@ def verify_patch_stack(
         serving_applied = _apply_patch_stack(tf_serving, mia_patches + serving_patches, serving_stage)
 
         tf_full = tmp_path / "tensorfold-full"
-        shutil.copytree(tf_base, tf_full)
         full_stage = tmp_path / "patches-full"
-        full_applied = _apply_patch_stack(tf_full, mia_patches + catpt_tf_patches, full_stage)
+        if len(catpt_tf_patches) > 1:
+            shutil.copytree(tf_base, tf_full)
+            full_applied = _apply_patch_stack(tf_full, mia_patches + catpt_tf_patches, full_stage)
+        else:
+            full_applied = list(serving_applied)
 
         # 3. Optional Docker build check for both serving-only and serving+dump stacks
         built_tags: dict[str, str] = {}
@@ -331,23 +355,29 @@ def main() -> None:
     repo_root = Path(__file__).resolve().parent.parent
     ap = argparse.ArgumentParser(description="Verify CATPT Mia 1214 patch stack cleanly applies.")
     ap.add_argument(
+        "--recipe",
+        choices=("2x-spark", "one-spark", "all"),
+        default="2x-spark",
+        help="Target Mia 1214 recipe (default: 2x-spark; pass 'all' to verify both 2x-spark and one-spark)",
+    )
+    ap.add_argument(
         "--patch-dir",
         type=Path,
-        default=repo_root / "patches" / "mia-1214",
-        help="Path to CATPT patches/mia-1214 directory",
+        default=None,
+        help="Path to CATPT patch directory (defaults to patches/mia-1214 or patches/mia-1214-one-spark)",
     )
     ap.add_argument(
         "--mia-dir",
         type=Path,
         default=None,
-        help="Optional existing local Mia 1214 checkout (read-only via git archive)",
+        help="Optional existing local Mia 1214 checkout (read-only via git archive; single-recipe mode only)",
     )
-    ap.add_argument("--mia-repo", default=PINNED_MIA_REPO)
-    ap.add_argument("--mia-ref", default=PINNED_MIA_TAG)
+    ap.add_argument("--mia-repo", default=None)
+    ap.add_argument("--mia-ref", default=None)
     ap.add_argument(
         "--expected-mia-commit",
         default=None,
-        help="Expected Mia commit SHA (defaults to PINNED_MIA_COMMIT for the default ref; pass '' to skip)",
+        help="Expected Mia commit SHA (defaults to pinned commit for the selected recipe; pass '' to skip)",
     )
     ap.add_argument(
         "--tf-dir",
@@ -362,21 +392,28 @@ def main() -> None:
     )
     args = ap.parse_args()
 
-    res = verify_patch_stack(
-        catpt_patch_dir=args.patch_dir.resolve(),
-        mia_dir=args.mia_dir.resolve() if args.mia_dir else None,
-        mia_repo=args.mia_repo,
-        mia_ref=args.mia_ref,
-        expected_mia_commit=args.expected_mia_commit,
-        tf_dir=args.tf_dir.resolve() if args.tf_dir else None,
-        run_docker_build=args.build,
-    )
-    print(
-        f"OK: Mia {res['mia_ref']} ({str(res['mia_commit'])[:12]}) + "
-        f"{res['mia_patch_count']} upstream + serving-only ({res['serving_only_applied']} patches) "
-        f"& serving+dump ({res['serving_and_dump_applied']} patches: {', '.join(res['catpt_patches'])}) "
-        f"+ start.sh overlay applied cleanly onto {res['tf_repo']}@{str(res['tf_ref'])[:12]}"
-    )
+    selected = ("2x-spark", "one-spark") if args.recipe == "all" else (args.recipe,)
+    if args.recipe == "all" and any(v is not None for v in (args.patch_dir, args.mia_dir, args.mia_repo, args.mia_ref)):
+        ap.error("--patch-dir/--mia-dir/--mia-repo/--mia-ref cannot be combined with --recipe all")
+
+    for name in selected:
+        spec = RECIPES[name]
+        patch_dir = (args.patch_dir or (repo_root / "patches" / spec["patch_subdir"])).resolve()
+        res = verify_patch_stack(
+            catpt_patch_dir=patch_dir,
+            mia_dir=args.mia_dir.resolve() if args.mia_dir else None,
+            mia_repo=args.mia_repo or spec["mia_repo"],
+            mia_ref=args.mia_ref or spec["mia_ref"],
+            expected_mia_commit=args.expected_mia_commit,
+            tf_dir=args.tf_dir.resolve() if args.tf_dir else None,
+            run_docker_build=args.build,
+        )
+        print(
+            f"OK [{name}]: Mia {res['mia_ref'][:12]} ({str(res['mia_commit'])[:12]}) + "
+            f"{res['mia_patch_count']} upstream + serving-only ({res['serving_only_applied']} patches) "
+            f"& full ({res['serving_and_dump_applied']} patches: {', '.join(res['catpt_patches'])}) "
+            f"+ start.sh overlay applied cleanly onto {res['tf_repo']}@{str(res['tf_ref'])[:12]}"
+        )
 
 
 if __name__ == "__main__":

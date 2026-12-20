@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "catpt"
-version = "0.2.4"
+version = "0.2.5"
 description = "Cached-Activation Tail (CAT) post-training runtime and CAT-LoRA tail models for large quantized LLMs"
 readme = "README.md"
 license = { text = "Apache-2.0" }

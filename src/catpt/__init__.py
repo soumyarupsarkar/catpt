@@ -24,7 +24,7 @@ _LAZY_ADAPTER_EXPORTS = frozenset(
     }
 )
 
-__version__ = "0.2.4"
+__version__ = "0.2.5"
 
 _LAZY_CACHE_EXPORTS = frozenset(
     {
