@@ -99,6 +99,10 @@ catpt/
 ```bash
 pip install -e ".[dev]"
 pytest -v   # runs standalone CPU/Gloo unit tests (no checkpoint required)
+
+# To include real Hugging Face PEFT load/save/reload interoperability tests:
+pip install -e ".[dev,interop]"
+pytest -v tests/test_catpt.py -k peft
 ```
 
 ### TensorFold Serving & Training Patches (`DeepSeek-V4.1-Flash-1214`)

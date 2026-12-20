@@ -209,7 +209,7 @@ def test_start_sh_lora_overlay_blocks_conflicting_variant_before_rsync(tmp_path:
             for ln in patch_txt.splitlines()
             if ln.startswith("+") and not ln.startswith("+++")
         ]
-        guard_start = next(i for i, l in enumerate(guard_lines) if l.startswith("_check_model_variant_dir()"))
+        guard_start = next(i for i, l in enumerate(guard_lines) if l.startswith("_check_model_variant_name()"))
         guard_end = next(i for i, l in enumerate(guard_lines) if l.startswith("_check_model_variant_dir WORKER_MODEL_DIR"))
         guard_block = "\n".join(guard_lines[guard_start : guard_end + 1])
         (work / "scripts" / "config.sh").write_text(
@@ -322,6 +322,59 @@ def test_start_sh_lora_overlay_blocks_conflicting_variant_before_rsync(tmp_path:
     r5 = _run_case(f'WORKER_MODEL_DIR="{derisked_dir}"\n', None, {"DERISKED": "1"})
     assert r5.returncode == 99, (r5.returncode, r5.stdout, r5.stderr)
     assert rsync_log.exists()
+
+
+def test_start_sh_lora_overlay_fallback_fixture_works_without_sibling_mia(tmp_path: Path):
+    """Fallback harness extracted directly from start-sh-lora-overlay.patch must include both helper functions."""
+    import os
+
+    work = tmp_path / "fallback_run"
+    (work / "scripts").mkdir(parents=True)
+    fake_home = tmp_path / "home"
+    stock_dir = fake_home / "models" / "hf" / "DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw"
+    derisked_dir = fake_home / "models" / "hf" / "DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw"
+    stock_dir.mkdir(parents=True)
+    derisked_dir.mkdir(parents=True)
+
+    patch_txt = (PATCH_DIR / "start-sh-lora-overlay.patch").read_text(encoding="utf-8")
+    guard_lines = [
+        ln[1:]
+        for ln in patch_txt.splitlines()
+        if ln.startswith("+") and not ln.startswith("+++")
+    ]
+    guard_start = next(i for i, l in enumerate(guard_lines) if l.startswith("_check_model_variant_name()"))
+    guard_end = next(i for i, l in enumerate(guard_lines) if l.startswith("_check_model_variant_dir WORKER_MODEL_DIR"))
+    guard_block = "\n".join(guard_lines[guard_start : guard_end + 1])
+    assert "_check_model_variant_name()" in guard_block
+    assert "_check_model_variant_dir()" in guard_block
+
+    (work / "start.sh").write_text(
+        "#!/usr/bin/env bash\nset -euo pipefail\n"
+        'die() { printf "[ERR] %s\\n" "$*" >&2; exit 1; }\n'
+        f"{guard_block}\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    (work / "start.sh").chmod(0o755)
+    base_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(fake_home), "LANG": "C.UTF-8"}
+
+    bad = subprocess.run(
+        ["bash", str(work / "start.sh")],
+        env={**base_env, "DERISKED": "1", "MODEL_DIR": str(derisked_dir), "WORKER_MODEL_DIR": str(stock_dir)},
+        capture_output=True,
+        text=True,
+    )
+    assert bad.returncode != 0
+    assert "command not found" not in bad.stderr
+    assert "WORKER_MODEL_DIR" in bad.stderr
+
+    ok = subprocess.run(
+        ["bash", str(work / "start.sh")],
+        env={**base_env, "DERISKED": "1", "MODEL_DIR": str(derisked_dir), "WORKER_MODEL_DIR": str(derisked_dir)},
+        capture_output=True,
+        text=True,
+    )
+    assert ok.returncode == 0, (ok.returncode, ok.stdout, ok.stderr)
 
 
 def test_zig_lora_overlay_matches_shared_peft_fixtures(tmp_path: Path):

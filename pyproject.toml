@@ -17,6 +17,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
+interop = ["peft>=0.15", "transformers>=4.56"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
