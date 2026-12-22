@@ -1,23 +1,23 @@
-From 02df22b7f4e8de663c45aa19d272e0bb9af21825 Mon Sep 17 00:00:00 2001
+From 86214ebb92d634a5bafff02576e60eb8e31da4b4 Mon Sep 17 00:00:00 2001
 From: Soumyarup Sarkar <soumyarupsarkar@users.noreply.github.com>
-Date: Wed, 16 Dec 2026 13:53:07 -0800
+Date: Mon, 21 Dec 2026 22:13:57 -0800
 Subject: [PATCH] dsv41: add tf-dsv41 cat-dump CATBIN02 boundary dumper (9001)
 
 ---
  zig/src/families/deepseek_v41/block.zig       |   2 +
- .../families/deepseek_v41/block_prefill.zig   |   8 +
- .../families/deepseek_v41/cat_dump_cli.zig    | 556 ++++++++++++++++++
+ .../families/deepseek_v41/block_prefill.zig   |  35 +
+ .../families/deepseek_v41/cat_dump_cli.zig    | 663 ++++++++++++++++++
  zig/src/families/deepseek_v41/cuda_model.zig  |  33 +-
  zig/src/families/deepseek_v41/cuda_test.zig   |   1 +
  zig/src/families/deepseek_v41/forward.zig     |   7 +
  .../deepseek_v41/forward_prefill_glue.zig     |   4 +
  .../deepseek_v41/serve_knobs_apply.zig        |  19 +-
  zig/src/families/deepseek_v41/tool_main.zig   |   6 +
- 9 files changed, 624 insertions(+), 12 deletions(-)
+ 9 files changed, 758 insertions(+), 12 deletions(-)
  create mode 100644 zig/src/families/deepseek_v41/cat_dump_cli.zig
 
 diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
-index e60098dc..6370a01b 100644
+index 8799c1dd..29223fa5 100644
 --- a/zig/src/families/deepseek_v41/block.zig
 +++ b/zig/src/families/deepseek_v41/block.zig
 @@ -144,6 +144,8 @@ pub const Options = struct {
@@ -30,10 +30,46 @@ index e60098dc..6370a01b 100644
      /// TF_DSV41_MHC_DEFER_AT(_ROWS): a program of `rows` rows issues its deferred launches at the next exchange.
      pub fn holdsDeferred(o: Options, rows: i64) bool {
 diff --git a/zig/src/families/deepseek_v41/block_prefill.zig b/zig/src/families/deepseek_v41/block_prefill.zig
-index e4c1cbd5..75c0c5b3 100644
+index e4c1cbd5..db87abbc 100644
 --- a/zig/src/families/deepseek_v41/block_prefill.zig
 +++ b/zig/src/families/deepseek_v41/block_prefill.zig
-@@ -356,6 +356,14 @@ pub const Seg = struct {
+@@ -330,6 +330,7 @@ pub const Seg = struct {
+             try e.glue("positions", &.{ try pos(e), try e.buf("w.pos64", .{}, .i64, &.{n}), try e.buf("w.lo", .{}, .i32, &.{n}) });
+             try e.glue("embed", &.{ try e.streams(), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, n, D }) });
+         }
++        var cat_pre: ?Arg = null;
+         for (layers, 0..) |L, i| {
+             if (i > 0) e.begin = .layer;
+             // TF_DSV41_PF_TBO: a layer's attention part starts here (the first's at the program's first call)
+@@ -345,7 +346,27 @@ pub const Seg = struct {
+             } else try s.site(L, "hc_attn", .boundary);
+             // CED's encoder pass stops at the decoder's first layer once its site and compressor ran (`upto`)
+             if (s.part == .encoder and i + 1 == layers.len) return s.encoderEnd(L);
++            // `tf-dsv41 cat-dump` when `cat_cut_layer` is itself the KV source (e.g. layer 20):
++            // trunk-only dumps run only this layer's compressor (which depends solely on frozen h/pre
++            // entering layer `cut`) and emit `glue.cat_boundary` without paying for attention or MoE.
++            if (e.o.cat_cut_layer) |cut| {
++                if (L == cut and e.cfg.isKvSource(cut) and i + 1 == layers.len and !head) {
++                    const cp = cat_pre orelse return error.MissingCatBoundary;
++                    const cproj = try s.compProj(L);
++                    try s.compress(L, cproj);
++                    moe.awaitCoefs(e);
++                    try e.glue("cat_boundary", &.{ try e.buf("w.cat.h", .{}, .bf16, &.{ n, 4 * D }), cp, .{ .i = cut } });
++                    break;
++                }
++            }
+             try s.attention(L);
++            if (e.o.cat_cut_layer) |cut| {
++                if (L == cut and e.cfg.isKvSource(cut)) {
++                    if (cat_pre) |cp| {
++                        try e.glue("cat_boundary", &.{ try e.buf("w.cat.h", .{}, .bf16, &.{ n, 4 * D }), cp, .{ .i = cut } });
++                    }
++                }
++            }
+             if (s.short) try e.prefetchF(L);
+             // TF_DSV41_PF_OVERLAP: the partial went out a piece at a time behind its producer
+             if (!s.sent_attn) try e.glue("exchange", &.{ try e.buf("L.part", .{}, .bf16, &.{ n, D }), try s.recv("attn") });
+@@ -356,6 +377,20 @@ pub const Seg = struct {
              if (s.short and i + 1 < layers.len and !(e.o.l2pf_engram_late and e.cfg.isEngram(layers[i + 1]))) try e.prefetchX(layers[i + 1]);
              if (!s.sent_moe) try e.glue("exchange", &.{ try e.buf("L.moe16", .{}, .bf16, &.{ n, D }), try s.recv("moe") });
              s.sent_moe = false;
@@ -42,7 +78,13 @@ index e4c1cbd5..75c0c5b3 100644
 +                    const y = try e.buf("w.cat.h", .{}, .bf16, &.{ n, 4 * D });
 +                    try s.postOnly(y);
 +                    const prev = try Seg.coefs(e, e.coef);
-+                    try e.glue("cat_boundary", &.{ y, prev[0], .{ .i = cut } });
++                    if (e.cfg.isKvSource(cut)) {
++                        // Defer `cat_boundary` until layer `cut` populates its compressed KV & index keys;
++                        // `w.cat.h` and `prev[0]` (`w.c{coef}.pre`) remain untouched through `site(cut, hc_attn)` and `attention(cut)`.
++                        cat_pre = prev[0];
++                    } else {
++                        try e.glue("cat_boundary", &.{ y, prev[0], .{ .i = cut } });
++                    }
 +                }
 +            }
              if (e.o.trace) {
@@ -50,10 +92,10 @@ index e4c1cbd5..75c0c5b3 100644
                  try s.postOnly(y);
 diff --git a/zig/src/families/deepseek_v41/cat_dump_cli.zig b/zig/src/families/deepseek_v41/cat_dump_cli.zig
 new file mode 100644
-index 00000000..f7c69db7
+index 00000000..214cf9d5
 --- /dev/null
 +++ b/zig/src/families/deepseek_v41/cat_dump_cli.zig
-@@ -0,0 +1,556 @@
+@@ -0,0 +1,663 @@
 +//! `tf-dsv41 cat-dump PACK ASSETS --cut-layer L --manifest FILE [--out-dir DIR]`
 +//!
 +//! Cached-Activation Tail (CAT) trunk activation & probe-logit dumper for DeepSeek-V4.1-Flash (TP1/2/4).
@@ -370,7 +412,7 @@ index 00000000..f7c69db7
 +        for (c.kv_sources.items()) |ks| {
 +            if (ks > max_ks) max_ks = ks;
 +        }
-+        if (max_ks == 0 or cut_layer <= max_ks or c.compressRatio(max_ks) != 1) return error.BadCutLayer;
++        if (max_ks == 0 or cut_layer < max_ks or c.compressRatio(max_ks) != 1) return error.BadCutLayer;
 +        break :blk max_ks;
 +    };
 +    for (specs.items) |spec| {
@@ -416,10 +458,11 @@ index 00000000..f7c69db7
 +    });
 +    try w.flush();
 +
-+    // Reusable layer lists (trunk 0..cut_layer-1 and full 0..layers-1)
++    // Reusable layer lists (trunk 0..cut_layer-1, or 0..cut_layer when cut_layer == kv_src so its
++    // frozen compressor runs before `glue.cat_boundary`, and full 0..layers-1 for probe logits).
 +    const all_layers = try a.alloc(u32, c.layers);
 +    for (all_layers, 0..) |*l, i| l.* = @intCast(i);
-+    const trunk_layers = all_layers[0..cut_layer];
++    const trunk_layers = all_layers[0..if (cut_layer == kv_src) cut_layer + 1 else cut_layer];
 +
 +    // Reusable staging buffers for CATBIN02 & last-token FP32 logits gather
 +    var scratch: std.ArrayList(u8) = .empty;
@@ -610,8 +653,114 @@ index 00000000..f7c69db7
 +    try bp.add(cs);
 +    try std.testing.expectEqual(@as(u64, 32 * 4 * 5120 * 2), bp.sizes.get("w.cat.h").?);
 +}
++
++test "cat_cut_layer at kv_source 20 emits compressor before glue.cat_boundary for trunk-only and full runs" {
++    const listing = @import("widths_listing.zig");
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var widths: block.Widths = .{};
++    try listing.parseDense(a, &widths, @embedFile("fixtures/dense-k2.txt"));
++    try listing.parseExperts(a, &widths, @embedFile("fixtures/expert-k2.txt"));
++    const c: config.Config = .{};
++    var trunk_layers: [21]u32 = undefined;
++    for (&trunk_layers, 0..) |*l, i| l.* = @intCast(i);
++    var full_layers: [22]u32 = undefined;
++    for (&full_layers, 0..) |*l, i| {
++        l.* = @intCast(i);
++        try widths.gm.put(a, @intCast(i), .{ (1 << 4) | (1 << 6) | (1 << 8), (1 << 4) | (1 << 10) });
++    }
++
++    const lora_mod = @import("lora_overlay.zig");
++    var l20_lora: lora_mod.Spec = .{ .r = 32, .scale = 2.0, .pair_count = 4 };
++    l20_lora.set(20, .wq_a);
++    l20_lora.set(20, .wq_b);
++    l20_lora.set(20, .wkv);
++    l20_lora.set(20, .wo_b);
++    const paged_pool: block.Pool = .{ .pts = 64, .comp_pages = 16, .ik_pages = 16, .split = false };
++
++    // 1. Trunk-only across short & long sizes (n=1,16,17,32) with paged pool + L20 LoRA:
++    //    runs L20 compressor only, emits cat_boundary once with intact L19 pre bank, skips L20 wq_b/LoRA/MoE.
++    for ([_]i64{ 1, 16, 17, 32 }) |n_rows| {
++        const cs = try block_prefill.emitPrefill(
++            a,
++            &c,
++            &widths,
++            .{ .world = 2, .rank = 0, .cat_cut_layer = 20, .pool = paged_pool, .lora = l20_lora },
++            &trunk_layers,
++            n_rows,
++            0,
++            false,
++        );
++        var saw_comp = false;
++        var saw_ik = false;
++        var saw_boundary = false;
++        var saw_l20_wqb = false;
++        var saw_l20_lora = false;
++        for (cs) |call| {
++            for (call.args) |arg| {
++                if (arg.arg == .t and arg.arg.t.role == .weight) {
++                    const wn = arg.arg.t.role.weight;
++                    if (std.mem.startsWith(u8, wn, "L20.attn.comp_wkv")) saw_comp = true;
++                    if (std.mem.startsWith(u8, wn, "L20.attn.ix_knorm")) saw_ik = true;
++                    if (std.mem.startsWith(u8, wn, "L20.attn.wq_b")) saw_l20_wqb = true;
++                    if (std.mem.startsWith(u8, wn, "L20.attn.") and std.mem.endsWith(u8, wn, ".lora_A")) saw_l20_lora = true;
++                }
++            }
++            if (std.mem.eql(u8, call.name, "glue.cat_boundary")) {
++                try std.testing.expect(!saw_boundary);
++                try std.testing.expect(saw_comp and saw_ik);
++                try std.testing.expectEqualStrings("w.cat.h", call.args[0].arg.t.role.buf);
++                const pre_buf = call.args[1].arg.t.role.buf;
++                try std.testing.expect(std.mem.eql(u8, pre_buf, "w.c0.pre") or std.mem.eql(u8, pre_buf, "w.c1.pre"));
++                try std.testing.expectEqual(@as(i64, 20), call.args[2].arg.i);
++                saw_boundary = true;
++            }
++        }
++        try std.testing.expect(saw_boundary);
++        try std.testing.expect(!saw_l20_wqb);
++        try std.testing.expect(!saw_l20_lora);
++    }
++
++    // 2. Full run continuing past L20 (both short n=8 and long n=32) with paged pool + L20 LoRA:
++    //    emits L20 LoRA + cat_boundary once AFTER L20 attention and BEFORE L20 hc_ffn.
++    for ([_]i64{ 8, 32 }) |n_rows| {
++        const cs_full = try block_prefill.emitPrefill(
++            a,
++            &c,
++            &widths,
++            .{ .world = 2, .rank = 0, .cat_cut_layer = 20, .pool = paged_pool, .lora = l20_lora },
++            &full_layers,
++            n_rows,
++            0,
++            true,
++        );
++        var b_idx: ?usize = null;
++        var l20_wqb_idx: ?usize = null;
++        var l20_ffn_idx: ?usize = null;
++        var l20_lora_count: usize = 0;
++        for (cs_full, 0..) |call, ci| {
++            for (call.args) |arg| {
++                if (arg.arg == .t and arg.arg.t.role == .weight) {
++                    const wn = arg.arg.t.role.weight;
++                    if (l20_wqb_idx == null and std.mem.startsWith(u8, wn, "L20.attn.wq_b")) l20_wqb_idx = ci;
++                    if (l20_ffn_idx == null and std.mem.startsWith(u8, wn, "L20.ffn_norm")) l20_ffn_idx = ci;
++                    if (std.mem.startsWith(u8, wn, "L20.attn.") and std.mem.endsWith(u8, wn, ".lora_A")) l20_lora_count += 1;
++                }
++            }
++            if (std.mem.eql(u8, call.name, "glue.cat_boundary")) {
++                try std.testing.expect(b_idx == null);
++                try std.testing.expectEqual(@as(i64, 20), call.args[2].arg.i);
++                b_idx = ci;
++            }
++        }
++        try std.testing.expectEqual(@as(usize, 4), l20_lora_count);
++        try std.testing.expect(b_idx != null and l20_wqb_idx != null and l20_ffn_idx != null);
++        try std.testing.expect(l20_wqb_idx.? < b_idx.? and b_idx.? < l20_ffn_idx.?);
++    }
++}
 diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
-index 536bb777..6723029a 100644
+index 5b6aff08..924b7324 100644
 --- a/zig/src/families/deepseek_v41/cuda_model.zig
 +++ b/zig/src/families/deepseek_v41/cuda_model.zig
 @@ -59,6 +59,8 @@ pub const Options = struct {
@@ -689,7 +838,7 @@ index 111c7245..85d71d3d 100644
      _ = @import("release_moe.zig");
      inline for (.{ @import("block.zig").Emitter, @import("block_attn.zig"), @import("block_index.zig"), @import("block_moe.zig"), @import("block_prefetch.zig"), @import("block_wide.zig"), @import("buffers.zig") }) |m| std.testing.refAllDecls(m);
 diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
-index ed8a9682..37a9fc40 100644
+index bfbd0bf8..d1a6b1e0 100644
 --- a/zig/src/families/deepseek_v41/forward.zig
 +++ b/zig/src/families/deepseek_v41/forward.zig
 @@ -138,6 +138,13 @@ pub const Forward = struct {

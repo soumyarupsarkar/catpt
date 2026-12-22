@@ -107,6 +107,7 @@ class DeltaParityReport:
     mean_abs_logprob_diff: float
     adapter_effect_detected: bool
     passed: bool
+    salient_max_abs_logprob_diff: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -123,6 +124,7 @@ def verify_adapter_delta_parity(
     min_cosine_sim: float = 0.95,
     max_rel_l2: float = 0.25,
     max_abs_logprob_diff: float = 0.05,
+    min_salient_prob: float = 1e-3,
 ) -> DeltaParityReport:
     """Compare centered adapter-on minus adapter-off logit deltas between two runtimes.
 
@@ -182,16 +184,37 @@ def verify_adapter_delta_parity(
             raise ValueError(f"target_ids length {idx.shape[0]} != n_rows {rb.shape[0]}")
         ref_lp_delta = ref_lp_delta.gather(-1, idx)
         test_lp_delta = test_lp_delta.gather(-1, idx)
-    lp_err = (ref_lp_delta - test_lp_delta).abs()
-    max_lp_diff = float(lp_err.max().item())
-    mean_lp_diff = float(lp_err.mean().item())
+        lp_err = (ref_lp_delta - test_lp_delta).abs()
+        max_lp_diff = float(lp_err.max().item())
+        mean_lp_diff = float(lp_err.mean().item())
+        salient_max_lp_diff = max_lp_diff
+        lp_gate_ok = max_lp_diff <= max_abs_logprob_diff
+    else:
+        lp_err = (ref_lp_delta - test_lp_delta).abs()
+        max_lp_diff = float(lp_err.max().item())
+        mean_lp_diff = float(lp_err.mean().item())
+        if min_salient_prob > 0.0:
+            # Strict MAX over all salient tokens (p >= min_salient_prob under base or adapted
+            # reference, plus always argmax(ra) and argmax(rb)) so 1e-20 dead tail tokens on
+            # 129k vocabularies cannot false-fail under BF16/EXL3 scale jitter while ANY real
+            # probability shift on active tokens fails immediately.
+            p_ra = F.softmax(ra, dim=-1)
+            p_rb = F.softmax(rb, dim=-1)
+            salient_mask = (p_ra >= min_salient_prob) | (p_rb >= min_salient_prob)
+            rows_ar = torch.arange(rb.shape[0], device=rb.device)
+            salient_mask[rows_ar, ra.argmax(dim=-1)] = True
+            salient_mask[rows_ar, rb.argmax(dim=-1)] = True
+            salient_max_lp_diff = float(lp_err[salient_mask].max().item())
+        else:
+            salient_max_lp_diff = max_lp_diff
+        lp_gate_ok = salient_max_lp_diff <= max_abs_logprob_diff
 
     effect_detected = ref_norm_mean >= min_delta_norm and test_norm_mean >= min_delta_norm
     passed = (
         effect_detected
         and cos_mean >= min_cosine_sim
         and delta_rel_l2 <= max_rel_l2
-        and max_lp_diff <= max_abs_logprob_diff
+        and lp_gate_ok
     )
     return DeltaParityReport(
         n_rows=int(rb.shape[0]),
@@ -205,4 +228,5 @@ def verify_adapter_delta_parity(
         mean_abs_logprob_diff=mean_lp_diff,
         adapter_effect_detected=effect_detected,
         passed=passed,
+        salient_max_abs_logprob_diff=salient_max_lp_diff,
     )

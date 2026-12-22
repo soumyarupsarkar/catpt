@@ -1285,7 +1285,7 @@ def _make_tiny_exl3_dsv41_checkpoint(ckpt_dir, *, n_experts: int = 6, layers: in
         for og in range(o_groups):
             add_bf16_weight(f"{p}.attn.wo_a.slice.{og}", (heads // o_groups) * head_dim, o_lora // o_groups)
         add_bf16_weight(f"{p}.attn.wo_b", o_lora, hidden)
-        if li == 24:
+        if li in (20, 24):
             add_bf16_weight(f"{p}.attn.indexer.wq_b", q_lora, idx_heads * idx_head_dim)
             tensors[f"{p}.attn.indexer.weights_proj.weight"] = (
                 torch.randn(idx_heads, hidden, generator=g) * 0.05
@@ -2036,4 +2036,138 @@ def test_adapter_delta_parity_long_inputs_cached_decode_and_fault_detection(tmp_
     assert rep_omit.adapter_effect_detected is True
     assert rep_omit.passed is False
     assert rep_omit.delta_rel_l2 > 0.25 or rep_omit.delta_cosine_mean < 0.95
+
+    # 4. High-magnitude large-vocab logits (like real EXL3 DeepSeek-V4.1 with max_logit~50, V=8192):
+    #    1.5% scale jitter causes large log_softmax shift on 1e-20 dead tail tokens, yet
+    #    strict MAX over salient active tokens (p >= 1e-3) stays tiny -> passes; shifting ANY
+    #    salient token (even in a 100-active-token flat distribution!) MUST fail immediately!
+    big_base = torch.randn(4, 8192, generator=g) * 2.0
+    big_base[:, 0] = 48.0
+    big_base[:, 1] = 46.5
+    big_delta = torch.randn(4, 8192, generator=g) * 1.2
+    big_delta[:, 0] = -12.0
+    big_delta[:, 1] = -10.5
+    big_adap = big_base + big_delta
+    big_test_base = big_base * 0.985 + torch.randn(4, 8192, generator=g) * 0.01
+    big_test_adap = big_adap * 0.985 + torch.randn(4, 8192, generator=g) * 0.01
+    rep_big_ok = verify_adapter_delta_parity(big_base, big_adap, big_test_base, big_test_adap)
+    assert rep_big_ok.max_abs_logprob_diff > 0.15  # dead tail has large raw logprob shift
+    assert rep_big_ok.salient_max_abs_logprob_diff is not None
+    assert rep_big_ok.salient_max_abs_logprob_diff < 0.05
+    assert rep_big_ok.passed is True
+
+    # Perturb top-1 vs top-2 adapted delta on test side -> MUST fail salient-max gate!
+    big_test_bad = big_test_adap.clone()
+    big_test_bad[:, 1] += 0.4
+    rep_big_bad = verify_adapter_delta_parity(big_base, big_adap, big_test_base, big_test_bad)
+    assert rep_big_bad.salient_max_abs_logprob_diff is not None
+    assert rep_big_bad.salient_max_abs_logprob_diff > 0.05
+    assert rep_big_bad.passed is False
+
+    # 100-active-token counterexample (a weighted mean would miss +1.0 on 1 of 100 active tokens;
+    # strict salient-max MUST reject it immediately!)
+    flat_base = torch.full((2, 8192), -30.0)
+    flat_base[:, :100] = 0.0
+    flat_adap = flat_base + torch.randn(2, 8192, generator=g) * 0.25
+    flat_adap[:, :100] = 0.0
+    flat_test_bad = flat_adap.clone()
+    flat_test_bad[:, 0] += 1.0  # flips top-1 among 100 active tokens (~1% -> ~2.7%)
+    rep_flat_bad = verify_adapter_delta_parity(flat_base, flat_adap, flat_base, flat_test_bad)
+    assert rep_flat_bad.salient_max_abs_logprob_diff is not None
+    assert rep_flat_bad.salient_max_abs_logprob_diff > 0.9
+    assert rep_flat_bad.passed is False
+
+    # Backward-compatible construction of DeltaParityReport without the new defaulted field
+    from catpt.parity import DeltaParityReport
+
+    legacy_dict = {k: v for k, v in rep_big_ok.to_dict().items() if k != "salient_max_abs_logprob_diff"}
+    restored = DeltaParityReport(**legacy_dict)
+    assert restored.passed is True and restored.salient_max_abs_logprob_diff is None
+
+
+def test_dsv41_tail_cut_layer_20_single_and_peft_roundtrip(tmp_path: Path) -> None:
+    """DeepSeekV41Tail supports cut_layer=20 (last ratio-1 kv_source) with PEFT export & ratio-2 rejection."""
+    import json
+    from catpt.adapter import inspect_peft_adapter
+    from catpt.models.dsv41_tail import DeepSeekV41Config, DeepSeekV41Tail
+
+    ckpt_dir = _make_tiny_exl3_dsv41_checkpoint(tmp_path / "ckpt_l20", n_experts=6, layers=26, cut_layer=20)
+    # Add compress_ratios matching DeepSeek-V4.1 topology (0..19 ratio 2/0, 20..25 ratio 1)
+    cfg_path = ckpt_dir / "config.json"
+    cfg_raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg_raw["text_config"]["compress_ratios"] = [0, 0] + [2] * 18 + [1] * 6
+    cfg_path.write_text(json.dumps(cfg_raw), encoding="utf-8")
+
+    tail = DeepSeekV41Tail.from_checkpoint(
+        ckpt_dir,
+        cut_layer=20,
+        lora_r=4,
+        lora_alpha=8.0,
+        device="cpu",
+        max_seq_len=64,
+        fp8_wo_a=True,
+        grad_checkpointing=True,
+        expert_chunk_size=2,
+        kv_format="fp8_bf16",
+    )
+    assert tail.cut_layer == 20
+    assert [ly.layer_idx for ly in tail.layers] == [20, 21, 22, 23, 24, 25]
+    assert tail.layers[0].is_index_source is True
+    assert tail.layers[1].is_index_source is False
+    assert tail.layers[4].is_index_source is True
+
+    g = torch.Generator().manual_seed(2020)
+    with torch.no_grad():
+        for p in tail.trainable_parameters():
+            p.normal_(0.0, 0.05, generator=g)
+
+    h = torch.randn(10, 4, 128, generator=g).to(torch.bfloat16)
+    pre = torch.softmax(torch.randn(10, 4, generator=g), dim=-1).to(torch.float32)
+    ckv = torch.randn(10, 128, generator=g).to(torch.bfloat16)
+    ik = torch.randn(10, 128, generator=g).to(torch.bfloat16)
+
+    logits = tail(h, pre, ckv, ik, all_logits=True)
+    assert logits.shape == (10, 128)
+    assert torch.isfinite(logits).all()
+    logits.float().square().mean().backward()
+    # Every layer 20..25 trainable LoRA param must receive finite non-zero gradients
+    for name, p in tail.named_parameters():
+        if p.requires_grad:
+            assert p.grad is not None and torch.isfinite(p.grad).all(), f"Bad grad on {name}"
+            assert p.grad.abs().sum().item() > 0.0, f"Zero grad on {name}"
+
+    # PEFT export/reload roundtrip preserves cut_layer=20 and exact logits
+    peft_dir = tmp_path / "peft_l20"
+    tail.save_lora_peft(peft_dir)
+    info = inspect_peft_adapter(peft_dir)
+    assert info.cut_layer == 20
+    assert info.pair_count == 6 * 4  # layers 20..25 x 4 serving projections
+
+    tail2 = DeepSeekV41Tail.from_checkpoint(
+        ckpt_dir,
+        cut_layer=20,
+        lora_r=4,
+        lora_alpha=8.0,
+        device="cpu",
+        max_seq_len=64,
+        fp8_wo_a=True,
+        grad_checkpointing=False,
+        expert_chunk_size=2,
+        kv_format="fp8_bf16",
+    )
+    tail2.load_lora_peft(peft_dir)
+    with torch.no_grad():
+        assert torch.allclose(tail2(h, pre, ckv, ik), logits.detach(), atol=1e-4, rtol=1e-4)
+
+    # Rejects cut_layer < max(kv_sources) and rejects cut_layer with compress_ratio != 1
+    with pytest.raises(ValueError, match="must be an index_source >="):
+        DeepSeekV41Tail.from_checkpoint(ckpt_dir, cut_layer=14, device="cpu")
+    bad_cfg = DeepSeekV41Config(
+        layers=26,
+        index_sources=(20, 24),
+        kv_sources=(20,),
+        compress_ratios=(0, 0) + (2,) * 19 + (1,) * 5,
+    )
+    with pytest.raises(ValueError, match="compress_ratios"):
+        DeepSeekV41Tail(cfg=bad_cfg, cut_layer=20, reader=None, device="cpu")  # type: ignore[arg-type]
 

@@ -60,6 +60,7 @@ class DeepSeekV41Config:
     index_topk: int = 512
     index_sources: tuple[int, ...] = (2, 8, 14, 20, 24, 28, 32, 36)
     kv_sources: tuple[int, ...] = (2, 8, 14, 20)
+    compress_ratios: tuple[int, ...] | None = None
     compress_rope_theta: float = 160000.0
     rope_factor: float = 16.0
     beta_fast: float = 32.0
@@ -96,6 +97,11 @@ class DeepSeekV41Config:
             index_topk=int(tc["index_topk"]),
             index_sources=tuple(int(x) for x in tc["index_source_layer_ids"]),
             kv_sources=tuple(int(x) for x in tc["kv_source_layer_ids"]),
+            compress_ratios=(
+                tuple(int(x) for x in tc["compress_ratios"])
+                if tc.get("compress_ratios") is not None
+                else None
+            ),
             compress_rope_theta=float(tc["compress_rope_theta"]),
             rope_factor=float(rs["factor"]),
             beta_fast=float(rs["beta_fast"]),
@@ -732,7 +738,7 @@ class Exl3RoutedExperts(nn.Module):
 
 
 class DeepSeekV41TailLayer(nn.Module):
-    """Single DeepSeek-V4.1-Flash layer (for layer_idx >= 21, ratio=1)."""
+    """Single DeepSeek-V4.1-Flash layer (for layer_idx >= 20, ratio=1)."""
 
     def __init__(
         self,
@@ -1003,11 +1009,19 @@ class DeepSeekV41Tail(nn.Module):
         target_modules: Sequence[str] | None = None,
     ) -> None:
         super().__init__()
-        if cut_layer not in cfg.index_sources or cut_layer <= max(cfg.kv_sources):
+        max_kv = max(cfg.kv_sources)
+        if cut_layer not in cfg.index_sources or cut_layer < max_kv:
             raise ValueError(
-                f"cut_layer={cut_layer} must be an index_source > {max(cfg.kv_sources)} "
-                f"(valid: {[i for i in cfg.index_sources if i > max(cfg.kv_sources)]})"
+                f"cut_layer={cut_layer} must be an index_source >= {max_kv} "
+                f"(valid: {[i for i in cfg.index_sources if i >= max_kv]})"
             )
+        if cfg.compress_ratios is not None:
+            if len(cfg.compress_ratios) < cfg.layers or any(
+                cfg.compress_ratios[li] != 1 for li in range(cut_layer, cfg.layers)
+            ):
+                raise ValueError(
+                    f"cut_layer={cut_layer} requires compress_ratios[{cut_layer}:{cfg.layers}] == 1"
+                )
         if int(expert_chunk_size) <= 0:
             raise ValueError(f"expert_chunk_size must be positive, got {expert_chunk_size}")
         unknown_projs = sorted(set(target_projections) - SUPPORTED_PROJECTIONS)
