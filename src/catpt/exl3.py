@@ -418,6 +418,27 @@ class SafetensorsShardReader:
         tr, suh, svh, cb = self.exl3_parts(prefix, device=device)
         return dequant_exl3(tr, suh, svh, codebook_name=cb, out_dtype=out_dtype)
 
+    def load_linear(
+        self,
+        prefix: str,
+        *,
+        device: torch.device | str = "cuda",
+        out_dtype: torch.dtype = torch.bfloat16,
+    ) -> torch.Tensor:
+        """Load EXL3 linear (``prefix.trellis``) or plain linear (``prefix.weight`` [N, K]) as [K, N].
+
+        Plain weights are rounded via BF16 before casting to ``out_dtype`` to match
+        TensorFold's ``named.zig`` ``f32_via_bf16`` plain-projection loader.
+        """
+        if f"{prefix}.trellis" in self.entries:
+            return self.dequant_linear(prefix, device=device, out_dtype=out_dtype)
+        if f"{prefix}.weight" in self.entries:
+            w = self.get(f"{prefix}.weight", dtype=torch.bfloat16)
+            return w.t().contiguous().to(device=device, dtype=out_dtype)
+        raise KeyError(
+            f"Neither EXL3 '{prefix}.trellis' nor plain '{prefix}.weight' found in {self.model_dir}"
+        )
+
     def close(self) -> None:
         for fh in self._handles.values():
             fh.close()

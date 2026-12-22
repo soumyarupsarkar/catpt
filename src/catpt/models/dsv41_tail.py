@@ -60,6 +60,7 @@ class DeepSeekV41Config:
     index_topk: int = 512
     index_sources: tuple[int, ...] = (2, 8, 14, 20, 24, 28, 32, 36)
     kv_sources: tuple[int, ...] = (2, 8, 14, 20)
+    engram_layers: tuple[int, ...] = (1, 14)
     compress_ratios: tuple[int, ...] | None = None
     compress_rope_theta: float = 160000.0
     rope_factor: float = 16.0
@@ -97,6 +98,11 @@ class DeepSeekV41Config:
             index_topk=int(tc["index_topk"]),
             index_sources=tuple(int(x) for x in tc["index_source_layer_ids"]),
             kv_sources=tuple(int(x) for x in tc["kv_source_layer_ids"]),
+            engram_layers=(
+                tuple(int(x) for x in tc["engram_layer_ids"])
+                if tc.get("engram_layer_ids") is not None
+                else ()
+            ),
             compress_ratios=(
                 tuple(int(x) for x in tc["compress_ratios"])
                 if tc.get("compress_ratios") is not None
@@ -738,7 +744,7 @@ class Exl3RoutedExperts(nn.Module):
 
 
 class DeepSeekV41TailLayer(nn.Module):
-    """Single DeepSeek-V4.1-Flash layer (for layer_idx >= 20, ratio=1)."""
+    """Single DeepSeek-V4.1-Flash tail layer (ratio-2 reuse 15..19, ratio-1 source 20, or upper 21..39)."""
 
     def __init__(
         self,
@@ -754,6 +760,7 @@ class DeepSeekV41TailLayer(nn.Module):
         fp8_wo_a: bool = False,
         expert_chunk_size: int = 32,
         kv_format: str = "fp4",
+        load_compressor: bool = False,
         ep_group: Any | None = None,
         ep_rank: int | None = None,
         ep_size: int | None = None,
@@ -805,7 +812,7 @@ class DeepSeekV41TailLayer(nn.Module):
         if self.is_index_source:
             self.register_buffer(
                 "idx_wq_b",
-                reader.dequant_linear(f"{p}.attn.indexer.wq_b", device=device, out_dtype=BF16),
+                reader.load_linear(f"{p}.attn.indexer.wq_b", device=device, out_dtype=BF16),
                 persistent=False,
             )
             self.register_buffer(
@@ -816,6 +823,39 @@ class DeepSeekV41TailLayer(nn.Module):
         else:
             self.register_buffer("idx_wq_b", None, persistent=False)
             self.register_buffer("idx_proj", None, persistent=False)
+
+        self.load_compressor = bool(load_compressor)
+        if self.load_compressor:
+            if cfg.compress_ratios is not None and cfg.compress_ratios[layer_idx] != 1:
+                raise ValueError(
+                    f"Live tail compressor on layer {layer_idx} requires compress_ratio == 1 "
+                    f"(got {cfg.compress_ratios[layer_idx]})"
+                )
+            self.register_buffer(
+                "comp_wkv",
+                reader.load_linear(f"{p}.attn.compressor.wkv", device=device, out_dtype=BF16),
+                persistent=False,
+            )
+            self.register_buffer(
+                "comp_norm",
+                plain(f"{p}.attn.compressor.norm.weight"),
+                persistent=False,
+            )
+            self.register_buffer(
+                "ix_wk",
+                reader.load_linear(f"{p}.attn.indexer.wk", device=device, out_dtype=BF16),
+                persistent=False,
+            )
+            self.register_buffer(
+                "ix_knorm",
+                plain(f"{p}.attn.indexer.k_norm.weight"),
+                persistent=False,
+            )
+        else:
+            self.register_buffer("comp_wkv", None, persistent=False)
+            self.register_buffer("comp_norm", None, persistent=False)
+            self.register_buffer("ix_wk", None, persistent=False)
+            self.register_buffer("ix_knorm", None, persistent=False)
 
         self.register_buffer("gate_w", plain(f"{p}.ffn.gate.weight", torch.float16), persistent=False)
         self.register_buffer("gate_b", plain(f"{p}.ffn.gate.bias", F32), persistent=False)
@@ -865,11 +905,42 @@ class DeepSeekV41TailLayer(nn.Module):
         top = order[:, :kk].sort(dim=-1).values
         return torch.where(top < vis, top, -1)
 
+    def compute_compressed_kv(
+        self,
+        h: torch.Tensor,
+        pre: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute differentiable ratio-1 compressed KV & detached FP8/FP4 index keys (e.g. Layer 20)."""
+        if not self.load_compressor:
+            raise RuntimeError(f"Layer {self.layer_idx} does not own a loaded live compressor")
+        c = self.cfg
+        x = rms_norm(hc_pre(h, pre), self.attn_norm, c.eps)
+        cw = x.to(BF16) @ self.comp_wkv
+        lat = rms_norm(cw, self.comp_norm, c.eps)
+        lat_rot = apply_rope_tail(lat, cos, sin, c.rope_dim, inverse=False)
+        if self.kv_format == "fp8_bf16":
+            comp_nope = fp8_qd_ste(lat_rot[..., :-c.rope_dim], 64)
+            comp_kv = torch.cat((comp_nope, lat_rot[..., -c.rope_dim:]), dim=-1)
+        else:
+            comp_q = fp4_qd_nograd(lat_rot, block=16, e4m3_scale=True)
+            comp_kv = lat_rot + (comp_q - lat_rot).detach()
+        with torch.no_grad():
+            kp = lat.detach().to(BF16) @ self.ix_wk
+            kn = rms_norm(kp, self.ix_knorm, c.eps)
+            kn = apply_rope_tail(kn, cos, sin, c.rope_dim, inverse=False)
+            if self.kv_format == "fp8_bf16":
+                idx_k = fp8_qd_nograd(kn, c.index_head_dim)
+            else:
+                idx_k = fp4_qd_nograd(kn, block=32, e4m3_scale=False)
+        return comp_kv, idx_k
+
     def _attention(
         self,
         x: torch.Tensor,
         comp_kv_20: torch.Tensor,
-        idx_k_20: torch.Tensor,
+        idx_k_20: torch.Tensor | None,
         cos: torch.Tensor,
         sin: torch.Tensor,
         pos: torch.Tensor,
@@ -895,6 +966,8 @@ class DeepSeekV41TailLayer(nn.Module):
         widx = torch.where(wpos <= pos[:, None], wpos, -1)
 
         if self.is_index_source:
+            if idx_k_20 is None:
+                raise RuntimeError(f"Layer {self.layer_idx} is an index_source and requires idx_k")
             cidx = self._compute_indexer_topk(x, qr, idx_k_20, cos, sin, pos)
         if cidx is None:
             raise RuntimeError(f"Layer {self.layer_idx} expected cidx from an earlier index_source layer")
@@ -935,7 +1008,7 @@ class DeepSeekV41TailLayer(nn.Module):
         h: torch.Tensor,
         pre: torch.Tensor,
         comp_kv_20: torch.Tensor,
-        idx_k_20: torch.Tensor,
+        idx_k_20: torch.Tensor | None,
         cos: torch.Tensor,
         sin: torch.Tensor,
         pos: torch.Tensor,
@@ -970,7 +1043,7 @@ class DeepSeekV41TailLayer(nn.Module):
         h: torch.Tensor,
         pre: torch.Tensor,
         comp_kv_20: torch.Tensor,
-        idx_k_20: torch.Tensor,
+        idx_k_20: torch.Tensor | None,
         cos: torch.Tensor,
         sin: torch.Tensor,
         pos: torch.Tensor,
@@ -1010,18 +1083,59 @@ class DeepSeekV41Tail(nn.Module):
     ) -> None:
         super().__init__()
         max_kv = max(cfg.kv_sources)
-        if cut_layer not in cfg.index_sources or cut_layer < max_kv:
+        max_engram = max(cfg.engram_layers) if cfg.engram_layers else -1
+        if cut_layer <= 0 or cut_layer >= cfg.layers:
+            raise ValueError(f"cut_layer={cut_layer} out of valid range (0, {cfg.layers})")
+        if cut_layer <= max_engram:
             raise ValueError(
-                f"cut_layer={cut_layer} must be an index_source >= {max_kv} "
-                f"(valid: {[i for i in cfg.index_sources if i >= max_kv]})"
+                f"cut_layer={cut_layer} must be strictly after the last Engram layer ({max_engram})"
             )
-        if cfg.compress_ratios is not None:
-            if len(cfg.compress_ratios) < cfg.layers or any(
-                cfg.compress_ratios[li] != 1 for li in range(cut_layer, cfg.layers)
-            ):
+        if cut_layer >= max_kv:
+            if cut_layer not in cfg.index_sources:
                 raise ValueError(
-                    f"cut_layer={cut_layer} requires compress_ratios[{cut_layer}:{cfg.layers}] == 1"
+                    f"cut_layer={cut_layer} must be an index_source >= {max_kv} "
+                    f"(valid: {[i for i in cfg.index_sources if i >= max_kv]})"
                 )
+            if cfg.compress_ratios is not None:
+                if len(cfg.compress_ratios) < cfg.layers or any(
+                    cfg.compress_ratios[li] != 1 for li in range(cut_layer, cfg.layers)
+                ):
+                    raise ValueError(
+                        f"cut_layer={cut_layer} requires compress_ratios[{cut_layer}:{cfg.layers}] == 1"
+                    )
+            self.expects_prev_reuse = False
+        else:
+            # Post-Engram ratio-2 reuse zone (e.g. cut_layer=15..19 feeding live Layer 20 compressor):
+            # layers [cut_layer, max_kv) must be pure ratio-2 reuse layers backed by an earlier ratio-2
+            # kv_source/index_source (e.g. layer 14), and layers [max_kv, layers) must be ratio-1 with
+            # max_kv also an index_source.
+            if cfg.compress_ratios is None or len(cfg.compress_ratios) < cfg.layers:
+                raise ValueError(
+                    f"cut_layer={cut_layer} < max(kv_sources)={max_kv} requires compress_ratios in config"
+                )
+            if any(cfg.compress_ratios[li] != 2 for li in range(cut_layer, max_kv)):
+                raise ValueError(
+                    f"cut_layer={cut_layer} requires compress_ratios[{cut_layer}:{max_kv}] == 2"
+                )
+            if any(cfg.compress_ratios[li] != 1 for li in range(max_kv, cfg.layers)):
+                raise ValueError(
+                    f"cut_layer={cut_layer} requires compress_ratios[{max_kv}:{cfg.layers}] == 1"
+                )
+            if any(li in cfg.kv_sources or li in cfg.index_sources for li in range(cut_layer, max_kv)):
+                raise ValueError(
+                    f"cut_layer={cut_layer} requires layers [{cut_layer}, {max_kv}) to be reuse-only "
+                    f"(no intermediate kv_source/index_source)"
+                )
+            if max_kv not in cfg.index_sources:
+                raise ValueError(f"cut_layer={cut_layer} requires max(kv_sources)={max_kv} to be an index_source")
+            prev_kvs = [ks for ks in cfg.kv_sources if ks < cut_layer]
+            prev_ixs = [ixs for ixs in cfg.index_sources if ixs < cut_layer]
+            if not prev_kvs or cfg.compress_ratios[max(prev_kvs)] != 2 or not prev_ixs:
+                raise ValueError(
+                    f"cut_layer={cut_layer} requires an earlier ratio-2 kv_source and index_source"
+                )
+            self.expects_prev_reuse = True
+        self.live_kv_source_layer: int | None = max_kv if self.expects_prev_reuse else None
         if int(expert_chunk_size) <= 0:
             raise ValueError(f"expert_chunk_size must be positive, got {expert_chunk_size}")
         unknown_projs = sorted(set(target_projections) - SUPPORTED_PROJECTIONS)
@@ -1101,6 +1215,7 @@ class DeepSeekV41Tail(nn.Module):
                     fp8_wo_a=fp8_wo_a,
                     expert_chunk_size=expert_chunk_size,
                     kv_format=kv_format,
+                    load_compressor=(self.live_kv_source_layer == li),
                     ep_group=self.ep_group,
                     ep_rank=self.ep_rank,
                     ep_size=self.ep_size,
@@ -1177,17 +1292,21 @@ class DeepSeekV41Tail(nn.Module):
         dev = torch.device(device) if device is not None else self.norm_weight.device
         h = torch.empty((0, self.cfg.hc, self.cfg.hidden), dtype=BF16, device=dev)
         pre = torch.empty((0, self.cfg.hc), dtype=F32, device=dev)
-        comp_kv_20 = torch.empty((0, self.cfg.head_dim), dtype=BF16, device=dev)
-        idx_k_20 = torch.empty((0, self.cfg.index_head_dim), dtype=BF16, device=dev)
-        return self.forward(h, pre, comp_kv_20, idx_k_20, all_logits=False)
+        comp_kv = torch.empty((0, self.cfg.head_dim), dtype=BF16, device=dev)
+        if self.expects_prev_reuse:
+            cidx_empty = torch.empty((0, self.cfg.index_topk), dtype=torch.long, device=dev)
+            return self.forward(h, pre, comp_kv, None, cidx_init=cidx_empty, all_logits=False)
+        idx_k = torch.empty((0, self.cfg.index_head_dim), dtype=BF16, device=dev)
+        return self.forward(h, pre, comp_kv, idx_k, all_logits=False)
 
     def forward(
         self,
         h: torch.Tensor,
         pre: torch.Tensor,
         comp_kv_20: torch.Tensor,
-        idx_k_20: torch.Tensor,
+        idx_k_20: torch.Tensor | None = None,
         *,
+        cidx_init: torch.Tensor | None = None,
         all_logits: bool = True,
         logit_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
@@ -1196,8 +1315,13 @@ class DeepSeekV41Tail(nn.Module):
         Args:
             h: ``bf16 [T, 4, 5120]`` hyper-connection streams entering ``cut_layer``.
             pre: ``fp32 [T, 4]`` pre-mix weights carried from ``cut_layer - 1``.
-            comp_kv_20: ``bf16 [T, 512]`` compressed KV latents from layer 20.
-            idx_k_20: ``bf16 [T, 128]`` index keys from layer 20.
+            comp_kv_20: For ``cut_layer >= 20`` (CATBIN01/02), ``bf16 [T, 512]`` compressed KV latents
+                from layer 20. For ``cut_layer < 20`` (CATBIN03, e.g. ``cut_layer=15``), ``bf16 [T//2, 512]``
+                ratio-2 compressed KV latents from layer 14; layer 20's ``comp_kv_20`` and ``idx_k_20`` are
+                recomputed live and differentiably inside the tail.
+            idx_k_20: ``bf16 [T, 128]`` index keys from layer 20 (required for ``cut_layer >= 20``;
+                ``None`` for ``cut_layer < 20``).
+            cidx_init: ``int64 [T, K]`` sanitized layer-14 selection indices (required for ``cut_layer < 20``).
             all_logits: If False (and ``logit_indices`` is None), compute head only on last token.
             logit_indices: Optional 1D int64 positions for which to compute logits (saves LM-head
                 memory/compute during preference training by only projecting response positions!).
@@ -1222,19 +1346,60 @@ class DeepSeekV41Tail(nn.Module):
         cos = self.rope_cos[:t]
         sin = self.rope_sin[:t]
 
-        cidx: torch.Tensor | None = None
+        if self.expects_prev_reuse:
+            if cidx_init is None:
+                raise ValueError(f"cut_layer={self.cut_layer} requires cidx_init (CATBIN03 boundary)")
+            if tuple(comp_kv_20.shape) != (t // 2, self.cfg.head_dim):
+                raise ValueError(
+                    f"cut_layer={self.cut_layer} expects comp_kv_prev shape {(t // 2, self.cfg.head_dim)}, "
+                    f"got {tuple(comp_kv_20.shape)}"
+                )
+            if cidx_init.ndim != 2 or cidx_init.shape[0] != t or cidx_init.shape[1] > self.cfg.index_topk:
+                raise ValueError(
+                    f"cut_layer={self.cut_layer} expects cidx_init shape ({t}, <={self.cfg.index_topk}), "
+                    f"got {tuple(cidx_init.shape)}"
+                )
+            cur_comp_kv = comp_kv_20
+            cur_idx_k: torch.Tensor | None = None
+            cidx: torch.Tensor | None = cidx_init.to(device=h.device, dtype=torch.long)
+        else:
+            if idx_k_20 is None:
+                raise ValueError(f"cut_layer={self.cut_layer} requires idx_k_20")
+            cur_comp_kv = comp_kv_20
+            cur_idx_k = idx_k_20
+            cidx = None
+
         for layer in self.layers:
+            if layer.load_compressor:
+                # Recompute Layer 20's compressed KV differentiably from cur_h/cur_pre so gradients
+                # from ALL layers 20..39 backprop cleanly through comp_kv_20 into layers cut_layer..19.
+                cur_comp_kv, cur_idx_k = layer.compute_compressed_kv(cur_h, cur_pre, cos, sin)
             if self.grad_checkpointing and torch.is_grad_enabled():
                 # Checkpoint ONLY the attention sub-block; Exl3RoutedExperts already checkpoints
                 # each routed-expert chunk individually, avoiding 3x nested MoE recomputation!
-                if cidx is None:
+                if cur_idx_k is None:
+                    assert cidx is not None
+                    dummy_ik = torch.empty((0, self.cfg.index_head_dim), dtype=BF16, device=h.device)
+                    cur_h, a_pre, cidx = grad_checkpoint(
+                        lambda hh, pp, ck, _ik, cs, sn, ps, ci, ly=layer: ly._attn_step(hh, pp, ck, None, cs, sn, ps, ci),
+                        cur_h,
+                        cur_pre,
+                        cur_comp_kv,
+                        dummy_ik,
+                        cos,
+                        sin,
+                        pos,
+                        cidx,
+                        use_reentrant=False,
+                    )
+                elif cidx is None:
                     dummy_cidx = torch.empty((t, 0), dtype=torch.long, device=h.device)
                     cur_h, a_pre, cidx = grad_checkpoint(
                         lambda hh, pp, ck, ik, cs, sn, ps, _d, ly=layer: ly._attn_step(hh, pp, ck, ik, cs, sn, ps, None),
                         cur_h,
                         cur_pre,
-                        comp_kv_20,
-                        idx_k_20,
+                        cur_comp_kv,
+                        cur_idx_k,
                         cos,
                         sin,
                         pos,
@@ -1246,8 +1411,8 @@ class DeepSeekV41Tail(nn.Module):
                         layer._attn_step,
                         cur_h,
                         cur_pre,
-                        comp_kv_20,
-                        idx_k_20,
+                        cur_comp_kv,
+                        cur_idx_k,
                         cos,
                         sin,
                         pos,
@@ -1256,7 +1421,7 @@ class DeepSeekV41Tail(nn.Module):
                     )
                 cur_h, cur_pre = layer._ffn_step(cur_h, a_pre)
             else:
-                cur_h, cur_pre, cidx = layer(cur_h, cur_pre, comp_kv_20, idx_k_20, cos, sin, pos, cidx)
+                cur_h, cur_pre, cidx = layer(cur_h, cur_pre, cur_comp_kv, cur_idx_k, cos, sin, pos, cidx)
 
         if logit_indices is not None:
             cur_h = cur_h.index_select(0, logit_indices)

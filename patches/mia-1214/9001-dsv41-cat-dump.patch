@@ -1,19 +1,19 @@
-From 86214ebb92d634a5bafff02576e60eb8e31da4b4 Mon Sep 17 00:00:00 2001
+From 5e1721546971eab9362fadb258158781a69c5b90 Mon Sep 17 00:00:00 2001
 From: Soumyarup Sarkar <soumyarupsarkar@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 22:13:57 -0800
 Subject: [PATCH] dsv41: add tf-dsv41 cat-dump CATBIN02 boundary dumper (9001)
 
 ---
- zig/src/families/deepseek_v41/block.zig       |   2 +
- .../families/deepseek_v41/block_prefill.zig   |  35 +
- .../families/deepseek_v41/cat_dump_cli.zig    | 663 ++++++++++++++++++
- zig/src/families/deepseek_v41/cuda_model.zig  |  33 +-
- zig/src/families/deepseek_v41/cuda_test.zig   |   1 +
- zig/src/families/deepseek_v41/forward.zig     |   7 +
- .../deepseek_v41/forward_prefill_glue.zig     |   4 +
- .../deepseek_v41/serve_knobs_apply.zig        |  19 +-
- zig/src/families/deepseek_v41/tool_main.zig   |   6 +
- 9 files changed, 758 insertions(+), 12 deletions(-)
+ zig/src/families/deepseek_v41/block.zig       |    2 +
+ .../families/deepseek_v41/block_prefill.zig   |   35 +
+ .../families/deepseek_v41/cat_dump_cli.zig    | 1002 +++++++++++++++++
+ zig/src/families/deepseek_v41/cuda_model.zig  |   33 +-
+ zig/src/families/deepseek_v41/cuda_test.zig   |    1 +
+ zig/src/families/deepseek_v41/forward.zig     |    7 +
+ .../deepseek_v41/forward_prefill_glue.zig     |    4 +
+ .../deepseek_v41/serve_knobs_apply.zig        |   19 +-
+ zig/src/families/deepseek_v41/tool_main.zig   |    6 +
+ 9 files changed, 1097 insertions(+), 12 deletions(-)
  create mode 100644 zig/src/families/deepseek_v41/cat_dump_cli.zig
 
 diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
@@ -92,25 +92,35 @@ index e4c1cbd5..db87abbc 100644
                  try s.postOnly(y);
 diff --git a/zig/src/families/deepseek_v41/cat_dump_cli.zig b/zig/src/families/deepseek_v41/cat_dump_cli.zig
 new file mode 100644
-index 00000000..214cf9d5
+index 00000000..dbea6175
 --- /dev/null
 +++ b/zig/src/families/deepseek_v41/cat_dump_cli.zig
-@@ -0,0 +1,663 @@
+@@ -0,0 +1,1002 @@
 +//! `tf-dsv41 cat-dump PACK ASSETS --cut-layer L --manifest FILE [--out-dir DIR]`
 +//!
 +//! Cached-Activation Tail (CAT) trunk activation & probe-logit dumper for DeepSeek-V4.1-Flash (TP1/2/4).
 +//! All ranks execute each manifest sequence (1..2048 tokens, full prefill, start=0) in lockstep through
 +//! layers 0..L-1 (applying Engram on layers 1 & 14 and populating layer 20's compressed fp8_bf16 KV
 +//! & FP8 index keys), emit an out-of-place post-MoE boundary snapshot into `w.cat.h`, and on rank 0 write:
-+//!   - `{out_dir}/{id}.catbin` (when `dump_boundary` is true, format `CATBIN02`):
-+//!       32-byte header: magic "CATBIN02" + 6x u32 (cut_layer, seq_len, hc, hidden, head_dim, index_dim)
-+//!       followed by contiguous little-endian payloads:
-+//!         1. ids            i32  [T]
-+//!         2. h              bf16 [T, hc, hidden]
-+//!         3. pre            f32  [T, hc]
-+//!         4. comp_v_20      u8   [T, 576]   (448 e4m3 NoPE + 64 bf16 RoPE per row)
-+//!         5. comp_s_20      u8   [T, 8]     (7 UE8M0 tile scales + 1 zero pad per row)
-+//!         6. idx_k_fp8_20   u8   [T, 132]   (128 e4m3 + 1 fp32 scale per row)
++//!   - `{out_dir}/{id}.catbin` (when `dump_boundary` is true):
++//!       * Format `CATBIN02` for `cut_layer >= max(kv_sources)` (e.g. 20, 24, 28, 32, 36):
++//!           32-byte header: magic "CATBIN02" + 6x u32 (cut_layer, seq_len, hc, hidden, head_dim, index_dim)
++//!           followed by contiguous little-endian payloads:
++//!             1. ids            i32  [T]
++//!             2. h              bf16 [T, hc, hidden]
++//!             3. pre            f32  [T, hc]
++//!             4. comp_v_20      u8   [T, 576]   (448 e4m3 NoPE + 64 bf16 RoPE per row)
++//!             5. comp_s_20      u8   [T, 8]     (7 UE8M0 tile scales + 1 zero pad per row)
++//!             6. idx_k_fp8_20   u8   [T, 132]   (128 e4m3 + 1 fp32 scale per row)
++//!       * Format `CATBIN03` for post-Engram ratio-2 reuse cut layers (e.g. 15..19 feeding live Layer 20):
++//!           32-byte header: magic "CATBIN03" + 6x u32 (cut_layer, seq_len, hc, hidden, head_dim, index_topk)
++//!           followed by contiguous little-endian payloads (`n_comp = T / 2`):
++//!             1. ids            i32  [T]
++//!             2. h              bf16 [T, hc, hidden]
++//!             3. pre            f32  [T, hc]
++//!             4. comp_v_prev    u8   [n_comp, 576]
++//!             5. comp_s_prev    u8   [n_comp, 8]
++//!             6. cidx_prev      i32  [T, index_topk] (sanitized: visible indices in [0, (r+1)/2), else -1)
 +//!   - `{out_dir}/{id}.logits.f32` (when `dump_logits` is true):
 +//!       continues layers L..39 + head (honoring `TF_DS_LORA_OVERLAY` when set for post-training parity)
 +//!       and writes full-vocab last-token fp32 logits `[vocab]` on rank 0.
@@ -179,6 +189,103 @@ index 00000000..214cf9d5
 +    return 32 + ids_bytes + h_bytes + pre_bytes + seq_len * (rw[0] + rw[1] + rw[2]);
 +}
 +
++pub fn catbin03TotalBytes(
++    seq_len: usize,
++    hc: usize,
++    hidden: usize,
++    head_dim: usize,
++    index_topk: usize,
++) !usize {
++    if (index_topk == 0) return error.BadKvGeometry;
++    const rw = try catbin02RowWidths(head_dim, 128);
++    const ids_bytes = seq_len * 4;
++    const h_bytes = seq_len * hc * hidden * 2;
++    const pre_bytes = seq_len * hc * 4;
++    const n_comp = seq_len / 2;
++    const cidx_bytes = seq_len * index_topk * 4;
++    return 32 + ids_bytes + h_bytes + pre_bytes + n_comp * (rw[0] + rw[1]) + cidx_bytes;
++}
++
++pub const CutPlan = struct {
++    kv_src: u32,
++    idx_src: u32,
++    ratio: u32,
++    is_catbin03: bool,
++    trunk_end: u32,
++};
++
++pub fn planCutLayer(c: *const config.Config, cut_layer: u32) !CutPlan {
++    if (cut_layer == 0 or cut_layer >= c.layers) return error.BadCutLayer;
++    for (c.engram_layers.items()) |el| {
++        if (el >= cut_layer) return error.BadCutLayer;
++    }
++    var max_ks: u32 = 0;
++    for (c.kv_sources.items()) |ks| {
++        if (ks > max_ks) max_ks = ks;
++    }
++    if (max_ks == 0 or c.compressRatio(max_ks) != 1) return error.BadCutLayer;
++    if (cut_layer >= max_ks) {
++        if (!c.index_sources.contains(cut_layer)) return error.CutLayerNotIndexSource;
++        var li: u32 = cut_layer;
++        while (li < c.layers) : (li += 1) {
++            if (c.compressRatio(li) != 1) return error.BadCutLayer;
++        }
++        return .{
++            .kv_src = max_ks,
++            .idx_src = cut_layer,
++            .ratio = 1,
++            .is_catbin03 = false,
++            .trunk_end = if (cut_layer == max_ks) cut_layer + 1 else cut_layer,
++        };
++    }
++    if (!c.index_sources.contains(max_ks)) return error.BadCutLayer;
++    var li: u32 = cut_layer;
++    while (li < max_ks) : (li += 1) {
++        if (c.compressRatio(li) != 2 or c.isKvSource(li) or c.isIndexSource(li)) return error.BadCutLayer;
++    }
++    li = max_ks;
++    while (li < c.layers) : (li += 1) {
++        if (c.compressRatio(li) != 1) return error.BadCutLayer;
++    }
++    const kv_src = c.kvSource(cut_layer) orelse return error.BadCutLayer;
++    const idx_src = c.indexSource(cut_layer) orelse return error.BadCutLayer;
++    if (kv_src >= cut_layer or idx_src >= cut_layer or c.compressRatio(kv_src) != 2) return error.BadCutLayer;
++    return .{
++        .kv_src = kv_src,
++        .idx_src = idx_src,
++        .ratio = 2,
++        .is_catbin03 = true,
++        .trunk_end = cut_layer,
++    };
++}
++
++/// Mask `w.sel{idx_src}` rows beyond `w.cnt{idx_src}[r]` to `-1` and validate visible index bounds.
++pub fn sanitizeSelectionRows(
++    sel_bytes: []u8,
++    cnt_host: []const i32,
++    seq_len: usize,
++    topk: usize,
++    ratio: usize,
++) !void {
++    if (ratio == 0 or topk == 0) return error.BadKvGeometry;
++    if (sel_bytes.len != seq_len * topk * 4 or cnt_host.len < seq_len) return error.BadKvGeometry;
++    for (0..seq_len) |r| {
++        const max_vis = (r + 1) / ratio;
++        const cnt_i = cnt_host[r];
++        if (cnt_i < 0) return error.BadSelectionCount;
++        const cnt: usize = @intCast(cnt_i);
++        if (cnt > topk or cnt > max_vis) return error.BadSelectionCount;
++        const row_off = r * topk * 4;
++        for (0..cnt) |j| {
++            const val = std.mem.readInt(i32, sel_bytes[row_off + j * 4 ..][0..4], .little);
++            if (val < 0 or @as(usize, @intCast(val)) >= max_vis) return error.BadSelectionIndex;
++        }
++        for (cnt..topk) |j| {
++            std.mem.writeInt(i32, sel_bytes[row_off + j * 4 ..][0..4], -1, .little);
++        }
++    }
++}
++
 +fn elapsedSec(io: std.Io, start_ns: i96) f64 {
 +    const dt = std.Io.Clock.awake.now(io).toNanoseconds() - start_ns;
 +    return @as(f64, @floatFromInt(dt)) / 1e9;
@@ -189,6 +296,9 @@ index 00000000..214cf9d5
 +    io: std.Io,
 +    out_dir: []const u8,
 +    kv_src: u32,
++    idx_src: u32,
++    ratio: u32,
++    is_catbin03: bool,
 +    cut_layer: u32,
 +    id: []const u8 = "",
 +    ids: []const i32 = &.{},
@@ -196,6 +306,7 @@ index 00000000..214cf9d5
 +    scratch: *std.ArrayList(u8),
 +    page_stage: []u8,
 +    pt_host: []i32,
++    cnt_host: []i32,
 +};
 +
 +fn writeFileAtomic(io: std.Io, path: []const u8, data: []const u8) !void {
@@ -233,19 +344,22 @@ index 00000000..214cf9d5
 +    const ids_bytes = t * 4;
 +    const h_bytes = t * @as(usize, c.hc_mult) * @as(usize, c.hidden) * 2;
 +    const pre_bytes = t * @as(usize, c.hc_mult) * 4;
-+    const total = try catbin02TotalBytes(t, c.hc_mult, c.hidden, c.head_dim, c.index_dim);
++    const total = if (ctx.is_catbin03)
++        try catbin03TotalBytes(t, c.hc_mult, c.hidden, c.head_dim, c.index_topk)
++    else
++        try catbin02TotalBytes(t, c.hc_mult, c.hidden, c.head_dim, c.index_dim);
 +
 +    try ctx.scratch.resize(ctx.gpa, total);
 +    const buf = ctx.scratch.items;
 +
-+    // 32-byte CATBIN02 header
-+    @memcpy(buf[0..8], "CATBIN02");
++    // 32-byte CATBIN02 or CATBIN03 header
++    @memcpy(buf[0..8], if (ctx.is_catbin03) "CATBIN03" else "CATBIN02");
 +    std.mem.writeInt(u32, buf[8..12], cut_layer, .little);
 +    std.mem.writeInt(u32, buf[12..16], @intCast(t), .little);
 +    std.mem.writeInt(u32, buf[16..20], c.hc_mult, .little);
 +    std.mem.writeInt(u32, buf[20..24], c.hidden, .little);
 +    std.mem.writeInt(u32, buf[24..28], c.head_dim, .little);
-+    std.mem.writeInt(u32, buf[28..32], c.index_dim, .little);
++    std.mem.writeInt(u32, buf[28..32], if (ctx.is_catbin03) c.index_topk else c.index_dim, .little);
 +
 +    var off: usize = 32;
 +    @memcpy(buf[off..][0..ids_bytes], std.mem.sliceAsBytes(ctx.ids));
@@ -261,57 +375,120 @@ index 00000000..214cf9d5
 +    try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(buf[off..].ptr, pre_ptr, pre_bytes, stream), "cuMemcpyDtoHAsync(pre)");
 +    off += pre_bytes;
 +
-+    const comp_v_off = off;
-+    const comp_s_off = comp_v_off + t * v_b;
-+    const ik_off = comp_s_off + t * s_b;
-+    std.debug.assert(ik_off + t * ik_b == total);
-+
 +    var nb: [64]u8 = undefined;
-+    if (f.kv) |kx| {
-+        if (kx.layout.opts.split) return error.SplitKvUnsupported;
-+        const page_rows: usize = @intCast(block.Pool.page);
-+        const row_bytes: usize = @intCast(block.Pool.row_bytes);
-+        if (v_b + s_b != row_bytes or ik_b != @as(usize, @intCast(block.Pool.ik_bytes))) return error.BadKvGeometry;
-+        const n_pages = (t + page_rows - 1) / page_rows;
-+        if (n_pages > ctx.pt_host.len) return error.PageTableTooSmall;
-+        const pt_ptr = r.addressOf("s.kv.pt") orelse return error.MissingKvPageTable;
-+        const comp_ptr = r.addressOf(try std.fmt.bufPrint(&nb, "s.kv.comp.L{d}", .{ctx.kv_src})) orelse return error.MissingKvComp;
-+        const ik_ptr = r.addressOf(try std.fmt.bufPrint(&nb, "s.kv.ik.L{d}", .{ctx.kv_src})) orelse return error.MissingKvIndexKeys;
++    if (ctx.is_catbin03) {
++        const ratio: usize = ctx.ratio;
++        const n_comp = t / ratio;
++        const topk: usize = c.index_topk;
++        const comp_v_off = off;
++        const comp_s_off = comp_v_off + n_comp * v_b;
++        const cidx_off = comp_s_off + n_comp * s_b;
++        const cidx_bytes = t * topk * 4;
++        std.debug.assert(cidx_off + cidx_bytes == total);
++        if (t > ctx.cnt_host.len) return error.SelectionCountBufferTooSmall;
 +
-+        try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(ctx.pt_host.ptr, pt_ptr, n_pages * 4, stream), "cuMemcpyDtoHAsync(kv.pt)");
-+        try r.stream.synchronize();
++        const sel_ptr = r.addressOf(try std.fmt.bufPrint(&nb, "w.sel{d}", .{ctx.idx_src})) orelse return error.MissingSelectionBuffer;
++        const cnt_ptr = r.addressOf(try std.fmt.bufPrint(&nb, "w.cnt{d}", .{ctx.idx_src})) orelse return error.MissingSelectionCountBuffer;
++        try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(buf[cidx_off..].ptr, sel_ptr, cidx_bytes, stream), "cuMemcpyDtoHAsync(sel)");
++        try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(ctx.cnt_host.ptr, cnt_ptr, t * 4, stream), "cuMemcpyDtoHAsync(cnt)");
 +
-+        const pool_opt = f.opts.pool orelse return error.MissingKvPool;
-+        const max_phys_i64 = @min(pool_opt.comp_pages, pool_opt.ik_pages);
-+        if (max_phys_i64 <= 0) return error.BadKvGeometry;
-+        const max_phys_pages: usize = @intCast(max_phys_i64);
-+        for (0..n_pages) |p| {
-+            const phys_i = ctx.pt_host[p];
-+            if (phys_i < 0) return error.UnmappedKvPage;
-+            const phys: usize = @intCast(phys_i);
-+            if (phys >= max_phys_pages) return error.KvPageOutOfBounds;
-+            const row_start = p * page_rows;
-+            const rows_in_page = @min(page_rows, t - row_start);
-+            const src_comp = comp_ptr + @as(u64, phys * page_rows) * row_bytes;
-+            const src_ik = ik_ptr + @as(u64, phys * page_rows) * ik_b;
-+            try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(ctx.page_stage.ptr, src_comp, rows_in_page * row_bytes, stream), "cuMemcpyDtoHAsync(kv.comp)");
-+            try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(buf[ik_off + row_start * ik_b ..].ptr, src_ik, rows_in_page * ik_b, stream), "cuMemcpyDtoHAsync(kv.ik)");
-+            try r.stream.synchronize();
-+            for (0..rows_in_page) |j| {
-+                const row_idx = row_start + j;
-+                const rec = ctx.page_stage[j * row_bytes ..][0..row_bytes];
-+                @memcpy(buf[comp_v_off + row_idx * v_b ..][0..v_b], rec[0..v_b]);
-+                @memcpy(buf[comp_s_off + row_idx * s_b ..][0..s_b], rec[v_b .. v_b + s_b]);
++        if (n_comp > 0) {
++            if (f.kv) |kx| {
++                if (kx.layout.opts.split) return error.SplitKvUnsupported;
++                const page_rows: usize = @divExact(@as(usize, @intCast(block.Pool.page)), ratio);
++                const row_bytes: usize = @intCast(block.Pool.row_bytes);
++                if (v_b + s_b != row_bytes) return error.BadKvGeometry;
++                const n_pages = (n_comp + page_rows - 1) / page_rows;
++                if (n_pages > ctx.pt_host.len) return error.PageTableTooSmall;
++                const pt_ptr = r.addressOf("s.kv.pt") orelse return error.MissingKvPageTable;
++                const comp_ptr = r.addressOf(try std.fmt.bufPrint(&nb, "s.kv.comp.L{d}", .{ctx.kv_src})) orelse return error.MissingKvComp;
++
++                try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(ctx.pt_host.ptr, pt_ptr, n_pages * 4, stream), "cuMemcpyDtoHAsync(kv.pt)");
++                try r.stream.synchronize();
++
++                const pool_opt = f.opts.pool orelse return error.MissingKvPool;
++                if (pool_opt.comp_pages <= 0) return error.BadKvGeometry;
++                const max_phys_pages: usize = @intCast(pool_opt.comp_pages);
++                for (0..n_pages) |p| {
++                    const phys_i = ctx.pt_host[p];
++                    if (phys_i < 0) return error.UnmappedKvPage;
++                    const phys: usize = @intCast(phys_i);
++                    if (phys >= max_phys_pages) return error.KvPageOutOfBounds;
++                    const row_start = p * page_rows;
++                    const rows_in_page = @min(page_rows, n_comp - row_start);
++                    const src_comp = comp_ptr + @as(u64, phys * page_rows) * row_bytes;
++                    try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(ctx.page_stage.ptr, src_comp, rows_in_page * row_bytes, stream), "cuMemcpyDtoHAsync(kv.comp)");
++                    try r.stream.synchronize();
++                    for (0..rows_in_page) |j| {
++                        const row_idx = row_start + j;
++                        const rec = ctx.page_stage[j * row_bytes ..][0..row_bytes];
++                        @memcpy(buf[comp_v_off + row_idx * v_b ..][0..v_b], rec[0..v_b]);
++                        @memcpy(buf[comp_s_off + row_idx * s_b ..][0..s_b], rec[v_b .. v_b + s_b]);
++                    }
++                }
++            } else {
++                const cv_ptr = r.addressOf(try std.fmt.bufPrint(&nb, "s.L{d}.comp.v", .{ctx.kv_src})) orelse return error.MissingKvComp;
++                const cs_ptr = r.addressOf(try std.fmt.bufPrint(&nb, "s.L{d}.comp.s", .{ctx.kv_src})) orelse return error.MissingKvComp;
++                try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(buf[comp_v_off..].ptr, cv_ptr, n_comp * v_b, stream), "cuMemcpyDtoHAsync(comp.v)");
++                try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(buf[comp_s_off..].ptr, cs_ptr, n_comp * s_b, stream), "cuMemcpyDtoHAsync(comp.s)");
++                try r.stream.synchronize();
 +            }
++        } else {
++            try r.stream.synchronize();
 +        }
++        try sanitizeSelectionRows(buf[cidx_off..][0..cidx_bytes], ctx.cnt_host[0..t], t, topk, ratio);
 +    } else {
-+        const cv_ptr = r.addressOf(try std.fmt.bufPrint(&nb, "s.L{d}.comp.v", .{ctx.kv_src})) orelse return error.MissingKvComp;
-+        const cs_ptr = r.addressOf(try std.fmt.bufPrint(&nb, "s.L{d}.comp.s", .{ctx.kv_src})) orelse return error.MissingKvComp;
-+        const ik_ptr = r.addressOf(try std.fmt.bufPrint(&nb, "s.L{d}.ik", .{ctx.kv_src})) orelse return error.MissingKvIndexKeys;
-+        try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(buf[comp_v_off..].ptr, cv_ptr, t * v_b, stream), "cuMemcpyDtoHAsync(comp.v)");
-+        try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(buf[comp_s_off..].ptr, cs_ptr, t * s_b, stream), "cuMemcpyDtoHAsync(comp.s)");
-+        try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(buf[ik_off..].ptr, ik_ptr, t * ik_b, stream), "cuMemcpyDtoHAsync(ik)");
-+        try r.stream.synchronize();
++        const comp_v_off = off;
++        const comp_s_off = comp_v_off + t * v_b;
++        const ik_off = comp_s_off + t * s_b;
++        std.debug.assert(ik_off + t * ik_b == total);
++
++        if (f.kv) |kx| {
++            if (kx.layout.opts.split) return error.SplitKvUnsupported;
++            const page_rows: usize = @intCast(block.Pool.page);
++            const row_bytes: usize = @intCast(block.Pool.row_bytes);
++            if (v_b + s_b != row_bytes or ik_b != @as(usize, @intCast(block.Pool.ik_bytes))) return error.BadKvGeometry;
++            const n_pages = (t + page_rows - 1) / page_rows;
++            if (n_pages > ctx.pt_host.len) return error.PageTableTooSmall;
++            const pt_ptr = r.addressOf("s.kv.pt") orelse return error.MissingKvPageTable;
++            const comp_ptr = r.addressOf(try std.fmt.bufPrint(&nb, "s.kv.comp.L{d}", .{ctx.kv_src})) orelse return error.MissingKvComp;
++            const ik_ptr = r.addressOf(try std.fmt.bufPrint(&nb, "s.kv.ik.L{d}", .{ctx.kv_src})) orelse return error.MissingKvIndexKeys;
++
++            try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(ctx.pt_host.ptr, pt_ptr, n_pages * 4, stream), "cuMemcpyDtoHAsync(kv.pt)");
++            try r.stream.synchronize();
++
++            const pool_opt = f.opts.pool orelse return error.MissingKvPool;
++            const max_phys_i64 = @min(pool_opt.comp_pages, pool_opt.ik_pages);
++            if (max_phys_i64 <= 0) return error.BadKvGeometry;
++            const max_phys_pages: usize = @intCast(max_phys_i64);
++            for (0..n_pages) |p| {
++                const phys_i = ctx.pt_host[p];
++                if (phys_i < 0) return error.UnmappedKvPage;
++                const phys: usize = @intCast(phys_i);
++                if (phys >= max_phys_pages) return error.KvPageOutOfBounds;
++                const row_start = p * page_rows;
++                const rows_in_page = @min(page_rows, t - row_start);
++                const src_comp = comp_ptr + @as(u64, phys * page_rows) * row_bytes;
++                const src_ik = ik_ptr + @as(u64, phys * page_rows) * ik_b;
++                try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(ctx.page_stage.ptr, src_comp, rows_in_page * row_bytes, stream), "cuMemcpyDtoHAsync(kv.comp)");
++                try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(buf[ik_off + row_start * ik_b ..].ptr, src_ik, rows_in_page * ik_b, stream), "cuMemcpyDtoHAsync(kv.ik)");
++                try r.stream.synchronize();
++                for (0..rows_in_page) |j| {
++                    const row_idx = row_start + j;
++                    const rec = ctx.page_stage[j * row_bytes ..][0..row_bytes];
++                    @memcpy(buf[comp_v_off + row_idx * v_b ..][0..v_b], rec[0..v_b]);
++                    @memcpy(buf[comp_s_off + row_idx * s_b ..][0..s_b], rec[v_b .. v_b + s_b]);
++                }
++            }
++        } else {
++            const cv_ptr = r.addressOf(try std.fmt.bufPrint(&nb, "s.L{d}.comp.v", .{ctx.kv_src})) orelse return error.MissingKvComp;
++            const cs_ptr = r.addressOf(try std.fmt.bufPrint(&nb, "s.L{d}.comp.s", .{ctx.kv_src})) orelse return error.MissingKvComp;
++            const ik_ptr = r.addressOf(try std.fmt.bufPrint(&nb, "s.L{d}.ik", .{ctx.kv_src})) orelse return error.MissingKvIndexKeys;
++            try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(buf[comp_v_off..].ptr, cv_ptr, t * v_b, stream), "cuMemcpyDtoHAsync(comp.v)");
++            try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(buf[comp_s_off..].ptr, cs_ptr, t * s_b, stream), "cuMemcpyDtoHAsync(comp.s)");
++            try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(buf[ik_off..].ptr, ik_ptr, t * ik_b, stream), "cuMemcpyDtoHAsync(ik)");
++            try r.stream.synchronize();
++        }
 +    }
 +
 +    var pbuf: [512]u8 = undefined;
@@ -405,16 +582,7 @@ index 00000000..214cf9d5
 +    if (rank == 0 and out_dir == null) return error.MissingOutDir;
 +
 +    const c = &m.cfg;
-+    if (cut_layer == 0 or cut_layer >= c.layers) return error.BadCutLayer;
-+    if (!c.index_sources.contains(cut_layer)) return error.CutLayerNotIndexSource;
-+    const kv_src: u32 = blk: {
-+        var max_ks: u32 = 0;
-+        for (c.kv_sources.items()) |ks| {
-+            if (ks > max_ks) max_ks = ks;
-+        }
-+        if (max_ks == 0 or cut_layer < max_ks or c.compressRatio(max_ks) != 1) return error.BadCutLayer;
-+        break :blk max_ks;
-+    };
++    const plan = try planCutLayer(c, cut_layer);
 +    for (specs.items) |spec| {
 +        for (spec.ids) |tok| {
 +            if (tok < 0 or @as(u32, @intCast(tok)) >= c.vocab) return error.BadTokenId;
@@ -453,24 +621,33 @@ index 00000000..214cf9d5
 +    var out = std.Io.File.stdout().writer(io, &out_buf);
 +    const w = &out.interface;
 +    const lora_pairs: u64 = if (m.f.opts.lora) |sp| sp.pair_count else 0;
-+    try w.print("{{\"rank\": {d}, \"loaded_s\": {d:.1}, \"cut_layer\": {d}, \"kv_src\": {d}, \"seqs\": {d}, \"lora_overlay_pairs\": {d}, \"paged_kv\": {}}}\n", .{
-+        rank, elapsedSec(io, t0), cut_layer, kv_src, specs.items.len, lora_pairs, m.f.kv != null,
++    try w.print("{{\"rank\": {d}, \"loaded_s\": {d:.1}, \"cut_layer\": {d}, \"kv_src\": {d}, \"idx_src\": {d}, \"format\": \"{s}\", \"seqs\": {d}, \"lora_overlay_pairs\": {d}, \"paged_kv\": {}}}\n", .{
++        rank,
++        elapsedSec(io, t0),
++        cut_layer,
++        plan.kv_src,
++        plan.idx_src,
++        if (plan.is_catbin03) "CATBIN03" else "CATBIN02",
++        specs.items.len,
++        lora_pairs,
++        m.f.kv != null,
 +    });
 +    try w.flush();
 +
-+    // Reusable layer lists (trunk 0..cut_layer-1, or 0..cut_layer when cut_layer == kv_src so its
-+    // frozen compressor runs before `glue.cat_boundary`, and full 0..layers-1 for probe logits).
++    // Reusable layer lists (trunk 0..plan.trunk_end-1 and full 0..layers-1 for probe logits).
 +    const all_layers = try a.alloc(u32, c.layers);
 +    for (all_layers, 0..) |*l, i| l.* = @intCast(i);
-+    const trunk_layers = all_layers[0..if (cut_layer == kv_src) cut_layer + 1 else cut_layer];
++    const trunk_layers = all_layers[0..plan.trunk_end];
 +
-+    // Reusable staging buffers for CATBIN02 & last-token FP32 logits gather
++    // Reusable staging buffers for CATBIN02/CATBIN03 & last-token FP32 logits gather
 +    var scratch: std.ArrayList(u8) = .empty;
 +    defer scratch.deinit(gpa);
 +    const page_stage = try gpa.alloc(u8, @as(usize, @intCast(block.Pool.page)) * @as(usize, @intCast(block.Pool.row_bytes)));
 +    defer gpa.free(page_stage);
 +    const pt_host = try gpa.alloc(i32, 64);
 +    defer gpa.free(pt_host);
++    const cnt_host = try gpa.alloc(i32, 2048);
++    defer gpa.free(cnt_host);
 +    const u32_ids_buf = try gpa.alloc(u32, 2048);
 +    defer gpa.free(u32_ids_buf);
 +
@@ -489,11 +666,15 @@ index 00000000..214cf9d5
 +        .gpa = gpa,
 +        .io = io,
 +        .out_dir = out_dir orelse "",
-+        .kv_src = kv_src,
++        .kv_src = plan.kv_src,
++        .idx_src = plan.idx_src,
++        .ratio = plan.ratio,
++        .is_catbin03 = plan.is_catbin03,
 +        .cut_layer = cut_layer,
 +        .scratch = &scratch,
 +        .page_stage = page_stage,
 +        .pt_host = pt_host,
++        .cnt_host = cnt_host,
 +    };
 +
 +    const run_t0 = std.Io.Clock.awake.now(io).toNanoseconds();
@@ -757,6 +938,164 @@ index 00000000..214cf9d5
 +        try std.testing.expectEqual(@as(usize, 4), l20_lora_count);
 +        try std.testing.expect(b_idx != null and l20_wqb_idx != null and l20_ffn_idx != null);
 +        try std.testing.expect(l20_wqb_idx.? < b_idx.? and b_idx.? < l20_ffn_idx.?);
++    }
++}
++
++test "planCutLayer, catbin03TotalBytes, and sanitizeSelectionRows cover CATBIN03 cut_layer=15..19" {
++    const c: config.Config = .{};
++    // Valid CATBIN03 post-Engram reuse cut layers (15..19)
++    for ([_]u32{ 15, 16, 17, 18, 19 }) |cl| {
++        const p = try planCutLayer(&c, cl);
++        try std.testing.expect(p.is_catbin03);
++        try std.testing.expectEqual(@as(u32, 14), p.kv_src);
++        try std.testing.expectEqual(@as(u32, 14), p.idx_src);
++        try std.testing.expectEqual(@as(u32, 2), p.ratio);
++        try std.testing.expectEqual(cl, p.trunk_end);
++    }
++    // Valid CATBIN02 cut layers (20, 24, 28, 32, 36)
++    const p20 = try planCutLayer(&c, 20);
++    try std.testing.expect(!p20.is_catbin03);
++    try std.testing.expectEqual(@as(u32, 20), p20.kv_src);
++    try std.testing.expectEqual(@as(u32, 21), p20.trunk_end);
++    for ([_]u32{ 24, 28, 32, 36 }) |cl| {
++        const p = try planCutLayer(&c, cl);
++        try std.testing.expect(!p.is_catbin03);
++        try std.testing.expectEqual(@as(u32, 20), p.kv_src);
++        try std.testing.expectEqual(cl, p.trunk_end);
++    }
++    // Rejects Engram layers (<= 14), out-of-range, and non-index-sources >= 20
++    for ([_]u32{ 0, 1, 8, 14, 40 }) |bad| {
++        try std.testing.expectError(error.BadCutLayer, planCutLayer(&c, bad));
++    }
++    for ([_]u32{ 21, 22, 25, 39 }) |bad| {
++        try std.testing.expectError(error.CutLayerNotIndexSource, planCutLayer(&c, bad));
++    }
++
++    // Exact CATBIN03 byte sizes for T=1 (n_comp=0) and T=17 (n_comp=8)
++    // Header 32 + T*(4 ids + 40960 h + 16 pre + 512*4 cidx) + (T/2)*(576+8)
++    try std.testing.expectEqual(@as(usize, 32 + 1 * (4 + 40960 + 16 + 2048) + 0), try catbin03TotalBytes(1, 4, 5120, 512, 512));
++    try std.testing.expectEqual(@as(usize, 32 + 17 * (4 + 40960 + 16 + 2048) + 8 * 584), try catbin03TotalBytes(17, 4, 5120, 512, 512));
++
++    // sanitizeSelectionRows masks trailing/invisible slots to -1 (including T=1 garbage 0 at row 0)
++    var sel_raw: [3 * 4]i32 = .{
++        0, 99, 7, 8, // r=0: max_vis=0, cnt=0 -> all -1
++        0, 1, 2, 3, // r=1: max_vis=1, cnt=1 -> [0, -1, -1, -1]
++        0, 1, 9, 9, // r=2: max_vis=1, cnt=1 -> [0, -1, -1, -1] (Wait: r=3 max_vis=2 tested below)
++    };
++    const cnt_ok = [_]i32{ 0, 1, 1 };
++    try sanitizeSelectionRows(std.mem.sliceAsBytes(&sel_raw), &cnt_ok, 3, 4, 2);
++    try std.testing.expectEqualSlices(i32, &.{ -1, -1, -1, -1 }, sel_raw[0..4]);
++    try std.testing.expectEqualSlices(i32, &.{ 0, -1, -1, -1 }, sel_raw[4..8]);
++    try std.testing.expectEqualSlices(i32, &.{ 0, -1, -1, -1 }, sel_raw[8..12]);
++
++    // Rejects count > max_vis and out-of-range visible index
++    var sel_bad = [_]i32{ 0, 1, -1, -1 };
++    try std.testing.expectError(error.BadSelectionCount, sanitizeSelectionRows(std.mem.sliceAsBytes(&sel_bad), &.{1}, 1, 4, 2));
++    var sel_oob = [_]i32{ -1, -1, -1, -1, 1, -1, -1, -1 };
++    try std.testing.expectError(error.BadSelectionIndex, sanitizeSelectionRows(std.mem.sliceAsBytes(&sel_oob), &.{ 0, 1 }, 2, 4, 2));
++}
++
++test "cat_cut_layer at 15 emits L14 selection and glue.cat_boundary before L15 for trunk-only and full runs" {
++    const listing = @import("widths_listing.zig");
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var widths: block.Widths = .{};
++    try listing.parseDense(a, &widths, @embedFile("fixtures/dense-k2.txt"));
++    try listing.parseExperts(a, &widths, @embedFile("fixtures/expert-k2.txt"));
++    const c: config.Config = .{};
++    var trunk_layers: [15]u32 = undefined;
++    for (&trunk_layers, 0..) |*l, i| l.* = @intCast(i);
++    var full_layers: [22]u32 = undefined;
++    for (&full_layers, 0..) |*l, i| {
++        l.* = @intCast(i);
++        try widths.gm.put(a, @intCast(i), .{ (1 << 4) | (1 << 6) | (1 << 8), (1 << 4) | (1 << 10) });
++    }
++
++    const lora_mod = @import("lora_overlay.zig");
++    var l15_lora: lora_mod.Spec = .{ .r = 32, .scale = 2.0, .pair_count = 8 };
++    for ([_]u32{ 15, 20 }) |li| {
++        l15_lora.set(li, .wq_a);
++        l15_lora.set(li, .wq_b);
++        l15_lora.set(li, .wkv);
++        l15_lora.set(li, .wo_b);
++    }
++    const paged_pool: block.Pool = .{ .pts = 64, .comp_pages = 16, .ik_pages = 16, .split = false };
++
++    // 1. Trunk-only (layers 0..14) across short & long sizes (n=1,16,17,32):
++    //    populates w.sel14 & w.cnt14, emits glue.cat_boundary(w.cat.h, pre, 15) once, skips L15 LoRA.
++    for ([_]i64{ 1, 16, 17, 32 }) |n_rows| {
++        const cs = try block_prefill.emitPrefill(
++            a,
++            &c,
++            &widths,
++            .{ .world = 2, .rank = 0, .cat_cut_layer = 15, .pool = paged_pool, .lora = l15_lora },
++            &trunk_layers,
++            n_rows,
++            0,
++            false,
++        );
++        var saw_sel14 = false;
++        var saw_cnt14 = false;
++        var saw_boundary = false;
++        var saw_l15_lora = false;
++        for (cs) |call| {
++            for (call.args) |arg| {
++                if (arg.arg == .t and arg.arg.t.role == .buf) {
++                    const bn = arg.arg.t.role.buf;
++                    if (std.mem.eql(u8, bn, "w.sel14")) saw_sel14 = true;
++                    if (std.mem.eql(u8, bn, "w.cnt14")) saw_cnt14 = true;
++                }
++                if (arg.arg == .t and arg.arg.t.role == .weight) {
++                    const wn = arg.arg.t.role.weight;
++                    if (std.mem.startsWith(u8, wn, "L15.attn.") and std.mem.endsWith(u8, wn, ".lora_A")) saw_l15_lora = true;
++                }
++            }
++            if (std.mem.eql(u8, call.name, "glue.cat_boundary")) {
++                try std.testing.expect(!saw_boundary);
++                try std.testing.expect(saw_sel14 and saw_cnt14);
++                try std.testing.expectEqualStrings("w.cat.h", call.args[0].arg.t.role.buf);
++                try std.testing.expectEqual(@as(i64, 15), call.args[2].arg.i);
++                saw_boundary = true;
++            }
++        }
++        try std.testing.expect(saw_boundary);
++        try std.testing.expect(!saw_l15_lora);
++    }
++
++    // 2. Full run continuing through L15..21 (short n=8 and long n=32) with L15+L20 LoRA:
++    //    emits cat_boundary once BEFORE L15 attention, and applies all 8 LoRA adapters (L15 + L20).
++    for ([_]i64{ 8, 32 }) |n_rows| {
++        const cs_full = try block_prefill.emitPrefill(
++            a,
++            &c,
++            &widths,
++            .{ .world = 2, .rank = 0, .cat_cut_layer = 15, .pool = paged_pool, .lora = l15_lora },
++            &full_layers,
++            n_rows,
++            0,
++            true,
++        );
++        var b_idx: ?usize = null;
++        var l15_wqa_idx: ?usize = null;
++        var lora_count: usize = 0;
++        for (cs_full, 0..) |call, ci| {
++            for (call.args) |arg| {
++                if (arg.arg == .t and arg.arg.t.role == .weight) {
++                    const wn = arg.arg.t.role.weight;
++                    if (l15_wqa_idx == null and std.mem.startsWith(u8, wn, "L15.attn.wq_a")) l15_wqa_idx = ci;
++                    if (std.mem.endsWith(u8, wn, ".lora_A")) lora_count += 1;
++                }
++            }
++            if (std.mem.eql(u8, call.name, "glue.cat_boundary")) {
++                try std.testing.expect(b_idx == null);
++                try std.testing.expectEqual(@as(i64, 15), call.args[2].arg.i);
++                b_idx = ci;
++            }
++        }
++        try std.testing.expectEqual(@as(usize, 8), lora_count);
++        try std.testing.expect(b_idx != null and l15_wqa_idx != null);
++        try std.testing.expect(b_idx.? < l15_wqa_idx.?);
 +    }
 +}
 diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig

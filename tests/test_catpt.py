@@ -2159,15 +2159,294 @@ def test_dsv41_tail_cut_layer_20_single_and_peft_roundtrip(tmp_path: Path) -> No
     with torch.no_grad():
         assert torch.allclose(tail2(h, pre, ckv, ik), logits.detach(), atol=1e-4, rtol=1e-4)
 
-    # Rejects cut_layer < max(kv_sources) and rejects cut_layer with compress_ratio != 1
-    with pytest.raises(ValueError, match="must be an index_source >="):
+    # Rejects cut_layer <= max(engram_layers) / missing prev ratio-2 source and rejects compress_ratio != 1
+    with pytest.raises(ValueError, match="earlier ratio-2 kv_source|non-index|Engram"):
         DeepSeekV41Tail.from_checkpoint(ckpt_dir, cut_layer=14, device="cpu")
+    with pytest.raises(ValueError, match="must be an index_source >="):
+        DeepSeekV41Tail.from_checkpoint(ckpt_dir, cut_layer=21, device="cpu")
     bad_cfg = DeepSeekV41Config(
         layers=26,
         index_sources=(20, 24),
         kv_sources=(20,),
+        engram_layers=(1, 14),
         compress_ratios=(0, 0) + (2,) * 19 + (1,) * 5,
     )
     with pytest.raises(ValueError, match="compress_ratios"):
         DeepSeekV41Tail(cfg=bad_cfg, cut_layer=20, reader=None, device="cpu")  # type: ignore[arg-type]
+
+
+def _write_synthetic_catbin03(
+    dump_dir: Path,
+    sid: str,
+    cut_layer: int,
+    t: int,
+    *,
+    hc: int = 4,
+    hidden: int = 128,
+    head_dim: int = 512,
+    index_topk: int = 8,
+    seed: int = 77,
+    cidx_override: np.ndarray | None = None,
+    logits: np.ndarray | None = None,
+) -> tuple[np.ndarray, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    from catpt.cache import CATBIN03_MAGIC
+
+    g = torch.Generator().manual_seed(seed)
+    ids = np.arange(10, 10 + t, dtype="<i4")
+    h = (torch.randn(t, hc, hidden, generator=g) * 0.2).to(torch.bfloat16)
+    pre = torch.softmax(torch.randn(t, hc, generator=g), dim=-1).to(torch.float32)
+    n_comp = t // 2
+    nope = head_dim - 64
+    v_b = nope + 128
+    s_b = (((nope // 64) + 7) // 8) * 8
+    comp_v = np.zeros((n_comp, v_b), dtype=np.uint8)
+    comp_s = np.full((n_comp, s_b), 127, dtype=np.uint8)
+    if n_comp > 0:
+        nope_fp8 = (torch.randn(n_comp, nope, generator=g) * 0.3).to(torch.float8_e4m3fn)
+        rope_bf16 = (torch.randn(n_comp, 64, generator=g) * 0.3).to(torch.bfloat16)
+        comp_v[:, :nope] = nope_fp8.view(torch.uint8).numpy()
+        comp_v[:, nope:] = rope_bf16.view(torch.uint16).numpy().view(np.uint8)
+    if cidx_override is not None:
+        cidx_np = np.asarray(cidx_override, dtype="<i4")
+    else:
+        cidx_np = np.full((t, index_topk), -1, dtype="<i4")
+        for r in range(t):
+            nvis = min(index_topk, (r + 1) // 2)
+            for j in range(nvis):
+                cidx_np[r, j] = j
+
+    hdr = struct.pack(CATBIN_HEADER_FMT, CATBIN03_MAGIC, cut_layer, t, hc, hidden, head_dim, index_topk)
+    payload = (
+        hdr
+        + ids.tobytes()
+        + h.view(torch.uint16).numpy().tobytes()
+        + pre.numpy().tobytes()
+        + comp_v.tobytes()
+        + comp_s.tobytes()
+        + cidx_np.tobytes()
+    )
+    (dump_dir / f"{sid}.catbin").write_bytes(payload)
+    if logits is not None:
+        (dump_dir / f"{sid}.logits.f32").write_bytes(np.asarray(logits, dtype="<f4").tobytes())
+    return ids, h, pre, torch.from_numpy(comp_v), torch.from_numpy(cidx_np).long()
+
+
+def test_catbin03_roundtrip_http_and_validation(tmp_path: Path) -> None:
+    """CATBIN03 roundtrips T=1 (n_comp=0), T=2, and T=17 locally and over HTTP, rejecting invalid cidx."""
+    dump_dir = tmp_path / "catbin03_dump"
+    dump_dir.mkdir()
+    ids1, h1, pre1, _, cidx1 = _write_synthetic_catbin03(dump_dir, "s_t1", 15, t=1, seed=1)
+    ids2, h2, pre2, _, cidx2 = _write_synthetic_catbin03(dump_dir, "s_t2", 15, t=2, seed=2)
+    lg17 = np.linspace(-1.5, 1.5, 128, dtype=np.float32)
+    ids17, h17, pre17, _, cidx17 = _write_synthetic_catbin03(dump_dir, "s_t17", 15, t=17, seed=17, logits=lg17)
+
+    cache = BoundaryCache(dump_dir)
+    cache.write_producer_metadata(
+        cut_layer=15,
+        producer="unit-catbin03",
+        checkpoint_provenance={"config_sha256": "c15", "weights_fingerprint": "w15"},
+    )
+    manifest = cache.index_catbin_dir(
+        cut_layer=15,
+        model_name="dsv41-l15",
+        run_fingerprint="fp_l15",
+        provenance={"checkpoint_provenance": {"config_sha256": "c15", "weights_fingerprint": "w15"}},
+        expected_sequences={
+            "s_t1": sequence_ids_hash(ids1),
+            "s_t2": sequence_ids_hash(ids2),
+            "s_t17": sequence_ids_hash(ids17),
+        },
+        require_producer=True,
+    )
+    assert manifest["producer_verified"] is True
+    assert all(s["format"] == "catbin03" for s in manifest["samples"])
+
+    class _Quiet(SimpleHTTPRequestHandler):
+        def log_message(self, *args):
+            return
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(_Quiet, directory=str(dump_dir)))
+    th = threading.Thread(target=httpd.serve_forever, daemon=True)
+    th.start()
+    try:
+        http_cache = BoundaryCache(f"http://127.0.0.1:{httpd.server_address[1]}")
+        for rdr in (cache, http_cache):
+            rdr.validate_manifest(
+                expected_cut_layer=15,
+                expected_run_fingerprint="fp_l15",
+                require_producer_verified=True,
+            )
+            g1 = rdr.load_sample("s_t1", expected_cut_layer=15, expected_run_fingerprint="fp_l15")
+            assert g1["comp_kv_prev"].shape == (0, 512)
+            assert torch.equal(g1["cidx_prev"], cidx1)
+            assert (g1["cidx_prev"] == -1).all()
+            assert torch.equal(g1["h"], h1)
+
+            g2 = rdr.load_sample("s_t2", expected_cut_layer=15, expected_run_fingerprint="fp_l15")
+            assert g2["comp_kv_prev"].shape == (1, 512)
+            assert torch.equal(g2["cidx_prev"], cidx2)
+
+            g17 = rdr.load_sample("s_t17", expected_cut_layer=15, expected_run_fingerprint="fp_l15")
+            assert g17["comp_kv_prev"].shape == (8, 512)
+            assert torch.equal(g17["cidx_prev"], cidx17)
+            assert torch.allclose(g17["ref_logits"], torch.from_numpy(lg17))
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    # Reject non-causal cidx (row 0 referencing index 0 when nvis=0) and out-of-range cidx
+    bad_dir = tmp_path / "catbin03_bad"
+    bad_dir.mkdir()
+    bad_causal = np.full((4, 8), -1, dtype="<i4")
+    bad_causal[0, 0] = 0  # row 0 has max_vis = (0+1)//2 = 0!
+    _write_synthetic_catbin03(bad_dir, "s_noncausal", 15, t=4, cidx_override=bad_causal)
+    with pytest.raises(ValueError, match="Non-causal CATBIN03"):
+        BoundaryCache(bad_dir).load_sample("s_noncausal", expected_cut_layer=15, require_in_manifest=False)
+
+    bad_oob = np.full((4, 8), -1, dtype="<i4")
+    bad_oob[3, 0] = 2  # n_comp = 2, valid indices are 0, 1
+    _write_synthetic_catbin03(bad_dir, "s_oob", 15, t=4, cidx_override=bad_oob)
+    with pytest.raises(ValueError, match="Out-of-range CATBIN03"):
+        BoundaryCache(bad_dir).load_sample("s_oob", expected_cut_layer=15, require_in_manifest=False)
+
+    bad_t1 = np.zeros((1, 8), dtype="<i4")
+    _write_synthetic_catbin03(bad_dir, "s_t1_bad", 15, t=1, cidx_override=bad_t1)
+    with pytest.raises(ValueError, match="Out-of-range CATBIN03"):
+        BoundaryCache(bad_dir).load_sample("s_t1_bad", expected_cut_layer=15, require_in_manifest=False)
+
+
+def test_dsv41_tail_cut_layer_15_live_compressor_grad_flow_and_peft(tmp_path: Path) -> None:
+    """cut_layer=15 loads Layer 20 live compressor (plain F16 & EXL3), backprops through comp_kv_20 into L15..19, and roundtrips PEFT."""
+    import json
+    from catpt.adapter import inspect_peft_adapter
+    from catpt.models.dsv41_tail import DeepSeekV41Tail
+
+    ckpt_dir = _make_tiny_exl3_dsv41_checkpoint(tmp_path / "ckpt_l15", n_experts=6, layers=26, cut_layer=15)
+    # Configure realistic DeepSeek-V4.1 topology: Engram at 1,14; ratio-2 kv/idx at 14; ratio-1 kv/idx at 20; reindex at 24
+    cfg_path = ckpt_dir / "config.json"
+    cfg_raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg_raw["text_config"]["engram_layer_ids"] = [1, 14]
+    cfg_raw["text_config"]["kv_source_layer_ids"] = [14, 20]
+    cfg_raw["text_config"]["index_source_layer_ids"] = [14, 20, 24]
+    cfg_raw["text_config"]["compress_ratios"] = [0, 0] + [2] * 18 + [1] * 6
+    cfg_path.write_text(json.dumps(cfg_raw), encoding="utf-8")
+
+    # Add Layer 20 plain F16 compressor weights (matching real 1214 checkpoint layout!)
+    g = torch.Generator().manual_seed(1515)
+    comp_tensors = {
+        "layers.20.attn.compressor.wkv.weight": (torch.randn(128, 128, generator=g) * 0.08).to(torch.float16),
+        "layers.20.attn.compressor.norm.weight": torch.ones(128, dtype=torch.bfloat16),
+        "layers.20.attn.indexer.wk.weight": (torch.randn(128, 128, generator=g) * 0.08).to(torch.float16),
+        "layers.20.attn.indexer.k_norm.weight": torch.ones(128, dtype=torch.bfloat16),
+    }
+    save_file(comp_tensors, str(ckpt_dir / "model-00002-of-00002.safetensors"))
+
+    tail_ckpt = DeepSeekV41Tail.from_checkpoint(
+        ckpt_dir,
+        cut_layer=15,
+        lora_r=4,
+        lora_alpha=8.0,
+        device="cpu",
+        max_seq_len=64,
+        fp8_wo_a=True,
+        grad_checkpointing=True,
+        expert_chunk_size=2,
+        kv_format="fp8_bf16",
+    )
+    assert tail_ckpt.cut_layer == 15
+    assert tail_ckpt.expects_prev_reuse is True
+    assert tail_ckpt.live_kv_source_layer == 20
+    assert [ly.layer_idx for ly in tail_ckpt.layers] == list(range(15, 26))
+    assert tail_ckpt.layers[0].is_index_source is False and tail_ckpt.layers[0].load_compressor is False
+    assert tail_ckpt.layers[5].layer_idx == 20 and tail_ckpt.layers[5].load_compressor is True and tail_ckpt.layers[5].is_index_source is True
+
+    with torch.no_grad():
+        for p in tail_ckpt.trainable_parameters():
+            p.normal_(0.0, 0.05, generator=g)
+
+    # 1. T=1 edge case (n_comp=0, all cidx_prev=-1) must run cleanly forward + backward
+    h1 = torch.randn(1, 4, 128, generator=g).to(torch.bfloat16)
+    pre1 = torch.softmax(torch.randn(1, 4, generator=g), dim=-1).to(torch.float32)
+    ckv1 = torch.empty((0, 128), dtype=torch.bfloat16)
+    cidx1 = torch.full((1, 8), -1, dtype=torch.long)
+    lg1 = tail_ckpt(h1, pre1, ckv1, None, cidx_init=cidx1, all_logits=True)
+    assert lg1.shape == (1, 128) and torch.isfinite(lg1).all()
+
+    # 2. Odd length T=11 (n_comp=5): grad_checkpointing=True MUST match grad_checkpointing=False in logits & grads,
+    #    and EVERY layer 15..25 LoRA parameter must receive finite non-zero gradients!
+    t_len = 11
+    h = torch.randn(t_len, 4, 128, generator=g).to(torch.bfloat16)
+    pre = torch.softmax(torch.randn(t_len, 4, generator=g), dim=-1).to(torch.float32)
+    ckv = torch.randn(t_len // 2, 128, generator=g).to(torch.bfloat16)
+    cidx = torch.full((t_len, 8), -1, dtype=torch.long)
+    for r in range(t_len):
+        for j in range(min(8, (r + 1) // 2)):
+            cidx[r, j] = j
+
+    lg_ckpt = tail_ckpt(h, pre, ckv, None, cidx_init=cidx, all_logits=True)
+    assert lg_ckpt.shape == (t_len, 128) and torch.isfinite(lg_ckpt).all()
+    lg_ckpt.float().square().mean().backward()
+    grads_ckpt = {}
+    for name, p in tail_ckpt.named_parameters():
+        if p.requires_grad:
+            assert p.grad is not None and torch.isfinite(p.grad).all(), f"Bad grad on {name}"
+            assert p.grad.abs().sum().item() > 0.0, f"Zero grad on {name}"
+            grads_ckpt[name] = p.grad.detach().clone()
+
+    # Verify PEFT export/reload roundtrip (11 layers x 4 serving projs = 44 pairs, cut_layer=15)
+    # and exact parity with grad_checkpointing=False!
+    peft_dir = tmp_path / "peft_l15"
+    tail_ckpt.save_lora_peft(peft_dir)
+    info = inspect_peft_adapter(peft_dir)
+    assert info.cut_layer == 15
+    assert info.pair_count == 11 * 4
+
+    tail_nockpt = DeepSeekV41Tail.from_checkpoint(
+        ckpt_dir,
+        cut_layer=15,
+        lora_r=4,
+        lora_alpha=8.0,
+        device="cpu",
+        max_seq_len=64,
+        fp8_wo_a=True,
+        grad_checkpointing=False,
+        expert_chunk_size=2,
+        kv_format="fp8_bf16",
+    )
+    tail_nockpt.load_lora_peft(peft_dir)
+    lg_nockpt = tail_nockpt(h, pre, ckv, None, cidx_init=cidx, all_logits=True)
+    assert torch.allclose(lg_nockpt.detach(), lg_ckpt.detach(), atol=1e-4, rtol=1e-4)
+    lg_nockpt.float().square().mean().backward()
+    for name, p in tail_nockpt.named_parameters():
+        if p.requires_grad:
+            assert torch.allclose(p.grad.float(), grads_ckpt[name].float(), atol=1e-3, rtol=1e-2), f"Grad mismatch on {name}"
+
+    # Verify live comp_kv_20 actually receives gradient signal from upper layers back into L15!
+    # Perturbing ONLY Layer 15 wo_b must alter Layer 20's live comp_kv_20 output.
+    def _capture_l20_comp(mod: DeepSeekV41Tail) -> torch.Tensor:
+        captured: list[torch.Tensor] = []
+        orig_fn = mod.layers[5].compute_compressed_kv
+        def _hook(hh, pp, cs, sn):
+            ck, ik = orig_fn(hh, pp, cs, sn)
+            captured.append(ck.detach().clone())
+            return ck, ik
+        mod.layers[5].compute_compressed_kv = _hook  # type: ignore[method-assign]
+        try:
+            with torch.no_grad():
+                mod(h, pre, ckv, None, cidx_init=cidx, all_logits=False)
+        finally:
+            mod.layers[5].compute_compressed_kv = orig_fn  # type: ignore[method-assign]
+        return captured[0]
+
+    ckv20_before = _capture_l20_comp(tail_nockpt)
+    with torch.no_grad():
+        tail_nockpt.layers[0].wo_b.lora_B.add_(0.2)
+    ckv20_after = _capture_l20_comp(tail_nockpt)
+    assert (ckv20_after.float() - ckv20_before.float()).abs().max().item() > 1e-3
+
+    # Reject Engram layer 14 and missing cidx_init
+    with pytest.raises(ValueError, match="Engram"):
+        DeepSeekV41Tail.from_checkpoint(ckpt_dir, cut_layer=14, device="cpu")
+    with pytest.raises(ValueError, match="requires cidx_init"):
+        tail_nockpt(h, pre, ckv, None, all_logits=False)
 

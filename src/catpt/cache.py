@@ -29,7 +29,8 @@ from safetensors.torch import load_file, save_file
 
 CATBIN_MAGIC = b"CATBIN01"
 CATBIN02_MAGIC = b"CATBIN02"
-CATBIN_MAGICS = (CATBIN_MAGIC, CATBIN02_MAGIC)
+CATBIN03_MAGIC = b"CATBIN03"
+CATBIN_MAGICS = (CATBIN_MAGIC, CATBIN02_MAGIC, CATBIN03_MAGIC)
 CATBIN_HEADER_FMT = "<8s6I"
 CATBIN_HEADER_SIZE = struct.calcsize(CATBIN_HEADER_FMT)  # 32 bytes
 PRODUCER_FILENAME = "producer.json"
@@ -157,6 +158,13 @@ def _expected_catbin_size(
     if magic == CATBIN02_MAGIC:
         v_b, s_b, ik_b = _catbin02_row_bytes(head_dim, idx_head_dim)
         return CATBIN_HEADER_SIZE + ids_b + h_b + pre_b + t * (v_b + s_b + ik_b)
+    if magic == CATBIN03_MAGIC:
+        if idx_head_dim <= 0:
+            raise ValueError(f"CATBIN03 requires positive index_topk (got {idx_head_dim})")
+        v_b, s_b, _ = _catbin02_row_bytes(head_dim, 128)
+        n_comp = t // 2
+        cidx_b = t * idx_head_dim * 4
+        return CATBIN_HEADER_SIZE + ids_b + h_b + pre_b + n_comp * (v_b + s_b) + cidx_b
     raise ValueError(f"Unsupported catbin magic: {magic!r}")
 
 
@@ -165,8 +173,10 @@ def _decode_catbin02_kv(
     comp_s: torch.Tensor,
     head_dim: int,
 ) -> torch.Tensor:
-    """Exact PyTorch mirror of TensorFold ``rows.load_rows`` (fp8_bf16 KV -> bf16 [T, head_dim])."""
+    """Exact PyTorch mirror of TensorFold ``rows.load_rows`` (fp8_bf16 KV -> bf16 [N, head_dim])."""
     t = comp_v.shape[0]
+    if t == 0:
+        return torch.empty((0, head_dim), dtype=torch.bfloat16)
     nope = head_dim - 64
     n_tiles = nope // 64
     nope_f32 = comp_v[:, :nope].contiguous().view(torch.float8_e4m3fn).to(torch.float32).reshape(t, n_tiles, 64)
@@ -255,7 +265,7 @@ def load_catbin_bytes(
             "idx_codes_20": idx_codes,
             "idx_scales_20": idx_scales,
         }
-    else:
+    elif magic == CATBIN02_MAGIC:
         v_b, s_b, ik_b = _catbin02_row_bytes(head_dim, idx_head_dim)
         comp_v = take_np(t * v_b, np.uint8, (t, v_b))
         comp_s = take_np(t * s_b, np.uint8, (t, s_b))
@@ -266,6 +276,34 @@ def load_catbin_bytes(
             "pre": pre,
             "comp_kv_20": _decode_catbin02_kv(comp_v, comp_s, head_dim),
             "idx_k_20": _decode_catbin02_idx_keys(idx_k_fp8, idx_head_dim),
+        }
+    else:
+        # CATBIN03: ratio-2 compressed KV rows [T // 2, head_dim] + sanitized selection indices [T, index_topk]
+        index_topk = int(idx_head_dim)
+        n_comp = t // 2
+        v_b, s_b, _ = _catbin02_row_bytes(head_dim, 128)
+        comp_v = take_np(n_comp * v_b, np.uint8, (n_comp, v_b))
+        comp_s = take_np(n_comp * s_b, np.uint8, (n_comp, s_b))
+        cidx = take_np(t * index_topk * 4, "<i4", (t, index_topk)).to(dtype=torch.long)
+        if t > 0:
+            min_idx = int(cidx.min().item())
+            max_idx = int(cidx.max().item())
+            if min_idx < -1 or (n_comp == 0 and max_idx != -1) or (n_comp > 0 and max_idx >= n_comp):
+                raise ValueError(
+                    f"Out-of-range CATBIN03 cidx_prev values in {source}: "
+                    f"min={min_idx}, max={max_idx}, n_comp={n_comp}"
+                )
+            max_vis = (torch.arange(t, dtype=torch.long) + 1) // 2
+            if bool(((cidx >= 0) & (cidx >= max_vis[:, None])).any().item()):
+                raise ValueError(
+                    f"Non-causal CATBIN03 cidx_prev index in {source}: index exceeds (pos + 1) // 2"
+                )
+        out = {
+            "input_ids": ids,
+            "h": h,
+            "pre": pre,
+            "comp_kv_prev": _decode_catbin02_kv(comp_v, comp_s, head_dim),
+            "cidx_prev": cidx,
         }
 
     if expected_logits_sha256 is not None:
@@ -780,7 +818,11 @@ class BoundaryCache:
             entry: dict[str, Any] = {
                 "id": sid,
                 "file": rel,
-                "format": "catbin01" if magic == CATBIN_MAGIC else "catbin02",
+                "format": (
+                    "catbin01"
+                    if magic == CATBIN_MAGIC
+                    else ("catbin02" if magic == CATBIN02_MAGIC else "catbin03")
+                ),
                 "seq_len": int(seq_len),
                 "ids_sha256": ids_sha256,
                 "catbin_sha256": catbin_sha256,
@@ -1174,6 +1216,8 @@ class BoundaryCache:
             expected_magic = CATBIN_MAGIC
         elif entry_fmt == "catbin02":
             expected_magic = CATBIN02_MAGIC
+        elif entry_fmt == "catbin03":
+            expected_magic = CATBIN03_MAGIC
         producer_bound_entry = manifest_entry is not None and "catbin_sha256" in manifest_entry
 
         if self._base_url is not None:
