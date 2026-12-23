@@ -1,19 +1,25 @@
 [build-system]
-requires = ["setuptools>=77"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling>=1.27", "hatch-fancy-pypi-readme>=24.1"]
+build-backend = "hatchling.build"
 
 [project]
 name = "catpt"
 version = "0.3.0"
 description = "Cached-Activation Tail post-training (catpt) library for memory-constrained LLM post-training"
-readme = "README.md"
+dynamic = ["readme"]
 license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
     "numpy>=1.26",
     "safetensors>=0.4",
     "torch>=2.4",
 ]
+
+[project.urls]
+Homepage = "https://github.com/soumyarupsarkar/catpt"
+Repository = "https://github.com/soumyarupsarkar/catpt"
+Issues = "https://github.com/soumyarupsarkar/catpt/issues"
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
@@ -22,9 +28,37 @@ qwen4 = ["huggingface_hub>=2.4", "tiktoken>=0.7", "transformers>=5.26"]
 interop = ["huggingface_hub>=0.25", "peft>=0.15", "transformers>=4.56"]
 vllm = ["huggingface_hub>=0.25", "transformers>=4.56", "vllm>=0.8"]
 
-[tool.setuptools.packages.find]
-where = ["src"]
-include = ["catpt*"]
+[tool.hatch.build.targets.wheel]
+packages = ["src/catpt"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src/catpt",
+    "/tests",
+    "/examples",
+    "/docs",
+    "/patches",
+    "/scripts",
+    "/README.md",
+    "/LICENSE",
+    "/pyproject.toml",
+]
+
+[tool.hatch.metadata.hooks.fancy-pypi-readme]
+content-type = "text/markdown"
+
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.fragments]]
+path = "README.md"
+
+# Rewrite relative image paths to raw.githubusercontent.com pinned to the release tag
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
+pattern = '(!\[[^\]]*\]\()(assets/[^)\s]+)(\))'
+replacement = '\g<1>https://raw.githubusercontent.com/soumyarupsarkar/catpt/v$HFPR_VERSION/\g<2>\g<3>'
+
+# Rewrite relative repository links (docs, examples, patches, tests, LICENSE) to tag-pinned GitHub blob URLs
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
+pattern = '((?<!!)\[[^\]]+\]\()((?:docs|examples|patches|tests)/[^)\s]+|LICENSE)(\))'
+replacement = '\g<1>https://github.com/soumyarupsarkar/catpt/blob/v$HFPR_VERSION/\g<2>\g<3>'
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

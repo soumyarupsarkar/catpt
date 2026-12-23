@@ -1,0 +1,94 @@
+name: Publish to PyPI
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and verify distributions without publishing to PyPI"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build & verify distributions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Verify release tag matches pyproject.toml version
+        if: github.event_name == 'release'
+        run: |
+          python3 - <<'PY'
+          import os, tomllib
+          with open("pyproject.toml", "rb") as f:
+              version = tomllib.load(f)["project"]["version"]
+          tag = os.environ["GITHUB_REF_NAME"]
+          expected = f"v{version}"
+          assert tag == expected, f"Release tag {tag!r} does not match pyproject.toml version {expected!r}"
+          print(f"Verified tag {tag} == pyproject.toml {version}")
+          PY
+
+      - name: Build sdist and wheel
+        run: uv build --out-dir dist
+
+      - name: Validate built metadata and PyPI README URLs
+        run: |
+          uvx twine check --strict dist/*
+          python3 - <<'PY'
+          import glob, re, tarfile, zipfile
+
+          sdists = glob.glob("dist/*.tar.gz")
+          wheels = glob.glob("dist/*.whl")
+          assert len(sdists) == 1 and len(wheels) == 1, (sdists, wheels)
+
+          with zipfile.ZipFile(wheels[0]) as zf:
+              meta_name = [n for n in zf.namelist() if n.endswith(".dist-info/METADATA")][0]
+              metadata = zf.read(meta_name).decode("utf-8")
+
+          assert "Project-URL: Repository, https://github.com/soumyarupsarkar/catpt" in metadata, metadata[:1000]
+          assert "https://raw.githubusercontent.com/soumyarupsarkar/catpt/v" in metadata, "Missing rewritten image URL"
+          bad_rel = re.findall(r"\]\((?:assets/|docs/|examples/|patches/|tests/|LICENSE)", metadata)
+          assert not bad_rel, f"Unrewritten relative links left in PyPI METADATA: {bad_rel}"
+          print("Verified wheel METADATA: Project-URLs present and 0 unrewritten relative links")
+          PY
+
+      - name: Upload dist artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: catpt-dist
+          path: dist/
+
+  publish:
+    name: Publish to PyPI (OIDC Trusted Publishing)
+    needs: [build]
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/catpt
+    permissions:
+      id-token: write
+    steps:
+      - name: Download dist artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: catpt-dist
+          path: dist/
+
+      - name: Publish distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/

@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-package:
+    name: CPU tests & packaging check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Install CPU PyTorch and test dependencies
+        run: |
+          uv venv --python 3.12
+          uv pip install --index-url https://download.pytorch.org/whl/cpu torch
+          uv pip install -e ".[dev,hf,interop]"
+
+      - name: Run unit tests
+        run: uv run --no-sync pytest -q tests/test_catpt.py tests/test_external_plugin.py tests/test_mia_patches.py
+
+      - name: Verify build and PyPI README rewrites
+        run: |
+          uv build --out-dir dist
+          uvx twine check --strict dist/*
+          python3 - <<'PY'
+          import glob, re, zipfile
+          whl = glob.glob("dist/*.whl")[0]
+          with zipfile.ZipFile(whl) as zf:
+              meta = zf.read([n for n in zf.namelist() if n.endswith(".dist-info/METADATA")][0]).decode("utf-8")
+          assert "Project-URL: Repository, https://github.com/soumyarupsarkar/catpt" in meta
+          assert "https://raw.githubusercontent.com/soumyarupsarkar/catpt/v" in meta
+          bad_rel = re.findall(r"\]\((?:assets/|docs/|examples/|patches/|tests/|LICENSE)", meta)
+          assert not bad_rel, f"Unrewritten relative links left in METADATA: {bad_rel}"
+          PY
