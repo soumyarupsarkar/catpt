@@ -151,18 +151,26 @@ def sequence_ids_hash(input_ids: torch.Tensor | list[int] | tuple[int, ...]) -> 
 
 
 def compute_run_fingerprint(
+    payload: dict[str, Any] | None = None,
     *,
-    cut_layer: int,
+    cut_layer: int | None = None,
     spec_sha256: str | None = None,
     provenance: dict[str, Any] | None = None,
 ) -> str:
-    """Deterministic cache run fingerprint tying a cache to cut_layer, spec, and provenance."""
-    payload: dict[str, Any] = {"cut_layer": int(cut_layer)}
-    if spec_sha256 is not None:
-        payload["spec_sha256"] = str(spec_sha256)
-    if provenance:
-        payload["provenance"] = {k: provenance.get(k) for k in _PROVENANCE_KEYS if k in provenance}
-    blob = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    """Deterministic SHA-256 run fingerprint from either a canonical dict payload or (cut_layer, spec, provenance)."""
+    if payload is not None:
+        if cut_layer is not None or spec_sha256 is not None or provenance is not None:
+            raise ValueError("Pass either a positional payload dict OR keyword arguments, not both")
+        body: dict[str, Any] = dict(payload)
+    else:
+        if cut_layer is None:
+            raise ValueError("compute_run_fingerprint requires either payload dict or cut_layer=")
+        body = {"cut_layer": int(cut_layer)}
+        if spec_sha256 is not None:
+            body["spec_sha256"] = str(spec_sha256)
+        if provenance:
+            body["provenance"] = {k: provenance.get(k) for k in _PROVENANCE_KEYS if k in provenance}
+    blob = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()
 
 

@@ -2189,8 +2189,12 @@ def test_astra_v03_regressions(tmp_path: Path) -> None:
         load_peft_adapter,
         save_peft_adapter,
     )
-    from catpt.cache import BoundaryCache, _validate_rel_path, _validate_sample_id
+    from catpt.cache import BoundaryCache, _validate_rel_path, _validate_sample_id, compute_run_fingerprint
     from catpt.streaming import LayerStreamRunner
+
+    # 0. compute_run_fingerprint accepts both positional payload dict (Penance style) and keyword form
+    assert compute_run_fingerprint({"a": 1, "b": 2}) == compute_run_fingerprint({"b": 2, "a": 1})
+    assert len(compute_run_fingerprint(cut_layer=15, spec_sha256="abc")) == 64
 
     # 1. Spill path traversal & isolated cleanup (#1, #15, #16)
     spill_parent = tmp_path / "shared_spill"
