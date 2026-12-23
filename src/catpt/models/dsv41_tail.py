@@ -850,6 +850,12 @@ class Exl3RoutedExperts(nn.Module):
             y_out = y_out * chunk_wts.unsqueeze(-1)
         return y_out
 
+    def _shared_forward(self, xb: torch.Tensor, swiglu_limit: float) -> torch.Tensor:
+        sg = (xb @ self.shared_w1).to(F32).clamp(max=swiglu_limit)
+        su = (xb @ self.shared_w3).to(F32).clamp(-swiglu_limit, swiglu_limit)
+        shh = (F.silu(sg) * su).to(BF16)
+        return (shh @ self.shared_w2).to(F32)
+
     def _forward_ep(
         self, xb: torch.Tensor, pick: torch.Tensor, wts: torch.Tensor, *, swiglu_limit: float
     ) -> torch.Tensor:
@@ -859,10 +865,14 @@ class Exl3RoutedExperts(nn.Module):
         dev = xb.device
 
         if t > 0:
-            sg = (xb @ self.shared_w1).to(F32).clamp(max=swiglu_limit)
-            su = (xb @ self.shared_w3).to(F32).clamp(-swiglu_limit, swiglu_limit)
-            shh = (F.silu(sg) * su).to(BF16)
-            y_shared = (shh @ self.shared_w2).to(F32)
+            if torch.is_grad_enabled() and xb.requires_grad:
+                y_shared = grad_checkpoint(
+                    lambda x_in, _lim=swiglu_limit: self._shared_forward(x_in, _lim),
+                    xb,
+                    use_reentrant=False,
+                )
+            else:
+                y_shared = self._shared_forward(xb, swiglu_limit)
 
             top_k = pick.shape[1]
             flat_pick = pick.reshape(-1)
@@ -993,10 +1003,14 @@ class Exl3RoutedExperts(nn.Module):
             return self._forward_ep(xb, pick, wts, swiglu_limit=swiglu_limit)
 
         # 1. Shared expert (weight 1.0 for every token)
-        sg = (xb @ self.shared_w1).to(F32).clamp(max=swiglu_limit)
-        su = (xb @ self.shared_w3).to(F32).clamp(-swiglu_limit, swiglu_limit)
-        shh = (F.silu(sg) * su).to(BF16)
-        y = (shh @ self.shared_w2).to(F32)
+        if torch.is_grad_enabled() and xb.requires_grad:
+            y = grad_checkpoint(
+                lambda x_in, _lim=swiglu_limit: self._shared_forward(x_in, _lim),
+                xb,
+                use_reentrant=False,
+            )
+        else:
+            y = self._shared_forward(xb, swiglu_limit)
 
         # 2. Routed experts grouped by bucket & sorted by token count so batched bmm chunks
         #    minimize padding and eliminate per-expert torch.where() GPU syncs.
@@ -1337,12 +1351,26 @@ class DeepSeekV41TailLayer(nn.Module):
         h_mid = hc_post(y_attn, res, a_post, a_comb)
         return h_mid, a_pre, cidx_out
 
-    def _ffn_step(self, h: torch.Tensor, a_pre: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        res = h
+    def _ffn_pre(
+        self, h: torch.Tensor, a_pre: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         f_pre, f_post, f_comb = hc_mixes(h, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, self.cfg)
         x = rms_norm(hc_pre(h, a_pre), self.ffn_norm, self.cfg.eps)
+        return x, f_pre, f_post, f_comb
+
+    def _ffn_step(
+        self, h: torch.Tensor, a_pre: torch.Tensor, *, checkpoint_local: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        res = h
+        if checkpoint_local and torch.is_grad_enabled() and (h.requires_grad or a_pre.requires_grad):
+            x, f_pre, f_post, f_comb = grad_checkpoint(self._ffn_pre, h, a_pre, use_reentrant=False)
+        else:
+            x, f_pre, f_post, f_comb = self._ffn_pre(h, a_pre)
         y_moe = self._moe(x)
-        h_out = hc_post(y_moe, res, f_post, f_comb)
+        if checkpoint_local and torch.is_grad_enabled() and (y_moe.requires_grad or res.requires_grad):
+            h_out = grad_checkpoint(hc_post, y_moe, res, f_post, f_comb, use_reentrant=False)
+        else:
+            h_out = hc_post(y_moe, res, f_post, f_comb)
         return h_out, f_pre
 
     def _ffn_step_empty(self, h: torch.Tensor, a_pre: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1783,7 +1811,7 @@ class DeepSeekV41Tail(nn.Module):
                         cidx,
                         use_reentrant=False,
                     )
-                cur_h, cur_pre = layer._ffn_step(cur_h, a_pre)
+                cur_h, cur_pre = layer._ffn_step(cur_h, a_pre, checkpoint_local=True)
             else:
                 cur_h, cur_pre, cidx = layer(cur_h, cur_pre, cur_comp_kv, cur_idx_k, cos, sin, pos, cidx)
 

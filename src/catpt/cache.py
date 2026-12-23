@@ -110,6 +110,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
+        os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, path)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
@@ -130,6 +131,7 @@ def _atomic_save_safetensors(
         save_safetensors_file(cpu_tensors, str(tmp_path), metadata=str_meta)
         with tmp_path.open("rb") as f:
             os.fsync(f.fileno())
+        os.chmod(tmp_path, 0o644)
         size = int(tmp_path.stat().st_size)
         digest = _sha256_file(tmp_path)
         os.replace(tmp_path, path)

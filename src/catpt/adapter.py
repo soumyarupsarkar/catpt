@@ -32,10 +32,9 @@ import struct
 import tempfile
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
-from .protocols import AdapterProfile
-
 if TYPE_CHECKING:
     import torch
+    from .protocols import AdapterProfile
 
 ADAPTER_WEIGHTS_FILENAME = "adapter_model.safetensors"
 ADAPTER_CONFIG_FILENAME = "adapter_config.json"
