@@ -6,7 +6,7 @@
 
 ![catpt architecture comparing cached-activation tail training against full and suffix-only LoRA](assets/cat_architecture.png)
 
-*Proven on **`DeepSeek-V4.1-Flash-1214`** (`199 GiB` quantized checkpoint trained at `43.6 GiB` resident / `66.3 GiB` peak per DGX Spark), dropping AgentDojo compromises **`22.5×`** with unchanged benign utility (`91/97`) — [systems summary](#systems--scaling-deepseek-v41-flash-1214) · [full case study](docs/CASE_STUDY_DEEPSEEK.md).*
+*Proven on **`DeepSeek-V4.1-Flash-1214`** (`199 GiB` quantized checkpoint trained across 2× DGX Spark at `43.6 GiB` resident / `66.3 GiB` peak each), dropping AgentDojo compromises **`22.5×`** with unchanged benign utility (`91/97`) — [systems summary](#systems--scaling-deepseek-v41-flash-1214) · [full case study](docs/CASE_STUDY_DEEPSEEK.md).*
 
 ---
 
