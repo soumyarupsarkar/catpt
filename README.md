@@ -4,9 +4,9 @@
 
 Quantization lets consumer GPUs and small clusters serve huge open models, yet standard post-training still demands multi-GPU cloud nodes. `catpt` lets you customize those models on the same hardware you serve them on, or run post-training experiments on much smaller clusters.
 
-It works by running the frozen early layers once to cache boundary activations, unloading the trunk, and training standard [PEFT LoRA](https://huggingface.co/docs/peft/developer_guides/checkpoint) adapters on only the remaining suffix layers. Apply the exported adapter directly over a quantized checkpoint, or merge on CPU and quantize for local serving.
+It works by running the frozen early layers once to cache boundary activations, unloading the trunk, and training standard [PEFT LoRA](https://huggingface.co/docs/peft/developer_guides/checkpoint) adapters on only the remaining tail layers. Apply the exported adapter directly over a quantized checkpoint, or merge on CPU and quantize for local serving.
 
-![catpt architecture comparing cached-activation tail training against full and suffix-only LoRA](assets/cat_architecture.png)
+![catpt architecture comparing cached-activation tail training against full and tail-only LoRA](assets/cat_architecture.png)
 
 *Demonstrated on **`DeepSeek-V4.1-Flash-1214`** (`199 GiB` quantized checkpoint trained across 2× DGX Spark at `43.6 GiB` resident / `66.3 GiB` peak each), cutting AgentDojo Banner compromises **`22.5×`** (`135 → 6`; `7.2×` across all attacks) with unchanged benign utility (`91/97`). See [systems summary](#systems--scaling-deepseek-v41-flash-1214) or the [full case study](docs/CASE_STUDY_DEEPSEEK.md).*
 
@@ -80,13 +80,19 @@ Runnable examples:
 
 Post-training large checkpoints (dense BF16 models larger than single-GPU VRAM, or 200+ GB quantized MoE models served by specialized inference engines) fails when the full model must stay resident in PyTorch autograd.
 
-Building on intermediate feature caching from **Embedding Recycling** ([Saad-Falcon et al., EACL Findings 2023](https://arxiv.org/abs/2207.04993)), `catpt` splits training into three verifiable stages:
+`catpt` splits training into three verifiable stages:
 
 1. **Harvest boundary activations once:** Run the frozen prefix (`layers 0 .. cut_layer - 1`) with any supported harvester (2-slot layer-streamed PyTorch, vLLM `extract_hidden_states`, TensorFold, or a custom plugin) to write immutable `.safetensors` boundary payloads, separate `{id}.logits.safetensors` reference probes, and SHA-256 provenance (`producer.json` + finalized `manifest.json`).
-2. **Unload the trunk & train the suffix:** Materialize only `layers cut_layer .. L - 1` plus the frozen LM head, preserving original layer IDs and verifying step-0 logit parity against the full model before taking an optimizer step. Training loads never touch reference logits, remote workers can stream samples read-only over HTTP (`cache.serve_http()`), and quantized MoE tails keep frozen EXL3 experts compressed in place across GPUs via **All-to-All Expert Parallelism (`ep_dp`)**.
+2. **Unload the trunk & train the tail:** Materialize only `layers cut_layer .. L - 1` plus the frozen LM head, preserving original layer IDs and verifying step-0 logit parity against the full model before taking an optimizer step. Training loads never touch reference logits, remote workers can stream samples read-only over HTTP (`cache.serve_http()`), and quantized MoE tails keep frozen EXL3 experts compressed in place across GPUs via **All-to-All Expert Parallelism (`ep_dp`)**.
 3. **Verify post-training parity & serve directly:** Re-check full-logit and centered adapter-delta parity (`verify_adapter_delta_parity`) with the exported standard [PEFT LoRA](https://huggingface.co/docs/peft/developer_guides/checkpoint) adapter active in your serving runtime, with zero frozen-weight re-quantization required.
 
 Before harvesting or loading a tail, `catpt` validates a versioned **`BoundarySpec`** and automatically rejects cuts that violate prefix invariance (for example, looped/shared layers or tied trainable `lm_head` weights whose updates would invalidate cached trunk activations).
+
+### Prior Art
+
+The core techniques behind `catpt` are well established: freezing early layers and tuning only the final layers is a standard practice (studied systematically in [AutoFreeze](https://arxiv.org/abs/2102.01386) and [TipSweep](https://arxiv.org/abs/2611.31166)), caching frozen intermediate representations builds on [Embedding Recycling](https://arxiv.org/abs/2207.04993), and training LoRAs directly on native EXL3 weights is already demonstrated by [`UnstableLlama/exl3-qlora`](https://github.com/UnstableLlama/exl3-qlora).
+
+To simplify tail post-training in memory-constrained environments (locally or on smaller clusters for lower-compute experimentation and hillclimbing), `catpt` provides a reusable systems layer that puts these pieces together: evicting the frozen trunk via engine-agnostic `.safetensors` boundary caches (layer-streamed PyTorch, vLLM, TensorFold, or custom plugins), rejecting cuts that break trunk invariance, verifying step-0 and post-training parity against the serving runtime, scaling quantized MoE tails with All-to-All EP, and exporting standard PEFT adapters.
 
 ---
 
@@ -185,7 +191,11 @@ The TensorFold Zig patches are split so serving users never need training/dump c
 
 ## References & Acknowledgments
 
-- **Embedding Recycling (Prior Art):** Jon Saad-Falcon, Amanpreet Singh, Luca Soldaini, Michael D'Arcy, Arman Cohan, and Doug Downey, [*"Embedding Recycling for Language Models"*](https://arxiv.org/abs/2207.04993), Findings of the Association for Computational Linguistics: EACL 2023.
+- **Prior Art:**
+  - Yuhan Liu, Saurabh Agarwal, and Shivaram Venkataraman, [*"AutoFreeze: Automatically Freezing Model Blocks to Accelerate Fine-tuning"*](https://arxiv.org/abs/2102.01386), 2021.
+  - Jon Saad-Falcon, Amanpreet Singh, Luca Soldaini, Michael D'Arcy, Arman Cohan, and Doug Downey, [*"Embedding Recycling for Language Models"*](https://arxiv.org/abs/2207.04993), Findings of the Association for Computational Linguistics: EACL 2023.
+  - Nan Chen, Soledad Villar, and Soufiane Hayou, [*"Precision-Aware Learning Rate Transfer Across Block Count in LLM Post-Training"*](https://arxiv.org/abs/2611.31166) (TipSweep), 2026.
+  - [`UnstableLlama/exl3-qlora`](https://github.com/UnstableLlama/exl3-qlora) (native PyTorch/Triton QLoRA training directly on EXL3 weights).
 - **Checkpoints & Quantization:** [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214), [`Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8`](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8), [`Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw), [`Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw), [`deepseek-ai/DeepSeek-V4.1-Flash-1017`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017), [`Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw), [`drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated`](https://huggingface.co/drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated), and [ExLlamaV3 (EXL3)](https://github.com/turboderp-org/exllamav3).
 - **Serving & Recipes:** [TensorFold](https://github.com/ashhart/TensorFold), [`MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks), [vLLM (`#57245`)](https://github.com/vllm-project/vllm/pull/57245), [Bertholomus `deepseek-v41-zig`](https://github.com/bertholomus/TensorFold/tree/deepseek-v41-zig), and [`soumyarupsarkar/deepseek-v4.1-flash-2X-GB10-TensorFold`](https://github.com/soumyarupsarkar/deepseek-v4.1-flash-2X-GB10-TensorFold).
 - **Downstream Case Study:** [Penance](https://github.com/soumyarupsarkar/penance) (`AgentDojo v1.2.1`, `SEP`, `Canary`, `HarmBench`, `JailbreakBench`, `XSTest-Safe`).
