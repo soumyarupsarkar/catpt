@@ -68,7 +68,8 @@ tail.save_peft("./qwen4_35b_lora")
 ```
 
 Runnable examples:
-- [`examples/hf_layer_stream.py`](examples/hf_layer_stream.py): CLI script running the full layer-streamed harvest, parity check, training step, and PEFT export on `Qwen4-MoE` or any supported Hugging Face checkpoint.
+- [`examples/hf_layer_stream.py`](examples/hf_layer_stream.py): single-GPU layer-streamed harvest, parity check, training step, and PEFT export on `Qwen4-MoE` or any supported Hugging Face checkpoint.
+- [`examples/cluster_ddp_http.py`](examples/cluster_ddp_http.py): multi-GPU / multi-node `torchrun` training where rank 0 streams the `.safetensors` cache over HTTP (`0 GB` worker cache disk) and ranks sync only trainable LoRA gradients.
 - [`examples/custom_plugin.py`](examples/custom_plugin.py): self-contained CPU demo registering a custom layer-streamed dual-stream architecture with `catpt` in ~1 second (no changes to `catpt` required).
 
 ---
