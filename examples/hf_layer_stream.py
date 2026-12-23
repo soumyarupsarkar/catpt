@@ -1,7 +1,7 @@
 """Minimal catpt example: 2-slot layer-streamed harvesting + suffix LoRA training on a Hugging Face model.
 
 Run with a local checkpoint directory or Hugging Face Hub repo ID:
-    uv run python examples/hf_layer_stream.py --model-dir Qwen/Qwen3-32B --cut-layer 48
+    uv run python examples/hf_layer_stream.py --model-dir Qwen/Qwen4-35B-A3B --cut-layer 32
 """
 
 from __future__ import annotations
@@ -14,12 +14,12 @@ import catpt
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Harvest & fine-tune a Hugging Face CausalLM suffix with catpt.")
+    ap = argparse.ArgumentParser(description="Harvest & fine-tune a supported Hugging Face suffix with catpt.")
     ap.add_argument(
         "--model-dir",
         type=str,
         required=True,
-        help="Local checkpoint directory or Hugging Face Hub repo ID (e.g. Qwen/Qwen3-32B).",
+        help="Local checkpoint directory or Hugging Face Hub repo ID (e.g. Qwen/Qwen4-35B-A3B).",
     )
     ap.add_argument("--cut-layer", type=int, required=True)
     ap.add_argument("--out-dir", type=Path, default=Path("./catpt_demo_out"))
@@ -44,7 +44,6 @@ def main() -> None:
         sequences,
         args.out_dir / "boundary_cache",
         cut_layer=args.cut_layer,
-        backend="pytorch_stream",
         layers_per_group=args.layers_per_group,
         store_mode=args.store_mode,
         device=args.device,

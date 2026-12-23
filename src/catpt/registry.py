@@ -36,15 +36,22 @@ def _load_builtins() -> None:
     _BUILTINS_LOADED = True
 
     from .harvesters.pytorch_stream import PyTorchStreamHarvester
+    from .harvesters.qwen4_stream import Qwen4StreamHarvester
     from .harvesters.tensorfold import TensorFoldHarvester
     from .harvesters.vllm_hidden_states import VLLMHiddenStatesHarvester
     from .models.dsv41_tail import DeepSeekV41TailPlugin
     from .models.hf_tail import HFTransformerTailPlugin
+    from .models.qwen4_tail import Qwen4MoeTailPlugin
 
-    for h in (PyTorchStreamHarvester(), VLLMHiddenStatesHarvester(), TensorFoldHarvester()):
+    for h in (
+        PyTorchStreamHarvester(),
+        Qwen4StreamHarvester(),
+        VLLMHiddenStatesHarvester(),
+        TensorFoldHarvester(),
+    ):
         if h.name not in _HARVESTERS:
             _HARVESTERS[h.name] = h
-    for t in (DeepSeekV41TailPlugin(), HFTransformerTailPlugin()):
+    for t in (DeepSeekV41TailPlugin(), Qwen4MoeTailPlugin(), HFTransformerTailPlugin()):
         if t.name not in _TAILS:
             _TAILS[t.name] = t
 

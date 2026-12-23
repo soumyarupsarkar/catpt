@@ -12,45 +12,44 @@
 
 ## Quickstart
 
-Install with [`uv`](https://docs.astral.sh/uv/):
+Install from GitHub with [`uv`](https://docs.astral.sh/uv/):
 
 ```bash
-uv add "catpt[hf]"   # includes transformers + huggingface_hub for built-in HF streaming
+uv add "catpt[hf] @ git+https://github.com/soumyarupsarkar/catpt.git"   # includes transformers + huggingface_hub
 # or core runtime only (.safetensors cache, protocols, parity, streaming):
-uv add catpt
+uv add "catpt @ git+https://github.com/soumyarupsarkar/catpt.git"
 ```
 
-Fine-tune the last 16 layers of **`Qwen/Qwen3-32B`** (`64` layers, `~64 GB` in BF16) on a single 24–32 GB GPU by streaming the frozen first 48 layers `4` at a time, unloading the trunk, and exporting a standard PEFT LoRA adapter:
+Fine-tune the last 8 layers of **`Qwen/Qwen4-35B-A3B`** (`40` layers, `105.8 GiB` full BF16 checkpoint including its `~41 GB` layer-1 PLE n-gram table and vision encoder) on a single 24–32 GB GPU: `catpt` streams frozen layers `0..31` four at a time with on-demand CPU shard lookup for the PLE table, unloads the trunk, trains LoRA on only layers `32..39` (`~13.6 GiB` BF16 weights), and exports a standard PEFT LoRA adapter:
 
 ```python
 import torch
 from transformers import AutoTokenizer
 import catpt
 
-model = "Qwen/Qwen3-32B"  # Hugging Face Hub repo ID or local checkpoint directory
+model = "Qwen/Qwen4-35B-A3B"  # Hugging Face Hub repo ID (transformers>=5.26) or local checkpoint dir
 tok = AutoTokenizer.from_pretrained(model)
 sequences = [
     {"id": "probe_0", "ids": tok.encode("Explain why memory bandwidth limits LLM decoding."), "dump_logits": True},
     {"id": "train_0", "ids": tok.encode("Summarize the key tradeoffs of post-training quantization.")},
 ]
 
-# 1. Dry-run feasibility, prefix-invariance, VRAM, and disk estimate (zero GPU allocation)
-plan = catpt.plan(model, cut_layer=48, num_tokens=500_000)
+# 1. Dry-run feasibility, prefix-invariance, tail VRAM (~13.6 GiB), and disk estimate (zero weight download)
+plan = catpt.plan(model, cut_layer=32, num_tokens=500_000)
 assert plan.valid, plan.reason
 
-# 2. Stream frozen layers 0..47 four at a time (unloading each group) -> .safetensors cache
+# 2. Stream frozen layers 0..31 four at a time (unloading each group) -> .safetensors cache
 cache = catpt.harvest(
     model,
     sequences,
     out_dir="./boundary_cache",
-    cut_layer=48,
-    backend="pytorch_stream",
+    cut_layer=32,
     layers_per_group=4,
     store_mode="disk",  # 2-slot ping-pong spill; use "ram" when host RAM fits
     device="cuda",
 )
 
-# 3. Load ONLY layers 48..63 + norm + lm_head with LoRA, verify step-0 logit parity, and train
+# 3. Load ONLY layers 32..39 + hyper_connection_mixer + lm_head (no PLE table or vision encoder), verify parity, & train
 tail = catpt.load_tail(model, cache, lora_r=16, lora_alpha=32.0, device="cuda")
 assert catpt.verify_parity(tail, cache).passed
 
@@ -62,12 +61,12 @@ loss.backward()
 opt.step()
 
 # 4. Export a standard PEFT LoRA directory (loadable directly into HF peft or vLLM --lora-modules)
-tail.save_peft("./qwen3_32b_lora")
+tail.save_peft("./qwen4_35b_lora")
 ```
 
 Runnable examples:
-- [`examples/hf_layer_stream.py`](examples/hf_layer_stream.py) — CLI script running the full layer-streamed harvest, parity check, training step, and PEFT export on any supported Hugging Face checkpoint.
-- [`examples/custom_plugin.py`](examples/custom_plugin.py) — self-contained CPU demo registering a custom dual-stream architecture with `catpt` in ~1 second (no changes to `catpt` required).
+- [`examples/hf_layer_stream.py`](examples/hf_layer_stream.py) — CLI script running the full layer-streamed harvest, parity check, training step, and PEFT export on `Qwen4-MoE` or any supported Hugging Face checkpoint.
+- [`examples/custom_plugin.py`](examples/custom_plugin.py) — self-contained CPU demo registering a custom layer-streamed dual-stream architecture with `catpt` in ~1 second (no changes to `catpt` required).
 
 ---
 
@@ -89,6 +88,7 @@ Before harvesting or loading a tail, `catpt` validates a versioned **`BoundarySp
 
 | Model Family / Engine | Built-in Harvester | Built-in Tail | Notes |
 |---|---|---|---|
+| **Qwen4-MoE** (`Qwen/Qwen4-35B-A3B`, `transformers>=5.26`) | `qwen4_stream` | `qwen4_moe` | Hybrid Gated DeltaNet + Sparse Attention + 4-stream HC + MoE; on-demand CPU shard lookup for layer-1 PLE table; drops PLE & vision encoder in tail |
 | **Llama, Qwen2, Qwen3, Mistral, Phi-3, OLMo-2, SmolLM3** | `pytorch_stream` | `hf_causal_lm` | 2-slot RAM/NVMe layer streaming; exact per-layer sliding-window masks; standard HF PEFT export |
 | **Same HF families via vLLM** | `vllm_hidden_states` | `hf_causal_lm` | Uses vLLM's `extract_hidden_states` (`ExampleHiddenStatesConnector`, eager + no prefix cache) |
 | **DeepSeek-V4.1-Flash (EXL3)** | `tensorfold` | `deepseek_v41` | Compressed EXL3 routed experts with All-to-All EP (`ep_dp`); supports cuts `15..19` & `20, 24, 28, 32, 36` |
