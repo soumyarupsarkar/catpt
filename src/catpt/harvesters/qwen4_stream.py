@@ -140,7 +140,9 @@ class Qwen4StreamHarvester:
         text_prefix = str(arch["text_prefix"])
         layer_prefix = str(arch["layer_prefix"])
         hc_count = int(arch["hc_count"])
-        saved_boundaries: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        # Save non-probe boundaries incrementally during streaming; retain ONLY probe states for logit streaming.
+        entries_by_id: dict[str, dict[str, Any]] = {}
+        probe_boundaries: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
 
         with _ShardTensorLoader(mdir) as loader:
             # Stage 0: load ONLY embed_tokens (cleared right before group 0).
@@ -229,10 +231,17 @@ class Qwen4StreamHarvester:
                 handle.layers.clear()
 
             def on_complete(sid: str, ids: torch.Tensor, final_state: dict[str, torch.Tensor]) -> None:
-                saved_boundaries[sid] = (
-                    ids.detach().to("cpu", dtype=torch.int32).contiguous(),
-                    final_state["hidden_states"].detach().to("cpu", dtype=torch_dtype).contiguous(),
-                )
+                ids_cpu = ids.detach().to("cpu", dtype=torch.int32).contiguous()
+                h_cpu = final_state["hidden_states"].detach().to("cpu", dtype=torch_dtype).contiguous()
+                if sid in probe_meta:
+                    probe_boundaries[sid] = (ids_cpu, h_cpu)
+                else:
+                    entries_by_id[sid] = cache.save_sample(
+                        sid,
+                        {"input_ids": ids_cpu, "hidden_states": h_cpu},
+                        spec=spec,
+                        overwrite=overwrite,
+                    )
 
             runner = LayerStreamRunner(
                 cut_layer=int(cut_layer),
@@ -255,7 +264,7 @@ class Qwen4StreamHarvester:
             probe_logits: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
             if probe_meta:
                 probe_states: dict[str, torch.Tensor] = {
-                    sid: saved_boundaries[sid][1] for sid in probe_meta
+                    sid: probe_boundaries[sid][1] for sid in probe_meta
                 }
                 tail_groups = [
                     (s, min(arch["num_layers"], s + max(1, int(layers_per_group))))
@@ -266,7 +275,7 @@ class Qwen4StreamHarvester:
                         handle = load_group(start, end)
                         try:
                             for sid in probe_meta:
-                                ids_cpu = saved_boundaries[sid][0]
+                                ids_cpu = probe_boundaries[sid][0]
                                 out_st = forward_group(handle, {"hidden_states": probe_states[sid]}, ids_cpu)
                                 probe_states[sid] = out_st["hidden_states"].detach().to("cpu", dtype=torch_dtype)
                         finally:
@@ -311,13 +320,10 @@ class Qwen4StreamHarvester:
                     if dev.type == "cuda" and torch.cuda.is_available():
                         torch.cuda.empty_cache()
 
-        entries: list[dict[str, Any]] = []
-        for sid, _, _, _ in norm_seqs:
-            ids_cpu, h_cpu = saved_boundaries[sid]
-            ref_lg = ref_pos = None
-            if sid in probe_logits:
-                ref_lg, ref_pos = probe_logits[sid]
-            entry = cache.save_sample(
+        for sid in probe_meta:
+            ids_cpu, h_cpu = probe_boundaries[sid]
+            ref_lg, ref_pos = probe_logits[sid]
+            entries_by_id[sid] = cache.save_sample(
                 sid,
                 {"input_ids": ids_cpu, "hidden_states": h_cpu},
                 spec=spec,
@@ -325,7 +331,7 @@ class Qwen4StreamHarvester:
                 reference_positions=ref_pos,
                 overwrite=overwrite,
             )
-            entries.append(entry)
+        entries = [entries_by_id[sid] for sid, _, _, _ in norm_seqs]
 
         prov = dict(provenance or {})
         prov.setdefault("harvester", self.name)

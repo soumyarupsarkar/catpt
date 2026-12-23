@@ -31,7 +31,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from ..adapter import StandardPEFTProfile, load_peft_adapter, save_peft_adapter
+from ..adapter import CATPT_CONFIG_FILENAME, StandardPEFTProfile, load_peft_adapter, save_peft_adapter
 from ..registry import resolve_model_dir
 from ..spec import (
     BoundarySample,
@@ -126,22 +126,45 @@ class _ShardTensorLoader:
         t = handle.get_tensor(key)
         return t.to(device=device)
 
-    def estimate_bytes_for_prefixes(self, prefixes: Sequence[str], exact_keys: Sequence[str] = ()) -> int:
+    def estimate_bytes_for_prefixes(
+        self,
+        prefixes: Sequence[str],
+        exact_keys: Sequence[str] = (),
+        *,
+        float_elem_bytes: int | None = None,
+        exclude_substrings: Sequence[str] = (),
+    ) -> int:
         exact_set = set(exact_keys)
         matched_by_shard: dict[Path, list[str]] = {}
         for k, shard in self._weight_map.items():
+            if exclude_substrings and any(sub in k for sub in exclude_substrings):
+                continue
             if k in exact_set or any(k.startswith(p) for p in prefixes):
                 matched_by_shard.setdefault(shard, []).append(k)
+        float_dtypes = {"F64", "F32", "BF16", "F16", "F8_E4M3", "F8_E5M2"}
+        native_sizes = {
+            "F64": 8,
+            "I64": 8,
+            "F32": 4,
+            "I32": 4,
+            "BF16": 2,
+            "F16": 2,
+            "U8": 1,
+            "I8": 1,
+            "F8_E4M3": 1,
+            "F8_E5M2": 1,
+        }
         total = 0
         for shard, keys in matched_by_shard.items():
             with safe_open(str(shard), framework="pt", device="cpu") as f:
                 for k in keys:
                     sl = f.get_slice(k)
                     shape = sl.get_shape()
-                    dtype_str = sl.get_dtype()
-                    nbytes = {"F64": 8, "I64": 8, "F32": 4, "I32": 4, "BF16": 2, "F16": 2, "U8": 1, "I8": 1, "F8_E4M3": 1}.get(
-                        str(dtype_str).upper(), 2
-                    )
+                    dtype_str = str(sl.get_dtype()).upper()
+                    if float_elem_bytes is not None and dtype_str in float_dtypes:
+                        nbytes = int(float_elem_bytes)
+                    else:
+                        nbytes = native_sizes.get(dtype_str, 2)
                     elems = 1
                     for d in shape:
                         elems *= int(d)
@@ -732,9 +755,14 @@ class HFTransformerTail(nn.Module):
 
     def load_peft(self, adapter_dir: str | Path) -> Any:
         info, tensors = load_peft_adapter(adapter_dir, profile=self.adapter_profile)
-        if info.cut_layer != self.cut_layer:
+        has_explicit_catpt = (Path(adapter_dir) / CATPT_CONFIG_FILENAME).is_file()
+        if has_explicit_catpt and info.cut_layer != self.cut_layer:
             raise ValueError(
                 f"LoRA cut_layer mismatch in {adapter_dir}: got {info.cut_layer}, expected {self.cut_layer}"
+            )
+        if not has_explicit_catpt and info.cut_layer < self.cut_layer:
+            raise ValueError(
+                f"LoRA adapter in {adapter_dir} adapts layer {info.cut_layer} before cut_layer={self.cut_layer}"
             )
         if info.r != self.lora_r:
             raise ValueError(f"LoRA rank mismatch in {adapter_dir}: got {info.r}, expected {self.lora_r}")
@@ -835,9 +863,27 @@ class HFTransformerTailPlugin:
         exact = ["model.embed_tokens.weight"] if arch["tie_word_embeddings"] else []
         try:
             with _ShardTensorLoader(resolved) as loader:
-                tail_bytes = loader.estimate_bytes_for_prefixes(prefixes, exact_keys=exact)
+                tail_bytes = loader.estimate_bytes_for_prefixes(
+                    prefixes, exact_keys=exact, float_elem_bytes=elem_b
+                )
+            weight_estimate_source = "checkpoint_shards"
         except (FileNotFoundError, OSError):
-            tail_bytes = 0
+            tc = raw_cfg.get("text_config", raw_cfg)
+            h = int(arch["hidden_size"])
+            vocab = int(arch["vocab_size"])
+            n_tail = int(arch["num_layers"]) - int(cut_layer)
+            n_heads = int(tc.get("num_attention_heads") or 1)
+            n_kv = int(tc.get("num_key_value_heads") or n_heads)
+            head_dim = int(tc.get("head_dim") or (h // max(1, n_heads)))
+            inter = int(tc.get("intermediate_size") or (4 * h))
+            q_out = n_heads * head_dim
+            kv_out = n_kv * head_dim
+            attn_p = h * (q_out + 2 * kv_out) + q_out * h
+            mlp_p = 3 * h * inter
+            norm_p = 2 * h
+            tail_params = n_tail * (attn_p + mlp_p + norm_p) + h + h * vocab
+            tail_bytes = int(tail_params) * int(elem_b)
+            weight_estimate_source = "analytical"
 
         return PlanReport(
             model_dir=str(resolved),
@@ -854,6 +900,7 @@ class HFTransformerTailPlugin:
                 "model_type": arch["model_type"],
                 "tail_layers": arch["num_layers"] - int(cut_layer),
                 "tie_word_embeddings": arch["tie_word_embeddings"],
+                "weight_estimate_source": weight_estimate_source,
             },
         )
 

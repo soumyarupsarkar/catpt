@@ -2342,7 +2342,7 @@ def test_astra_v03_regressions(tmp_path: Path) -> None:
 
 
 def test_resolve_model_dir_local_and_hf_hub_repo_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Local dirs stay zero-network; HF Hub org/repo IDs resolve lazily via snapshot_download."""
+    """Local dirs and Path objects stay zero-network; HF Hub org/repo strings resolve lazily via snapshot_download."""
     import sys
     import types
 
@@ -2350,12 +2350,19 @@ def test_resolve_model_dir_local_and_hf_hub_repo_id(tmp_path: Path, monkeypatch:
     local_dir.mkdir()
     assert catpt.resolve_model_dir(local_dir) == local_dir
 
-    # Nonexistent local paths (absolute, relative, or single-segment) raise FileNotFoundError without hitting Hub.
-    for missing in (tmp_path / "does_not_exist", "./missing_rel", "not_a_repo_id", "a/b/c"):
+    # Nonexistent local paths (including two-component relative Path("./missing/ckpt")!) MUST NEVER hit Hub.
+    for missing in (
+        tmp_path / "does_not_exist",
+        Path("./missing/checkpoint"),
+        Path("missing/checkpoint"),
+        "./missing_rel",
+        "not_a_repo_id",
+        "a/b/c",
+    ):
         with pytest.raises(FileNotFoundError):
             catpt.resolve_model_dir(missing)
 
-    # Create a tiny real Llama checkpoint to back our mocked HF Hub download.
+    # Create BOTH a config-only snapshot (no shards!) and a full snapshot for a tiny real Llama checkpoint.
     transformers = pytest.importorskip("transformers")
     torch.manual_seed(3)
     lcfg = transformers.LlamaConfig(
@@ -2367,29 +2374,57 @@ def test_resolve_model_dir_local_and_hf_hub_repo_id(tmp_path: Path, monkeypatch:
         num_key_value_heads=2,
         tie_word_embeddings=False,
     )
-    hub_snap = tmp_path / "mock_hf_snapshot"
-    transformers.LlamaForCausalLM(lcfg).to(torch.bfloat16).save_pretrained(str(hub_snap))
+    hub_full = tmp_path / "mock_hf_full"
+    transformers.LlamaForCausalLM(lcfg).to(torch.bfloat16).save_pretrained(str(hub_full))
+    hub_cfg_only = tmp_path / "mock_hf_cfg_only"
+    hub_cfg_only.mkdir()
+    (hub_cfg_only / "config.json").write_text((hub_full / "config.json").read_text(encoding="utf-8"), encoding="utf-8")
 
     calls: list[dict[str, object]] = []
 
     def fake_snapshot_download(*, repo_id: str, **kwargs: object) -> str:
         calls.append({"repo_id": repo_id, **kwargs})
-        return str(hub_snap)
+        if kwargs.get("allow_patterns"):
+            return str(hub_cfg_only)
+        return str(hub_full)
 
     fake_hub = types.ModuleType("huggingface_hub")
     fake_hub.snapshot_download = fake_snapshot_download  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hub)
 
-    # plan() requests config_only allow_patterns so it never downloads full weights.
+    # Cold-Hub plan() returns config-only dir (no shards!) and MUST produce positive analytical estimate (never 0!).
     rep = catpt.plan("MockOrg/TinyLlama-Test", cut_layer=2, num_tokens=16)
     assert rep.valid and rep.cut_layer == 2
+    assert rep.estimated_tail_weights_gib > 0.0
+    assert rep.extra["weight_estimate_source"] == "analytical"
     assert calls[-1]["repo_id"] == "MockOrg/TinyLlama-Test"
     assert calls[-1]["allow_patterns"] == ["config.json", "model.safetensors.index.json"]
 
-    # harvest() and load_tail() resolve full snapshot seamlessly.
+    # vllm_hidden_states import (raw_dump_dir=...) MUST NOT trigger full weight download!
+    raw_vllm = tmp_path / "raw_vllm_dump"
+    raw_vllm.mkdir()
+    save_file(
+        {
+            "token_ids": torch.tensor([1, 4, 7, 11, 2], dtype=torch.int32),
+            "hidden_states": torch.randn(5, 1, 32, dtype=torch.bfloat16),
+        },
+        str(raw_vllm / "p0.safetensors"),
+    )
+    calls_before_vllm = len(calls)
+    v_cache = catpt.harvest(
+        "MockOrg/TinyLlama-Test",
+        [{"id": "p0", "ids": [1, 4, 7, 11, 2]}],
+        tmp_path / "vllm_hub_cache",
+        cut_layer=2,
+        backend="vllm_hidden_states",
+        raw_dump_dir=raw_vllm,
+    )
+    assert v_cache.exists()
+    assert all("allow_patterns" in c for c in calls[calls_before_vllm:]), f"Unexpected full download: {calls[calls_before_vllm:]}"
+
+    # harvest() (pytorch_stream) and load_tail() resolve full snapshot seamlessly.
     seqs = [{"id": "p0", "ids": [1, 4, 7, 11, 2], "dump_logits": True}]
     cache = catpt.harvest("MockOrg/TinyLlama-Test", seqs, tmp_path / "hub_cache", cut_layer=2, layers_per_group=1)
     assert "allow_patterns" not in calls[-1]
     tail = catpt.load_tail("MockOrg/TinyLlama-Test", cache, lora_r=4, lora_alpha=8.0)
     assert catpt.verify_parity(tail, cache).passed
-

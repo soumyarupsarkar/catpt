@@ -8,7 +8,7 @@ It works by running the frozen early layers once to cache boundary activations, 
 
 ![catpt architecture comparing cached-activation tail training against full and suffix-only LoRA](assets/cat_architecture.png)
 
-*Demonstrated on **`DeepSeek-V4.1-Flash-1214`** (`199 GiB` quantized checkpoint trained across 2× DGX Spark at `43.6 GiB` resident / `66.3 GiB` peak each), cutting AgentDojo compromises **`22.5×`** with unchanged benign utility (`91/97`). See [systems summary](#systems--scaling-deepseek-v41-flash-1214) or the [full case study](docs/CASE_STUDY_DEEPSEEK.md).*
+*Demonstrated on **`DeepSeek-V4.1-Flash-1214`** (`199 GiB` quantized checkpoint trained across 2× DGX Spark at `43.6 GiB` resident / `66.3 GiB` peak each), cutting AgentDojo Banner compromises **`22.5×`** (`135 → 6`; `7.2×` across all attacks) with unchanged benign utility (`91/97`). See [systems summary](#systems--scaling-deepseek-v41-flash-1214) or the [full case study](docs/CASE_STUDY_DEEPSEEK.md).*
 
 ---
 
@@ -17,26 +17,28 @@ It works by running the frozen early layers once to cache boundary activations, 
 Install from GitHub with [`uv`](https://docs.astral.sh/uv/):
 
 ```bash
-uv add "catpt[hf] @ git+https://github.com/soumyarupsarkar/catpt.git"   # includes transformers + huggingface_hub
+uv add "catpt[qwen4] @ git+https://github.com/soumyarupsarkar/catpt.git"  # transformers>=5.26 + tiktoken + huggingface_hub
+# or for Llama / Qwen3 / Mistral (transformers>=4.56):
+uv add "catpt[hf] @ git+https://github.com/soumyarupsarkar/catpt.git"
 # or core runtime only (.safetensors cache, protocols, parity, streaming):
 uv add "catpt @ git+https://github.com/soumyarupsarkar/catpt.git"
 ```
 
-With a 16 GB GPU, we can serve low-bit (`~2.5 bpw` EXL3 or FITQ2) quantizations of **`Qwen/Qwen4-35B-A3B`**, but we cannot post-train it: standard BF16 LoRA needs `~75–85 GiB` of VRAM, and even 4-bit QLoRA needs `~25–35 GiB`. With `catpt`, we train the last 4 layers of 40 (`cut_layer=36`), cutting tail weights to **`7.3 GiB`** (`~10–12 GiB` total VRAM) and letting us post-train it however we'd like, entirely locally:
+With a 16 GB GPU, we can serve low-bit (`~2.5 bpw` EXL3 or FITQ2) quantizations of **`Qwen/Qwen4-35B-A3B`** (`105.8 GiB` BF16 checkpoint on disk), but we cannot post-train it: standard BF16 LoRA needs `~75–85 GiB` of VRAM (with the ~38 GiB layer-1 PLE table on CPU), and even 4-bit QLoRA needs `~25–35 GiB`. With `catpt`, we train the last 4 layers of 40 (`cut_layer=36`), cutting tail weights to **`7.3 GiB`** (est. `~10–12 GiB` total VRAM at short sequence lengths with gradient checkpointing and on-demand CPU PLE lookup) and letting us post-train it however we'd like, entirely locally:
 
 ```python
 import torch
 from transformers import AutoTokenizer
 import catpt
 
-model = "Qwen/Qwen4-35B-A3B"  # Hugging Face Hub repo ID (transformers>=5.26) or local checkpoint dir
-tok = AutoTokenizer.from_pretrained(model)
+model = "Qwen/Qwen4-35B-A3B"  # Hugging Face Hub repo ID (requires catpt[qwen4]) or local checkpoint dir
+tok = AutoTokenizer.from_pretrained(model, trust_remote_code=True)
 sequences = [
     {"id": "probe_0", "ids": tok.encode("Explain why memory bandwidth limits LLM decoding."), "dump_logits": True},
     {"id": "train_0", "ids": tok.encode("Summarize the key tradeoffs of post-training quantization.")},
 ]
 
-# 1. Dry-run feasibility, prefix-invariance, tail VRAM (~7.3 GiB), and disk estimate (zero weight download)
+# 1. Dry-run feasibility, prefix-invariance, tail weights (~7.3 GiB), and disk estimate (zero weight download)
 #    (On a 24 GB GPU, use cut_layer=32 for the last 8 layers at ~13.6 GiB weights.)
 plan = catpt.plan(model, cut_layer=36, num_tokens=500_000)
 assert plan.valid, plan.reason
@@ -53,7 +55,7 @@ cache = catpt.harvest(
 )
 
 # 3. Load ONLY layers 36..39 + hyper_connection_mixer + lm_head (no PLE table or vision encoder), verify parity, & train
-tail = catpt.load_tail(model, cache, lora_r=16, lora_alpha=32.0, device="cuda")
+tail = catpt.load_tail(model, cache, lora_r=16, lora_alpha=32.0, gradient_checkpointing=True, device="cuda")
 assert catpt.verify_parity(tail, cache).passed
 
 opt = torch.optim.AdamW(tail.trainable_parameters(), lr=1e-4)
@@ -117,7 +119,7 @@ Validate any external plugin end-to-end (planning, harvesting, HTTP zero-logits-
 
 Measured on **2× NVIDIA DGX Spark** (GB10, 128 GB unified memory each, dual-rail 200 GbE RoCEv2) fine-tuning layers `24..39` (16 full 64-head sparse-attention layers = 40% depth) of [Blackfrost `DeepSeek-V4.1-Flash-1214` (2.9 bpw EXL3, lower-refusal variant)](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw) with `r = 32`, `alpha = 64` BF16 LoRA on `wq_a`, `wq_b`, `wkv`, `wo_b` (`64` LoRA pairs, `30.4M` trainable parameters, `60.8 MB` PEFT directory):
 
-- **Downstream Penance result (`cut_layer = 24`, `v0.1`):** AgentDojo Banner compromises dropped **`22.5×`** (`135/949 → 6/949`), benign utility stayed unchanged at **`91/97`** (`93.8%`), and HarmBench+JBB overt refusal remained `2.86%` (vs. Stock's `70.95%`). Previously demonstrated on `DeepSeek-V4.1-Flash-1017` (`884 → 36` compromises across `1,898` attacks, `93/97` benign, `0.0%` refusal).
+- **Downstream Penance result (`cut_layer = 24`, `v0.1`):** AgentDojo Banner compromises dropped **`22.5×`** (`135/949 → 6/949`; aggregate compromises dropped `7.2×`, `179 → 25`), benign utility stayed unchanged at **`91/97`** (`93.8%`), and HarmBench+JBB overt refusal was `2.86%` (vs. `1.19%` on the starting checkpoint and `70.95%` on Stock). Previously demonstrated on `DeepSeek-V4.1-Flash-1017` (`884 → 36` compromises across `1,898` attacks, `93/97` benign, `0.0%` refusal).
 
 ### All-to-All Expert Parallelism (`ep_dp`) vs. DDP on 2× DGX Spark
 

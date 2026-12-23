@@ -44,10 +44,12 @@ def harvest(
     **kwargs: Any,
 ) -> BoundaryCache:
     """Harvest frozen trunk boundary state into a canonical `.safetensors` ``BoundaryCache``."""
-    resolved = resolve_model_dir(model_dir)
-    cfg = load_model_config(resolved)
+    # Resolve config-only first so import-only backends (e.g. vllm_hidden_states with raw_dump_dir
+    # or tensorfold indexing) do not unnecessarily download full model weights.
+    cfg_dir = resolve_model_dir(model_dir, config_only=True)
+    cfg = load_model_config(cfg_dir)
     h = auto_select_harvester(cfg, backend=backend)
-    return h.harvest(resolved, sequences, out_dir, cut_layer=cut_layer, **kwargs)
+    return h.harvest(model_dir, sequences, out_dir, cut_layer=cut_layer, **kwargs)
 
 
 def load_tail(

@@ -207,14 +207,24 @@ def test_qwen4_moe_sharded_ple_stream_parity_and_peft_interop(tmp_path: Path):
         assert (full_lg - tail_lg).abs().max().item() < 1e-3
     tail.set_adapter_enabled(True)
 
-    # 4. Train 1 optimization step (covering both DeltaNet layer 2 & full/indexed attention layer 3!)
+    # 4. Train 1 optimization step and assert BOTH linear_attn (layer 2) AND self_attn (layer 3) get non-zero grads!
     opt = torch.optim.AdamW(tail.trainable_parameters(), lr=5e-2)
     sample = cache.load_sample("t0")
     logits = tail.forward_sample(sample)
     loss = torch.nn.functional.cross_entropy(logits[:-1].float(), sample.input_ids[1:].long())
     loss.backward()
-    grads = [p.grad for p in tail.trainable_parameters() if p.grad is not None and p.grad.abs().sum() > 0]
-    assert len(grads) > 0
+    lin_grads = [
+        m.lora_B.grad.abs().sum().item()
+        for name, m in tail._lora_modules.items()
+        if ".linear_attn." in name and m.lora_B.grad is not None
+    ]
+    full_grads = [
+        m.lora_B.grad.abs().sum().item()
+        for name, m in tail._lora_modules.items()
+        if ".self_attn." in name and m.lora_B.grad is not None
+    ]
+    assert lin_grads and max(lin_grads) > 0.0, "linear_attn LoRA received zero grad"
+    assert full_grads and max(full_grads) > 0.0, "self_attn LoRA received zero grad"
     opt.step()
 
     # 5. Export standard PEFT directory and verify live PeftModel.from_pretrained matches adapted tail logits!
@@ -232,9 +242,24 @@ def test_qwen4_moe_sharded_ple_stream_parity_and_peft_interop(tmp_path: Path):
 
 
 def test_qwen4_text_only_and_plugin_conformance(tmp_path: Path):
-    """Verify text-only Qwen4MoeForCausalLM (split experts + unsharded PLE) + full assert_plugin_conformance."""
+    """Verify text-only Qwen4MoeForCausalLM (explicit split experts + unsharded PLE) + full assert_plugin_conformance."""
     ckpt = tmp_path / "qwen4_text"
     _build_tiny_qwen4_checkpoint(ckpt, multimodal=False, shard_ple=False, fuse_experts=False)
+    # Explicitly verify split expert keys exist (convert fused -> split if upstream saved fused)
+    st_path = ckpt / "model.safetensors"
+    sd = load_file(str(st_path), device="cpu")
+    if "model.layers.0.mlp.experts.gate_up_proj" in sd:
+        for li in range(4):
+            ep = f"model.layers.{li}.mlp.experts"
+            gu = sd.pop(f"{ep}.gate_up_proj")
+            dn = sd.pop(f"{ep}.down_proj")
+            for e in range(gu.shape[0]):
+                g, u = gu[e].chunk(2, dim=0)
+                sd[f"{ep}.{e}.gate_proj.weight"] = g.contiguous()
+                sd[f"{ep}.{e}.up_proj.weight"] = u.contiguous()
+                sd[f"{ep}.{e}.down_proj.weight"] = dn[e].contiguous()
+        save_file(sd, str(st_path))
+
     seqs = [
         {"id": "p0", "ids": [1, 5, 9, 13, 17, 21], "dump_logits": True},
         {"id": "p1", "ids": [1, 3, 6, 9, 12, 15, 18], "dump_logits": True},
@@ -247,8 +272,101 @@ def test_qwen4_text_only_and_plugin_conformance(tmp_path: Path):
         seqs,
         cut_layer=2,
         tmp_path=tmp_path / "conf",
-        harvest_kwargs={"layers_per_group": 1, "store_mode": "ram", "device": "cpu"},
+        harvest_kwargs={"layers_per_group": 2, "store_mode": "ram", "device": "cpu"},
         tail_kwargs={"lora_r": 4, "lora_alpha": 8.0, "device": "cpu"},
     )
     assert report["parity"]["passed"] is True
     assert report["delta_parity"]["passed"] is True
+
+
+def test_qwen4_astra_audit_regressions(tmp_path: Path):
+    """Regressions for Astra audit findings: wrong-cut spec, cut_layer=1 PLE-in-tail, long GDN, checkpointing, dtype override, migration, FP16 export, PEFT resave, and all-linear analytical plan."""
+    ckpt = tmp_path / "qwen4_reg"
+    full_model, layer_prefix, _ = _build_tiny_qwen4_checkpoint(ckpt, multimodal=True, shard_ple=True, fuse_experts=True)
+
+    # Sequence crossing GDN chunk length (>64 tokens)
+    long_ids = [1] + [((i * 17 + 3) % 250) + 3 for i in range(72)]
+    seqs = [
+        {"id": "long_p", "ids": long_ids, "dump_logits": True},
+        {"id": "short_t", "ids": [1, 9, 14, 22, 31, 40, 5, 8, 12]},
+    ]
+
+    # 1. cut_layer=1 (PLE lives INSIDE the tail!) + layers_per_group=2 + long GDN parity
+    cache_c1 = catpt.harvest(ckpt, seqs, tmp_path / "cache_c1", cut_layer=1, layers_per_group=2, device="cpu")
+    tail_c1 = catpt.load_tail(ckpt, cache_c1, lora_r=4, lora_alpha=8.0, device="cpu")
+    assert catpt.verify_parity(tail_c1, cache_c1, min_top1_agreement=1.0, max_mean_kl=1e-4, max_rel_l2=1e-2).passed
+
+    # 2. Wrong-cut BoundarySample MUST be rejected (P0 #1)!
+    cache_c3 = catpt.harvest(ckpt, seqs, tmp_path / "cache_c3", cut_layer=3, layers_per_group=2, device="cpu")
+    tail_c3 = catpt.load_tail(ckpt, cache_c3, lora_r=4, lora_alpha=8.0, device="cpu")
+    with pytest.raises(ValueError, match="BoundarySpec mismatch"):
+        tail_c3.forward_sample(cache_c1.load_sample("short_t"))
+
+    # 3. Compute dtype override (F32 tail on BF16 cache, P1 #11) + module `.to(dtype=torch.float32)` migration (P1 #12)
+    tail_f32 = catpt.load_tail(ckpt, cache_c1, lora_r=4, lora_alpha=8.0, dtype=torch.float32, device="cpu")
+    lg_f32 = tail_f32.forward_sample(cache_c1.load_sample("short_t"))
+    assert lg_f32.dtype == torch.float32 and torch.isfinite(lg_f32).all()
+
+    tail_c1.to(dtype=torch.float32)
+    lg_migrated = tail_c1.forward_sample(cache_c1.load_sample("short_t"))
+    assert lg_migrated.dtype == torch.float32 and torch.isfinite(lg_migrated).all()
+    assert tail_c1.layers["1"].ple.ple_embedding.ngram_embedding.weight.device.type == "cpu"
+
+    # 4. Gradient checkpointing equivalence (P2 #21)
+    torch.manual_seed(99)
+    t_no_gc = catpt.load_tail(ckpt, cache_c1, lora_r=4, lora_alpha=8.0, gradient_checkpointing=False, device="cpu")
+    torch.manual_seed(99)
+    t_gc = catpt.load_tail(ckpt, cache_c1, lora_r=4, lora_alpha=8.0, gradient_checkpointing=True, device="cpu")
+    s_t = cache_c1.load_sample("short_t")
+    l1 = torch.nn.functional.cross_entropy(t_no_gc.forward_sample(s_t)[:-1].float(), s_t.input_ids[1:].long())
+    l1.backward()
+    l2 = torch.nn.functional.cross_entropy(t_gc.forward_sample(s_t)[:-1].float(), s_t.input_ids[1:].long())
+    l2.backward()
+    assert abs(l1.item() - l2.item()) < 1e-4
+    for p1, p2 in zip(t_no_gc.trainable_parameters(), t_gc.trainable_parameters()):
+        assert torch.allclose(p1.grad.float(), p2.grad.float(), atol=1e-3, rtol=1e-2)
+
+    # 5. FP16 compute export MUST NOT quantize BF16 LoRA params through FP16 (P1 #13: 2^-26 survives!)
+    tail_f16 = catpt.load_tail(ckpt, cache_c3, lora_r=4, lora_alpha=8.0, dtype=torch.float16, device="cpu")
+    tiny_val = torch.tensor(2.0**-26, dtype=torch.bfloat16)
+    first_logical, first_mod = next(iter(tail_f16._lora_modules.items()))
+    with torch.no_grad():
+        first_mod.lora_B.fill_(tiny_val)
+    f16_peft = tail_f16.save_peft(tmp_path / "f16_peft", overwrite=True)
+    exported = load_file(str(f16_peft / "adapter_model.safetensors"))
+    first_b = exported[f"base_model.model.{first_logical}.lora_B.weight"]
+    assert first_b.dtype == torch.bfloat16 and float(first_b.abs().min().item()) > 0.0
+
+    # 6. Standard PEFT resave (no catpt_config.json) on subset targets (only q_proj at layer 3 on cut_layer=2 tail, P1 #14)
+    tail_sub = catpt.load_tail(ckpt, cache_c1, lora_r=4, lora_alpha=8.0, target_modules=("q_proj",), device="cpu")
+    sub_dir = tail_sub.save_peft(tmp_path / "sub_peft", overwrite=True)
+    (sub_dir / "catpt_config.json").unlink()
+    tail_sub.load_peft(sub_dir)  # min adapted layer is 3 >= cut_layer=1 -> MUST succeed!
+
+    # 7. Plan metric consistency (F32 vs BF16 scales ~2x, CPU PLE excluded from GPU weight at cut=1, P1 #8)
+    p_bf16 = catpt.plan(ckpt, cut_layer=1, dtype="BF16")
+    p_f32 = catpt.plan(ckpt, cut_layer=1, dtype="F32")
+    assert p_f32.estimated_tail_weights_gib > 1.8 * p_bf16.estimated_tail_weights_gib
+    assert p_bf16.extra["estimated_cpu_ple_table_gib"] >= 0.0
+
+    # 8. All-linear Qwen4 config with indexer_*=None MUST NOT crash analytical plan (P1 #9)!
+    lin_only = tmp_path / "qwen4_all_linear"
+    lin_only.mkdir()
+    raw_cfg = json.loads((ckpt / "config.json").read_text(encoding="utf-8"))
+    raw_cfg["text_config"]["layer_types"] = ["linear_attention"] * 4
+    for k in ("indexer_budget", "indexer_compress_ratio", "indexer_head_dim", "indexer_kv_heads", "indexer_n_heads"):
+        raw_cfg["text_config"][k] = None
+    (lin_only / "config.json").write_text(json.dumps(raw_cfg), encoding="utf-8")
+    p_lin = catpt.plan(lin_only, cut_layer=2, num_tokens=100)
+    assert p_lin.valid and p_lin.estimated_tail_weights_gib > 0.0
+    assert p_lin.extra["weight_estimate_source"] == "analytical"
+
+    # 9. Malformed PLE shards (missing shard_1) MUST fail loudly (P2 #21)
+    bad_ckpt = tmp_path / "bad_ple"
+    bad_ckpt.mkdir()
+    (bad_ckpt / "config.json").write_text((ckpt / "config.json").read_text(encoding="utf-8"), encoding="utf-8")
+    bad_sd = load_file(str(ckpt / "model.safetensors"), device="cpu")
+    bad_sd.pop(f"{layer_prefix}.1.ple.ple_embedding.ngram_embedding.shard_1.weight")
+    save_file(bad_sd, str(bad_ckpt / "model.safetensors"))
+    with pytest.raises(ValueError, match="Non-contiguous PLE n-gram shards"):
+        catpt.harvest(bad_ckpt, seqs, tmp_path / "bad_cache", cut_layer=2, device="cpu")

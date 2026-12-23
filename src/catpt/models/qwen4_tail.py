@@ -29,7 +29,7 @@ import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
-from ..adapter import StandardPEFTProfile, load_peft_adapter, save_peft_adapter
+from ..adapter import CATPT_CONFIG_FILENAME, StandardPEFTProfile, load_peft_adapter, save_peft_adapter
 from ..registry import resolve_model_dir
 from ..spec import (
     BoundarySample,
@@ -175,47 +175,76 @@ def build_qwen4_boundary_spec(
     )
 
 
-def _estimate_qwen4_tail_bytes_analytical(arch: Mapping[str, Any], cut_layer: int, elem_bytes: int) -> int:
-    """Analytical tail weight estimate used by ``plan()`` when checkpoint shards are not local yet."""
+def _opt_int(mapping: Mapping[str, Any], key: str, default: int) -> int:
+    val = mapping.get(key)
+    return int(default) if val is None else int(val)
+
+
+def _estimate_qwen4_tail_bytes_analytical(
+    arch: Mapping[str, Any], cut_layer: int, elem_bytes: int
+) -> tuple[int, int]:
+    """Analytical ``(resident_gpu_tail_bytes, cpu_ple_table_bytes)`` estimate when shards are not local."""
     tc = arch["text_config"]
     h = int(arch["hidden_size"])
     hc = int(arch["hc_count"])
     hc_h = hc * h
-    hc_lr = int(tc.get("hc_lowrank", 256))
+    hc_lr = _opt_int(tc, "hc_lowrank", 256)
     vocab = int(arch["vocab_size"])
-    n_experts = int(tc.get("num_experts", 256))
-    moe_inter = int(tc.get("moe_intermediate_size", 512))
-    shared_inter = int(tc.get("shared_expert_intermediate_size", 512))
+    n_experts = _opt_int(tc, "num_experts", 256)
+    moe_inter = _opt_int(tc, "moe_intermediate_size", 512)
+    shared_inter = _opt_int(tc, "shared_expert_intermediate_size", 512)
 
-    # Per-layer MoE + shared expert + 2x Hyper-Connection gated residual blocks
     moe_params = n_experts * (3 * moe_inter * h) + 3 * shared_inter * h + h * (n_experts + 1)
     hc_params = 2 * (hc_h + hc_h * hc_lr * 2 + hc_h * hc)
 
-    # Attention / Gated DeltaNet per layer
-    n_heads = int(tc.get("num_attention_heads", 16))
-    n_kv = int(tc.get("num_key_value_heads", 2))
-    head_dim = int(tc.get("head_dim", 256))
-    idx_n = int(tc.get("indexer_n_heads", 4))
-    idx_kv = int(tc.get("indexer_kv_heads", 1))
-    idx_d = int(tc.get("indexer_head_dim", 128))
-    full_attn_params = (
-        h * (n_heads * head_dim * 2 + 2 * n_kv * head_dim)
-        + (n_heads * head_dim) * h
-        + h * (idx_n + idx_kv) * idx_d
-    )
+    tail_types = arch["layer_types"][int(cut_layer) :]
+    has_full = any(t != "linear_attention" for t in tail_types)
+    has_lin = any(t == "linear_attention" for t in tail_types)
 
-    lk = int(tc.get("linear_num_key_heads", 16)) * int(tc.get("linear_key_head_dim", 128))
-    lv = int(tc.get("linear_num_value_heads", 32)) * int(tc.get("linear_value_head_dim", 128))
-    lin_attn_params = h * (2 * lk + 2 * lv + 2 * int(tc.get("linear_num_value_heads", 32))) + lv * h
+    full_attn_params = 0
+    if has_full:
+        n_heads = _opt_int(tc, "num_attention_heads", 16)
+        n_kv = _opt_int(tc, "num_key_value_heads", 2)
+        head_dim = _opt_int(tc, "head_dim", 256)
+        idx_n = _opt_int(tc, "indexer_n_heads", 0)
+        idx_kv = _opt_int(tc, "indexer_kv_heads", 0)
+        idx_d = _opt_int(tc, "indexer_head_dim", 0)
+        full_attn_params = (
+            h * (n_heads * head_dim * 2 + 2 * n_kv * head_dim)
+            + (n_heads * head_dim) * h
+            + h * (idx_n + idx_kv) * idx_d
+        )
 
-    total_params = 0
+    lin_attn_params = 0
+    if has_lin:
+        lk = _opt_int(tc, "linear_num_key_heads", 16) * _opt_int(tc, "linear_key_head_dim", 128)
+        lv = _opt_int(tc, "linear_num_value_heads", 32) * _opt_int(tc, "linear_value_head_dim", 128)
+        nv = _opt_int(tc, "linear_num_value_heads", 32)
+        conv_k = _opt_int(tc, "linear_conv_kernel_dim", 4)
+        lin_attn_params = h * (2 * lk + 2 * lv + 2 * nv) + lv * h + (2 * lk + lv) * conv_k
+
+    ple_indices = set(arch["ple_layer_indices"])
+    ple_embed_dim = _opt_int(tc, "ple_embed_dim", h)
+    ple_conv_k = _opt_int(tc, "ple_conv_kernel_size", 4)
+    ple_proj_params = ple_embed_dim * (hc_h + h) + 3 * hc_h + hc_h * ple_conv_k
+    ngram_size = _opt_int(tc, "ngram_size", 3)
+    heads_per_ngram = _opt_int(tc, "heads_per_ngram", 8)
+    ngram_base = _opt_int(tc, "ngram_vocab_size_base", 10_000_000)
+    ngram_heads = max(1, (ngram_size - 1) * heads_per_ngram)
+    ple_table_params = ngram_base * ple_embed_dim
+
+    resident_params = 0
+    cpu_ple_params = 0
     for li in range(int(cut_layer), int(arch["num_layers"])):
         ltype = arch["layer_types"][li]
-        total_params += moe_params + hc_params + (lin_attn_params if ltype == "linear_attention" else full_attn_params)
+        resident_params += moe_params + hc_params + (lin_attn_params if ltype == "linear_attention" else full_attn_params)
+        if li in ple_indices:
+            resident_params += ple_proj_params
+            cpu_ple_params += ple_table_params
 
     # Final hyper_connection_mixer + lm_head
-    total_params += (hc_h + hc_h * hc_lr * 2) + h * vocab
-    return int(total_params) * int(elem_bytes)
+    resident_params += (hc_h + hc_h * hc_lr * 2) + h * vocab
+    return int(resident_params) * int(elem_bytes), int(cpu_ple_params) * int(elem_bytes)
 
 
 class _ShardedSafetensorsNGramEmbedding(nn.Module):
@@ -290,6 +319,18 @@ class _ShardedSafetensorsNGramEmbedding(nn.Module):
         assert emb_dim is not None
         self.total_rows = offset
         self.embedding_dim = emb_dim
+
+    def _apply(self, fn: Any, recurse: bool = True) -> "_ShardedSafetensorsNGramEmbedding":
+        # Keep the dummy routing buffer on CPU across parent `.cuda()` / `.to(...)` calls,
+        # while tracking floating-point dtype conversions (e.g. `.float()` / `.bfloat16()`).
+        super()._apply(fn, recurse=recurse)
+        w = self._buffers.get("weight")
+        if w is not None:
+            if w.is_floating_point():
+                self.dtype = w.dtype
+            if w.device.type != "cpu":
+                self._buffers["weight"] = w.to(device="cpu")
+        return self
 
     def forward(self, indices: torch.Tensor) -> torch.Tensor:
         orig_shape = indices.shape
@@ -536,6 +577,7 @@ class Qwen4MoeTail(nn.Module):
         device: str | torch.device = "cpu",
         dtype: torch.dtype = torch.bfloat16,
         gradient_checkpointing: bool = False,
+        boundary_spec: BoundarySpec | None = None,
     ) -> None:
         super().__init__()
         self.model_dir = resolve_model_dir(model_dir)
@@ -558,8 +600,11 @@ class Qwen4MoeTail(nn.Module):
         self.gradient_checkpointing = bool(gradient_checkpointing)
         self.supports_ep = False
 
-        self.spec = build_qwen4_boundary_spec(
-            self.arch, self.cut_layer, dtype=torch_dtype_to_st(dtype)
+        # Preserve incoming cache spec independently of compute dtype (e.g. BF16 cache + F32 compute override).
+        self.spec = (
+            boundary_spec
+            if boundary_spec is not None
+            else build_qwen4_boundary_spec(self.arch, self.cut_layer, dtype=torch_dtype_to_st(dtype))
         )
         self.adapter_profile = StandardPEFTProfile(
             name="qwen4_moe_peft",
@@ -673,14 +718,26 @@ class Qwen4MoeTail(nn.Module):
     def trainable_parameters(self) -> list[nn.Parameter]:
         return [p for p in self.parameters() if p.requires_grad]
 
+    def _exec_device_dtype(self) -> tuple[torch.device, torch.dtype]:
+        """Derive live execution placement from resident frozen lm_head so `.cuda()` / `.to()` stay consistent."""
+        w = self.lm_head.weight
+        return w.device, w.dtype
+
     def forward_sample(
         self,
         sample: BoundarySample,
         *,
         logit_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if sample.spec is not None and sample.spec.spec_sha256() != self.spec.spec_sha256():
+            raise ValueError(
+                f"BoundarySpec mismatch on sample {sample.sample_id!r}: "
+                f"sample cut_layer={sample.spec.cut_layer} ({sample.spec.spec_sha256()[:12]}) != "
+                f"tail cut_layer={self.spec.cut_layer} ({self.spec.spec_sha256()[:12]})"
+            )
         self.spec.validate_tensors(sample.all_boundary_tensors(), source=sample.sample_id)
-        h = sample.tensors["hidden_states"].to(device=self.device, dtype=self.dtype).unsqueeze(0)
+        exec_device, exec_dtype = self._exec_device_dtype()
+        h = sample.tensors["hidden_states"].to(device=exec_device, dtype=exec_dtype).unsqueeze(0)
         if torch.is_grad_enabled() and self.gradient_checkpointing and not h.requires_grad:
             h = h.detach().requires_grad_(True)
 
@@ -690,10 +747,10 @@ class Qwen4MoeTail(nn.Module):
             self.text_model_type,
             self.rotary_emb,
             t,
-            device=self.device,
-            dtype=self.dtype,
+            device=exec_device,
+            dtype=exec_dtype,
         )
-        ple_ids = sample.input_ids.to(device=self.device, dtype=torch.long).unsqueeze(0)
+        ple_ids = sample.input_ids.to(device=exec_device, dtype=torch.long).unsqueeze(0)
 
         for li in range(self.cut_layer, self.num_layers):
             layer = self.layers[str(li)]
@@ -722,7 +779,7 @@ class Qwen4MoeTail(nn.Module):
 
         h = self.hyper_connection_mixer(h)
         if logit_indices is not None:
-            idx = logit_indices.to(device=self.device, dtype=torch.long)
+            idx = logit_indices.to(device=exec_device, dtype=torch.long)
             h = h.index_select(1, idx)
         logits = self.lm_head(h)
         return logits.squeeze(0)
@@ -730,8 +787,9 @@ class Qwen4MoeTail(nn.Module):
     def lora_state_dict(self) -> dict[str, torch.Tensor]:
         out: dict[str, torch.Tensor] = {}
         for logical, mod in sorted(self._lora_modules.items()):
-            out[f"{logical}.lora_A"] = mod.lora_A.detach().to(self.dtype).cpu().contiguous()
-            out[f"{logical}.lora_B"] = mod.lora_B.detach().to(self.dtype).cpu().contiguous()
+            # Export actual LoRA parameter tensors without routing through frozen compute dtype (e.g. FP16).
+            out[f"{logical}.lora_A"] = mod.lora_A.detach().cpu().contiguous()
+            out[f"{logical}.lora_B"] = mod.lora_B.detach().cpu().contiguous()
         return out
 
     def save_peft(
@@ -765,9 +823,14 @@ class Qwen4MoeTail(nn.Module):
 
     def load_peft(self, adapter_dir: str | Path) -> Any:
         info, tensors = load_peft_adapter(adapter_dir, profile=self.adapter_profile)
-        if info.cut_layer != self.cut_layer:
+        has_explicit_catpt = (Path(adapter_dir) / CATPT_CONFIG_FILENAME).is_file()
+        if has_explicit_catpt and info.cut_layer != self.cut_layer:
             raise ValueError(
                 f"LoRA cut_layer mismatch in {adapter_dir}: got {info.cut_layer}, expected {self.cut_layer}"
+            )
+        if not has_explicit_catpt and info.cut_layer < self.cut_layer:
+            raise ValueError(
+                f"LoRA adapter in {adapter_dir} adapts layer {info.cut_layer} before cut_layer={self.cut_layer}"
             )
         if info.r != self.lora_r:
             raise ValueError(f"LoRA rank mismatch in {adapter_dir}: got {info.r}, expected {self.lora_r}")
@@ -857,11 +920,28 @@ class Qwen4MoeTailPlugin:
             "lm_head.",
         ]
         exact = [f"{tp}.embed_tokens.weight"] if arch["tie_word_embeddings"] else []
+        ple_table_prefixes = [
+            f"{lp}.{pi}.ple.ple_embedding.ngram_embedding"
+            for pi in arch["ple_layer_indices"]
+            if pi >= int(cut_layer)
+        ]
         try:
             with _ShardTensorLoader(resolved) as loader:
-                tail_bytes = loader.estimate_bytes_for_prefixes(prefixes, exact_keys=exact)
+                tail_bytes = loader.estimate_bytes_for_prefixes(
+                    prefixes,
+                    exact_keys=exact,
+                    float_elem_bytes=elem_b,
+                    exclude_substrings=("ple.ple_embedding.ngram_embedding",),
+                )
+                cpu_ple_bytes = (
+                    loader.estimate_bytes_for_prefixes(ple_table_prefixes, float_elem_bytes=elem_b)
+                    if ple_table_prefixes
+                    else 0
+                )
+            weight_estimate_source = "checkpoint_shards"
         except (FileNotFoundError, OSError):
-            tail_bytes = _estimate_qwen4_tail_bytes_analytical(arch, int(cut_layer), elem_b)
+            tail_bytes, cpu_ple_bytes = _estimate_qwen4_tail_bytes_analytical(arch, int(cut_layer), elem_b)
+            weight_estimate_source = "analytical"
 
         ple_indices = arch["ple_layer_indices"]
         tail_types = arch["layer_types"][int(cut_layer) :]
@@ -883,6 +963,8 @@ class Qwen4MoeTailPlugin:
                 "boundary_width": arch["boundary_width"],
                 "ple_layer_indices": ple_indices,
                 "ple_excluded_from_tail": all(pi < int(cut_layer) for pi in ple_indices),
+                "estimated_cpu_ple_table_gib": round(cpu_ple_bytes / (1024**3), 3),
+                "weight_estimate_source": weight_estimate_source,
                 "linear_attention_tail_layers": sum(1 for t in tail_types if t == "linear_attention"),
                 "full_attention_tail_layers": sum(1 for t in tail_types if t != "linear_attention"),
             },
@@ -920,5 +1002,6 @@ class Qwen4MoeTailPlugin:
             model_dir=resolved,
             cut_layer=spec.cut_layer,
             dtype=dtype,
+            boundary_spec=spec,
             **kwargs,
         )

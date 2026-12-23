@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from importlib import metadata as importlib_metadata
 import json
+import os
 from pathlib import Path
 import re
 from typing import Any
@@ -155,18 +156,24 @@ def _looks_like_hf_repo_id(raw: str) -> bool:
 
 
 def resolve_model_dir(model_dir: str | Path, *, config_only: bool = False) -> Path:
-    """Resolve a local checkpoint directory or a Hugging Face Hub ``org/repo`` ID.
+    """Resolve a local checkpoint directory or a Hugging Face Hub ``org/repo`` string.
 
     Existing local directories return immediately with zero network access.
-    Non-local ``org/repo`` strings resolve via ``huggingface_hub.snapshot_download``
-    (downloading only ``config.json`` + ``model.safetensors.index.json`` when
-    ``config_only=True`` so ``catpt.plan()`` stays fast without pulling weights).
+    ``os.PathLike`` / ``Path`` inputs are treated strictly as local paths and never
+    trigger Hub downloads. Non-local ``org/repo`` strings resolve via
+    ``huggingface_hub.snapshot_download`` (downloading only ``config.json`` +
+    ``model.safetensors.index.json`` when ``config_only=True`` so ``catpt.plan()``
+    stays fast without pulling weights).
     """
+    is_pathlike = isinstance(model_dir, os.PathLike)
     p = Path(model_dir)
     if p.is_dir():
         return p
     if p.exists():
         raise NotADirectoryError(f"Expected a checkpoint directory, got non-directory path: {p}")
+
+    if is_pathlike:
+        raise FileNotFoundError(f"Checkpoint directory not found: {p}")
 
     raw = str(model_dir).strip()
     if not _looks_like_hf_repo_id(raw):

@@ -102,9 +102,11 @@ class LoRALinear(nn.Module):
         super().__init__()
         self.register_buffer("weight", base.weight.detach().contiguous(), persistent=False)
         self._state = state
-        self.scale = alpha / r
-        self.lora_A = nn.Parameter(torch.empty((r, base.in_features), dtype=torch.bfloat16))
-        self.lora_B = nn.Parameter(torch.zeros((base.out_features, r), dtype=torch.bfloat16))
+        self.lora_r = int(r)
+        self.lora_alpha = float(alpha)
+        self.scale = self.lora_alpha / self.lora_r
+        self.lora_A = nn.Parameter(torch.empty((self.lora_r, base.in_features), dtype=torch.bfloat16))
+        self.lora_B = nn.Parameter(torch.zeros((base.out_features, self.lora_r), dtype=torch.bfloat16))
         nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5.0))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -152,6 +154,11 @@ class DualStreamTail(nn.Module):
         return [p for p in self.parameters() if p.requires_grad]
 
     def forward_sample(self, sample: BoundarySample, *, logit_indices: torch.Tensor | None = None) -> torch.Tensor:
+        if sample.spec is not None and sample.spec.spec_sha256() != self.spec.spec_sha256():
+            raise ValueError(
+                f"BoundarySpec mismatch on sample {sample.sample_id!r}: "
+                f"sample cut_layer={sample.spec.cut_layer} != tail cut_layer={self.cut_layer}"
+            )
         self.spec.validate_tensors(sample.all_boundary_tensors(), source=sample.sample_id)
         h = sample.tensors["hidden_states"].to(torch.bfloat16)
         carry = sample.tensors["aux_carry"].to(torch.bfloat16)
@@ -172,10 +179,24 @@ class DualStreamTail(nn.Module):
 
     def load_peft(self, adapter_dir: str | Path, **kwargs: Any) -> Any:
         info, tensors = load_peft_adapter(adapter_dir, profile=self.adapter_profile)
+        if info.cut_layer != self.cut_layer:
+            raise ValueError(f"LoRA cut_layer mismatch: got {info.cut_layer}, expected {self.cut_layer}")
+        if info.r != self.lora_r:
+            raise ValueError(f"LoRA rank mismatch: got {info.r}, expected {self.lora_r}")
+        expected_keys = {f"{logical}.lora_{ab}" for logical in self._loras for ab in ("A", "B")}
+        if set(tensors.keys()) != expected_keys:
+            raise ValueError(f"LoRA key set mismatch in {adapter_dir}")
+        for logical, mod in self._loras.items():
+            ka, kb = f"{logical}.lora_A", f"{logical}.lora_B"
+            if tuple(tensors[ka].shape) != tuple(mod.lora_A.shape) or tuple(tensors[kb].shape) != tuple(mod.lora_B.shape):
+                raise ValueError(f"LoRA shape mismatch for {logical!r} in {adapter_dir}")
         with torch.no_grad():
             for logical, mod in self._loras.items():
-                mod.lora_A.copy_(tensors[f"{logical}.lora_A"])
-                mod.lora_B.copy_(tensors[f"{logical}.lora_B"])
+                mod.lora_A.copy_(tensors[f"{logical}.lora_A"].to(mod.lora_A.device, dtype=mod.lora_A.dtype))
+                mod.lora_B.copy_(tensors[f"{logical}.lora_B"].to(mod.lora_B.device, dtype=mod.lora_B.dtype))
+                mod.lora_alpha = float(info.lora_alpha)
+                mod.scale = float(info.scale)
+            self.lora_alpha = float(info.lora_alpha)
         return info
 
 
@@ -252,7 +273,20 @@ class DualStreamHarvester:
         def unload_group(blocks: list[DualStreamBlock]) -> None:
             blocks.clear()
 
-        boundaries: dict[str, tuple[torch.Tensor, dict[str, torch.Tensor]]] = {}
+        cache = BoundaryCache(out_dir)
+        entries_by_id: dict[str, dict[str, Any]] = {}
+        probe_boundaries: dict[str, tuple[torch.Tensor, dict[str, torch.Tensor]]] = {}
+
+        def on_complete(sid: str, ids: torch.Tensor, st: dict[str, torch.Tensor]) -> None:
+            if sid in probe_ids:
+                probe_boundaries[sid] = (ids, st)
+            else:
+                entries_by_id[sid] = cache.save_sample(
+                    sid,
+                    {"input_ids": ids, "hidden_states": st["hidden_states"], "aux_carry": st["aux_carry"]},
+                    spec=spec,
+                )
+
         runner = LayerStreamRunner(cut_layer=cut_layer, layers_per_group=layers_per_group, store_mode=store_mode)
         runner.run(
             [(sid, ids) for sid, ids, _ in seq_list],
@@ -260,37 +294,34 @@ class DualStreamHarvester:
             load_group=load_group,
             forward_group=forward_group,
             unload_group=unload_group,
-            on_sample_complete=lambda sid, ids, st: boundaries.__setitem__(sid, (ids, st)),
+            on_sample_complete=on_complete,
         )
 
         # Stream ONLY probe sequences through remaining blocks [cut_layer..L-1] + head for reference logits.
         probe_logits: dict[str, torch.Tensor] = {}
         if probe_ids:
-            p_states = {sid: dict(boundaries[sid][1]) for sid in probe_ids}
+            p_states = {sid: dict(probe_boundaries[sid][1]) for sid in probe_ids}
             with torch.no_grad():
                 for start in range(cut_layer, num_layers, layers_per_group):
                     group = load_group(start, min(num_layers, start + layers_per_group))
                     for sid in probe_ids:
-                        p_states[sid] = forward_group(group, p_states[sid], boundaries[sid][0])
+                        p_states[sid] = forward_group(group, p_states[sid], probe_boundaries[sid][0])
                     unload_group(group)
                 head = nn.Linear(hidden, vocab, bias=False).to(torch.bfloat16)
                 head.load_state_dict(_load_prefix_tensors(ckpt_file, "head."))
                 for sid in probe_ids:
                     probe_logits[sid] = head(p_states[sid]["hidden_states"][-1:]).float().squeeze(0)
 
-        cache = BoundaryCache(out_dir)
-        entries = []
-        for sid, ids, dl in seq_list:
-            st = boundaries[sid][1]
-            entries.append(
-                cache.save_sample(
-                    sid,
-                    {"input_ids": ids, "hidden_states": st["hidden_states"], "aux_carry": st["aux_carry"]},
-                    spec=spec,
-                    reference_logits=probe_logits[sid] if dl else None,
-                    reference_positions=torch.tensor([len(ids) - 1], dtype=torch.int32) if dl else None,
-                )
+        for sid in probe_ids:
+            ids, st = probe_boundaries[sid]
+            entries_by_id[sid] = cache.save_sample(
+                sid,
+                {"input_ids": ids, "hidden_states": st["hidden_states"], "aux_carry": st["aux_carry"]},
+                spec=spec,
+                reference_logits=probe_logits[sid],
+                reference_positions=torch.tensor([len(ids) - 1], dtype=torch.int32),
             )
+        entries = [entries_by_id[sid] for sid, _, _ in seq_list]
         cache.finalize_manifest(spec=spec, samples=entries, model_name=MODEL_TYPE, producer=f"{self.name}@{self.version}")
         return cache
 
