@@ -12,9 +12,12 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from pathlib import Path
 from safetensors.torch import save_file
 
-from catpt.cache import BoundaryCache, CATBIN_HEADER_FMT, CATBIN_MAGIC, sequence_ids_hash
+import catpt
+from catpt.cache import BoundaryCache, LOGITS_SUFFIX, sequence_ids_hash
+from catpt.spec import BoundarySpec, TensorSpec, standard_hidden_spec
 from catpt.exl3 import (
     SafetensorsShardReader,
     bits_from_trellis_shape,
@@ -77,80 +80,83 @@ def test_exl3_codebooks_and_batched_dequant():
     assert torch.allclose(x2.grad, x1.grad, atol=5e-2, rtol=2e-2)
 
 
-def test_boundary_cache_roundtrip(tmp_path):
+def test_boundary_cache_safetensors_roundtrip_and_http_zero_logits_fetch(tmp_path):
+    """Canonical .safetensors BoundaryCache: atomic save/finalize, HTTP streaming, and ZERO logits fetches on training load."""
+    spec = standard_hidden_spec(cut_layer=24, hidden_size=32, dtype="BF16")
+    ids = torch.arange(10, 26, dtype=torch.int32)
+    h = torch.randn(16, 32, dtype=torch.bfloat16)
+    ref_logits = torch.linspace(-2.0, 2.0, 64, dtype=torch.float32)
+    ref_pos = torch.tensor([15], dtype=torch.int32)
+
     cache = BoundaryCache(tmp_path / "bcache")
-    cache.init(cut_layer=24, model_name="deepseek-v41-keys", provenance={"variant": "keys"})
-    h = torch.randn(16, 4, 32, dtype=torch.bfloat16)
-    pre = torch.rand(16, 4, dtype=torch.float32)
-    cache.save_sample("s0", {"h": h, "pre": pre}, metadata={"len": 16})
-    loaded = cache.load_sample("s0")
-    assert torch.equal(loaded["h"], h)
-    assert torch.equal(loaded["pre"], pre)
+    entry = cache.save_sample(
+        "s00001",
+        {"input_ids": ids, "hidden_states": h},
+        spec=spec,
+        reference_logits=ref_logits,
+        reference_positions=ref_pos,
+        metadata={"len": 16},
+    )
+    assert entry["has_reference_logits"] is True
+    assert not cache.exists()  # manifest.json is NOT published until finalize_manifest() LAST!
+
+    manifest = cache.finalize_manifest(
+        spec=spec,
+        samples=[entry],
+        model_name="demo-model",
+        producer="unit-test@0.3.0",
+        provenance={"variant": "test"},
+    )
+    assert cache.exists()
     assert len(cache.list_samples()) == 1
+    assert manifest["producer_verified"] is True
 
+    # Default load_sample(include_reference=False) never reads reference logits
+    loaded = cache.load_sample("s00001", expected_spec=spec, expected_cut_layer=24)
+    assert torch.equal(loaded.input_ids, ids)
+    assert torch.equal(loaded.tensors["hidden_states"], h)
+    assert loaded.reference_logits is None
 
-def _write_synthetic_catbin(dump_dir, sid: str, cut_layer: int, t: int = 8):
-    hc, hidden, hd, ihd = 4, 16, 32, 32
-    ids = np.arange(10, 10 + t, dtype=np.int32)
-    h = torch.randn(t, hc, hidden, dtype=torch.bfloat16)
-    pre = torch.rand(t, hc, dtype=torch.float32)
-    cc = torch.randint(0, 255, (t, hd // 2), dtype=torch.uint8)
-    cs = torch.randint(0, 255, (t, hd // 16), dtype=torch.uint8)
-    ic = torch.randint(0, 255, (t, ihd // 2), dtype=torch.uint8)
-    is_ = torch.randint(0, 255, (t, ihd // 32), dtype=torch.uint8)
-    logits = np.linspace(-2.0, 2.0, 64, dtype=np.float32)
+    loaded_ref = cache.load_sample("s00001", include_reference=True, require_reference=True, expected_spec=spec)
+    assert loaded_ref.reference_logits is not None
+    assert torch.allclose(loaded_ref.reference_logits, ref_logits)
+    assert loaded_ref.reference_positions is not None and torch.equal(loaded_ref.reference_positions, ref_pos)
 
-    payload = bytearray(struct.pack(CATBIN_HEADER_FMT, CATBIN_MAGIC, cut_layer, t, hc, hidden, hd, ihd))
-    payload += ids.tobytes()
-    payload += h.view(torch.uint16).numpy().tobytes()
-    payload += pre.numpy().tobytes()
-    payload += cc.numpy().tobytes()
-    payload += cs.numpy().tobytes()
-    payload += ic.numpy().tobytes()
-    payload += is_.numpy().tobytes()
-    (dump_dir / f"{sid}.catbin").write_bytes(bytes(payload))
-    (dump_dir / f"{sid}.logits.f32").write_bytes(logits.tobytes())
-    return ids, h, pre, cc, is_, logits
-
-
-def test_catbin_roundtrip_and_http_streaming(tmp_path):
-    dump_dir = tmp_path / "catdump"
-    dump_dir.mkdir()
-    ids, h, pre, cc, is_, logits = _write_synthetic_catbin(dump_dir, "s00001", cut_layer=24)
-
-    cache = BoundaryCache(dump_dir)
-    manifest = cache.index_catbin_dir(cut_layer=24, model_name="deepseek-v41-keys")
-    assert len(manifest["samples"]) == 1
-    assert manifest["samples"][0]["has_logits"] is True
-    loaded = cache.load_sample("s00001", expected_cut_layer=24)
-    assert torch.equal(loaded["input_ids"], torch.from_numpy(ids).long())
-    assert torch.equal(loaded["h"], h)
-    assert torch.equal(loaded["pre"], pre)
-    assert torch.equal(loaded["comp_codes_20"], cc)
-    assert torch.equal(loaded["idx_scales_20"], is_)
-    assert torch.allclose(loaded["ref_logits"], torch.from_numpy(logits))
     with pytest.raises(ValueError, match="cut_layer mismatch"):
         cache.load_sample("s00001", expected_cut_layer=36)
+    with pytest.raises(ValueError, match="BoundarySpec mismatch"):
+        cache.load_sample("s00001", expected_spec=standard_hidden_spec(cut_layer=24, hidden_size=64, dtype="BF16"))
 
-    # Verify read-only HTTP streaming yields identical tensors
-    class _Quiet(SimpleHTTPRequestHandler):
-        def log_message(self, *args):
-            return
-
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(_Quiet, directory=str(dump_dir)))
-    port = httpd.server_address[1]
-    th = threading.Thread(target=httpd.serve_forever, daemon=True)
-    th.start()
-    try:
-        http_cache = BoundaryCache(f"http://127.0.0.1:{port}")
+    # HTTP sample streaming: verify identical tensors AND assert training loads fetch ZERO .logits.safetensors!
+    req_log: list[str] = []
+    with cache.serve_http(on_request=req_log.append) as base_url:
+        http_cache = BoundaryCache(base_url)
         assert http_cache.exists()
-        assert http_cache.read_manifest()["cut_layer"] == 24
-        hloaded = http_cache.load_sample("s00001", expected_cut_layer=24)
-        assert torch.equal(hloaded["h"], h)
-        assert torch.allclose(hloaded["ref_logits"], torch.from_numpy(logits))
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
+        http_cache.verify_manifest(expected_spec=spec, expected_cut_layer=24, require_producer_verified=True)
+        h_train = http_cache.load_sample("s00001", include_reference=False, expected_spec=spec)
+        assert torch.equal(h_train.tensors["hidden_states"], h)
+        assert h_train.reference_logits is None
+        assert not any(p.endswith(LOGITS_SUFFIX) for p in req_log), f"Training fetched logits: {req_log}"
+
+        # Explicit include_reference=True DOES fetch .logits.safetensors and verifies SHA-256
+        h_probe = http_cache.load_sample("s00001", include_reference=True, require_reference=True, expected_spec=spec)
+        assert h_probe.reference_logits is not None
+        assert torch.allclose(h_probe.reference_logits, ref_logits)
+        assert any(p.endswith(LOGITS_SUFFIX) for p in req_log)
+
+        # Read-only HTTP blocks all writes
+        for fn in (
+            lambda: http_cache.write_manifest({}),
+            lambda: http_cache.save_sample("x", {"input_ids": ids, "hidden_states": h}, spec=spec),
+            lambda: http_cache.index_safetensors_dir(spec=spec, model_name="m"),
+        ):
+            with pytest.raises(RuntimeError, match="read-only HTTP"):
+                fn()
+
+    # Unsafe sample IDs are rejected
+    for bad_id in ("", ".", "..", "a/b", "a\\b", "../x"):
+        with pytest.raises(ValueError, match="Unsafe sample_id"):
+            cache.save_sample(bad_id, {"input_ids": ids, "hidden_states": h}, spec=spec)
 
 
 def test_parity_gate_and_exact_threshold():
@@ -304,48 +310,165 @@ def test_hadamard_cached_under_inference_mode_supports_later_autograd():
     assert x.grad is not None and torch.isfinite(x.grad).all()
 
 
-def test_boundary_cache_validation_and_http_samples_logits(tmp_path):
-    # Safetensors enforces expected_cut_layer and rejects unsafe sample IDs
-    cache = BoundaryCache(tmp_path / "bcache")
-    cache.init(cut_layer=24, model_name="deepseek-v41-keys")
-    cache.save_sample("s0", {"h": torch.zeros(2, 4, 8, dtype=torch.bfloat16)})
-    assert cache.load_sample("s0", expected_cut_layer=24)["h"].shape == (2, 4, 8)
-    with pytest.raises(ValueError, match="cut_layer mismatch"):
-        cache.load_sample("s0", expected_cut_layer=32)
-    for bad_id in ("", ".", "..", "a/b", "a\\b", "../x"):
-        with pytest.raises(ValueError, match="Invalid sample_id"):
-            cache.save_sample(bad_id, {"h": torch.zeros(1)})
+def test_boundary_cache_integrity_producer_rebinding_and_tamper_detection(tmp_path: Path) -> None:
+    """Producer binding, rebinding refusal, duplicate location rejection, and SHA-256 tamper detection (local + HTTP)."""
+    import json
 
-    # HTTP cache finds logits under samples/ fallback and blocks writes
-    dump_root = tmp_path / "http_root"
-    samples_dir = dump_root / "samples"
-    samples_dir.mkdir(parents=True)
-    _, h, _, _, _, logits = _write_synthetic_catbin(samples_dir, "s_nested", cut_layer=24)
-    BoundaryCache(dump_root).index_catbin_dir(cut_layer=24, model_name="deepseek-v41-keys")
+    spec = standard_hidden_spec(cut_layer=24, hidden_size=16, dtype="BF16")
+    ids_x = torch.tensor([11, 22, 33, 44], dtype=torch.int32)
+    hash_x = sequence_ids_hash(ids_x)
+    ckpt_a = {"config_sha256": "aaa", "weights_fingerprint": "w_aaa"}
+    ckpt_b = {"config_sha256": "aaa", "weights_fingerprint": "w_bbb"}
+    ov_a = {"size": 100, "sha256": "ov_aaa"}
 
-    class _Quiet(SimpleHTTPRequestHandler):
-        def log_message(self, *args):
-            return
+    def _write_raw(dest_dir: Path, sid: str, ids: torch.Tensor, fill: float, logits_val: float | None = None) -> None:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        save_file(
+            {
+                "input_ids": ids.to(torch.int32),
+                "hidden_states": torch.full((ids.numel(), 16), fill, dtype=torch.bfloat16),
+            },
+            str(dest_dir / f"{sid}.safetensors"),
+            metadata={"sample_id": sid, "cut_layer": "24"},
+        )
+        if logits_val is not None:
+            save_file(
+                {
+                    "logits": torch.full((64,), logits_val, dtype=torch.float32),
+                    "positions": torch.tensor([ids.numel() - 1], dtype=torch.int32),
+                },
+                str(dest_dir / f"{sid}.logits.safetensors"),
+                metadata={"sample_id": sid, "role": "reference_logits"},
+            )
 
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(_Quiet, directory=str(dump_root)))
-    port = httpd.server_address[1]
-    th = threading.Thread(target=httpd.serve_forever, daemon=True)
-    th.start()
-    try:
-        http_cache = BoundaryCache(f"http://127.0.0.1:{port}")
-        loaded = http_cache.load_sample("s_nested", expected_cut_layer=24)
-        assert torch.equal(loaded["h"], h)
-        assert torch.allclose(loaded["ref_logits"], torch.from_numpy(logits))
-        for fn in (
-            lambda: http_cache.write_manifest({}),
-            lambda: http_cache.save_sample("x", {"h": h}),
-            lambda: http_cache.index_catbin_dir(cut_layer=24, model_name="m"),
-        ):
-            with pytest.raises(RuntimeError, match="read-only HTTP"):
-                fn()
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
+    # 1. Duplicate sample location (root + samples/) MUST be rejected
+    dup_dir = tmp_path / "dup_loc"
+    _write_raw(dup_dir, "s00000", ids_x, 1.0)
+    _write_raw(dup_dir / "samples", "s00000", ids_x, 2.0)
+    with pytest.raises(ValueError, match="Duplicate boundary file"):
+        BoundaryCache(dup_dir).index_safetensors_dir(spec=spec, model_name="m", require_producer=False)
+
+    # 2. Missing producer.json fails under require_producer=True; post-hoc is flagged unverified & refuses rebinding
+    d = tmp_path / "prod_flow"
+    _write_raw(d, "s00000", ids_x, 1.0, logits_val=1.5)
+    c = BoundaryCache(d)
+    with pytest.raises(FileNotFoundError, match="producer.json"):
+        c.index_safetensors_dir(spec=spec, model_name="A", run_fingerprint="fp_a", require_producer=True)
+    m_post = c.index_safetensors_dir(
+        spec=spec,
+        model_name="A",
+        run_fingerprint="fp_a",
+        provenance={"checkpoint_provenance": ckpt_a, "overlay_provenance": ov_a},
+        expected_sequences={"s00000": hash_x},
+        require_producer=False,
+    )
+    assert m_post["producer_verified"] is False
+    with pytest.raises(ValueError, match="producer_verified"):
+        c.verify_manifest(expected_cut_layer=24, expected_run_fingerprint="fp_a", require_producer_verified=True)
+    with pytest.raises(ValueError, match="Cannot rebind BoundaryCache"):
+        c.index_safetensors_dir(
+            spec=spec,
+            model_name="B",
+            run_fingerprint="fp_b",
+            provenance={"checkpoint_provenance": ckpt_b, "overlay_provenance": ov_a},
+            expected_sequences={"s00000": hash_x},
+            require_producer=False,
+        )
+
+    # 3. Dump-time producer.json binds digests; tampering activations or logits fails locally AND over HTTP!
+    d2 = tmp_path / "verified_cache"
+    _write_raw(d2, "s00000", ids_x, 1.0, logits_val=1.5)
+    orig_boundary = (d2 / "s00000.safetensors").read_bytes()
+    orig_logits = (d2 / "s00000.logits.safetensors").read_bytes()
+
+    c2 = BoundaryCache(d2)
+    c2.write_producer_metadata(
+        cut_layer=24,
+        producer="unit-dumper",
+        boundary_spec=spec,
+        checkpoint_provenance=ckpt_a,
+        overlay_provenance=ov_a,
+    )
+    with pytest.raises(ValueError, match="checkpoint_provenance mismatch"):
+        c2.index_safetensors_dir(
+            spec=spec,
+            model_name="B",
+            run_fingerprint="fp_b",
+            provenance={"checkpoint_provenance": ckpt_b, "overlay_provenance": ov_a},
+            expected_sequences={"s00000": hash_x},
+            require_producer=True,
+        )
+    m_ok = c2.index_safetensors_dir(
+        spec=spec,
+        model_name="A",
+        run_fingerprint="fp_a",
+        provenance={"checkpoint_provenance": ckpt_a, "overlay_provenance": ov_a},
+        expected_sequences={"s00000": hash_x},
+        require_producer=True,
+    )
+    assert m_ok["producer_verified"] is True
+
+    with c2.serve_http() as url:
+        hc = BoundaryCache(url)
+        for rdr in (c2, hc):
+            rdr.verify_manifest(
+                expected_spec=spec,
+                expected_cut_layer=24,
+                expected_run_fingerprint="fp_a",
+                expected_sequences={"s00000": hash_x},
+                require_producer_verified=True,
+            )
+            got = rdr.load_sample(
+                "s00000",
+                include_reference=True,
+                expected_spec=spec,
+                expected_run_fingerprint="fp_a",
+                expected_ids_sha256=hash_x,
+            )
+            assert torch.allclose(got.tensors["hidden_states"].float(), torch.ones(4, 16))
+            assert got.reference_logits is not None and torch.allclose(got.reference_logits, torch.full((64,), 1.5))
+
+        # Tamper boundary payload (same token IDs, different hidden_states) -> MUST reject!
+        _write_raw(d2, "s00000", ids_x, 2.0, logits_val=1.5)
+        for rdr in (c2, hc):
+            with pytest.raises(ValueError, match="SHA-256 mismatch|byte-length mismatch"):
+                rdr.load_sample("s00000", expected_spec=spec, expected_run_fingerprint="fp_a")
+
+        # Restore boundary, tamper logits -> MUST reject when include_reference=True, while training load works!
+        (d2 / "s00000.safetensors").write_bytes(orig_boundary)
+        _write_raw(d2, "s00000", ids_x, 1.0, logits_val=9.5)
+        (d2 / "s00000.safetensors").write_bytes(orig_boundary)
+        for rdr in (c2, hc):
+            with pytest.raises(ValueError, match="SHA-256 mismatch|byte-length mismatch"):
+                rdr.load_sample("s00000", include_reference=True, expected_spec=spec)
+
+        # Strip sha256 from manifest while claiming producer_verified=True -> verify_manifest MUST reject!
+        (d2 / "s00000.logits.safetensors").write_bytes(orig_logits)
+        mf = json.loads((d2 / "manifest.json").read_text(encoding="utf-8"))
+        del mf["samples"][0]["sha256"]
+        (d2 / "manifest.json").write_text(json.dumps(mf), encoding="utf-8")
+        for rdr in (BoundaryCache(d2), BoundaryCache(url)):
+            with pytest.raises(ValueError, match="digest/size mismatch against producer.json"):
+                rdr.verify_manifest(expected_cut_layer=24, expected_run_fingerprint="fp_a", require_producer_verified=True)
+
+    # 4. Unrecorded rogue .logits.safetensors is NEVER loaded for a sample without logits_file,
+    #    and standalone logits-only dumps record logits_files in producer.json
+    d_nl = tmp_path / "no_logits"
+    _write_raw(d_nl, "s0", ids_x, 1.0, logits_val=None)
+    c_nl = BoundaryCache(d_nl)
+    c_nl.write_producer_metadata(cut_layer=24, producer="unit", boundary_spec=spec)
+    c_nl.index_safetensors_dir(spec=spec, model_name="A", run_fingerprint="fp_nl", require_producer=True)
+    save_file({"logits": torch.zeros(64, dtype=torch.float32)}, str(d_nl / "s0.logits.safetensors"))
+    loaded_nl = c_nl.load_sample("s0", include_reference=True, expected_spec=spec)
+    assert loaded_nl.reference_logits is None
+
+    d_only = tmp_path / "logits_only"
+    d_only.mkdir()
+    save_file({"logits": torch.arange(16, dtype=torch.float32)}, str(d_only / "probe0.logits.safetensors"))
+    prod_l = BoundaryCache(d_only).write_producer_metadata(
+        cut_layer=24, producer="unit", lora_overlay_provenance={"size": 123, "sha256": "deadbeef"}
+    )
+    assert "probe0" in prod_l["logits_files"]
 
 
 def test_lora_load_export_strict_shapes_scale_and_serving_guard(tmp_path):
@@ -607,588 +730,6 @@ def test_exl3_overlay_codebook_replacement(tmp_path):
     reader_bad = SafetensorsShardReader(base_dir, overlay_file=ov_bad)
     with pytest.raises(ValueError, match="Ambiguous EXL3 codebook markers"):
         reader_bad.codebook(prefix)
-
-
-def test_boundary_cache_run_binding_and_stale_sample_rejection(tmp_path):
-    """Cache reuse across different runs/models or stale/orphan samples must be rejected (local + HTTP)."""
-    cache_dir = tmp_path / "cache"
-    ids_a = torch.tensor([1, 2, 3, 4], dtype=torch.long)
-    ids_b = torch.tensor([9, 8, 7, 6], dtype=torch.long)
-
-    # 1. Initialize for model A and save s00000
-    c_a = BoundaryCache(cache_dir)
-    c_a.init(cut_layer=24, model_name="model_A", run_fingerprint="fp_model_a", provenance={"model": "A"})
-    c_a.save_sample("s00000", {"h": torch.randn(4, 8, dtype=torch.bfloat16), "input_ids": ids_a})
-    stale_copy = tmp_path / "stale_s00000.safetensors"
-    stale_copy.write_bytes((cache_dir / "samples" / "s00000.safetensors").read_bytes())
-
-    # 2. Reinitializing same directory without overwrite=True must fail
-    with pytest.raises(FileExistsError, match="overwrite=True"):
-        BoundaryCache(cache_dir).init(cut_layer=24, model_name="model_B", run_fingerprint="fp_model_b")
-
-    # 3. Reinitializing with overwrite=True removes stale s00000
-    c_b = BoundaryCache(cache_dir)
-    c_b.init(
-        cut_layer=24,
-        model_name="model_B",
-        run_fingerprint="fp_model_b",
-        provenance={"model": "B"},
-        overwrite=True,
-    )
-    assert not (cache_dir / "samples" / "s00000.safetensors").exists()
-    with pytest.raises(KeyError, match="not listed in BoundaryCache manifest"):
-        c_b.load_sample("s00000")
-
-    # 4. Even if an orphan s00000 file exists on disk, unindexed loads fail
-    (cache_dir / "samples" / "s00000.safetensors").write_bytes(stale_copy.read_bytes())
-    with pytest.raises(KeyError, match="not listed in BoundaryCache manifest"):
-        c_b.load_sample("s00000")
-
-    # 5. Save valid sample under model B and validate fingerprint/token-ID checks locally
-    c_b.save_sample("s00000", {"h": torch.randn(4, 8, dtype=torch.bfloat16), "input_ids": ids_b})
-    hash_b = sequence_ids_hash(ids_b)
-
-    reader = BoundaryCache(cache_dir)
-    reader.validate_manifest(
-        expected_cut_layer=24,
-        expected_run_fingerprint="fp_model_b",
-        expected_provenance={"model": "B"},
-        expected_sequences={"s00000": hash_b},
-    )
-    with pytest.raises(ValueError, match="run_fingerprint mismatch"):
-        reader.validate_manifest(expected_cut_layer=24, expected_run_fingerprint="fp_model_a")
-    with pytest.raises(ValueError, match="sequence hash mismatch"):
-        reader.validate_manifest(expected_cut_layer=24, expected_sequences={"s00000": sequence_ids_hash(ids_a)})
-    with pytest.raises(ValueError, match="run_fingerprint mismatch"):
-        reader.load_sample("s00000", expected_cut_layer=24, expected_run_fingerprint="fp_model_a")
-    with pytest.raises(ValueError, match="token-ID hash mismatch"):
-        reader.load_sample("s00000", expected_cut_layer=24, expected_ids_sha256=sequence_ids_hash(ids_a))
-    loaded = reader.load_sample(
-        "s00000",
-        expected_cut_layer=24,
-        expected_run_fingerprint="fp_model_b",
-        expected_ids_sha256=hash_b,
-    )
-    assert torch.equal(loaded["input_ids"], ids_b)
-
-    # 6. index_catbin_dir validates exact expected_sequences (rejects missing, extra, or wrong tokens)
-    #    and enforces manifest + per-sample checks over BOTH local FS and HTTP streaming
-    cb_dir = tmp_path / "catbin_bound"
-    cb_dir.mkdir()
-    ids_np, *_ = _write_synthetic_catbin(cb_dir, "s00000", cut_layer=24, t=4)
-    want_hash = sequence_ids_hash(ids_np)
-
-    cb = BoundaryCache(cb_dir)
-    with pytest.raises(ValueError, match="token-ID mismatch"):
-        cb.index_catbin_dir(
-            cut_layer=24, model_name="m", run_fingerprint="fp_cb", expected_sequences={"s00000": "0" * 64}
-        )
-    with pytest.raises(ValueError, match="sample set mismatch"):
-        cb.index_catbin_dir(
-            cut_layer=24,
-            model_name="m",
-            run_fingerprint="fp_cb",
-            expected_sequences={"s00000": want_hash, "s00001": want_hash},
-        )
-    manifest = cb.index_catbin_dir(
-        cut_layer=24, model_name="m", run_fingerprint="fp_cb", expected_sequences={"s00000": want_hash}
-    )
-    assert manifest["run_fingerprint"] == "fp_cb"
-    by_id = {s["id"]: s for s in manifest["samples"]}
-    assert by_id["s00000"]["ids_sha256"] == want_hash
-
-    class _Quiet(SimpleHTTPRequestHandler):
-        def log_message(self, format, *args):
-            pass
-
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(_Quiet, directory=str(cb_dir)))
-    t = threading.Thread(target=srv.serve_forever, daemon=True)
-    t.start()
-    try:
-        http_cb = BoundaryCache(f"http://127.0.0.1:{srv.server_address[1]}")
-        for rdr in (BoundaryCache(cb_dir), http_cb):
-            rdr.validate_manifest(
-                expected_cut_layer=24,
-                expected_run_fingerprint="fp_cb",
-                expected_sequences={"s00000": want_hash},
-            )
-            with pytest.raises(ValueError, match="run_fingerprint mismatch"):
-                rdr.validate_manifest(expected_cut_layer=24, expected_run_fingerprint="fp_wrong")
-            with pytest.raises(ValueError, match="sequence hash mismatch"):
-                rdr.validate_manifest(expected_cut_layer=24, expected_sequences={"s00000": "0" * 64})
-            with pytest.raises(ValueError, match="run_fingerprint mismatch"):
-                rdr.load_sample("s00000", expected_cut_layer=24, expected_run_fingerprint="fp_wrong")
-            with pytest.raises(ValueError, match="token-ID hash mismatch"):
-                rdr.load_sample("s00000", expected_cut_layer=24, expected_ids_sha256="0" * 64)
-            out_cb = rdr.load_sample(
-                "s00000",
-                expected_cut_layer=24,
-                expected_run_fingerprint="fp_cb",
-                expected_ids_sha256=want_hash,
-            )
-            assert torch.equal(out_cb["input_ids"], torch.from_numpy(ids_np).to(torch.long))
-
-        # Drop an unexpected extra .catbin file: rejected both as orphan load (local+HTTP) and on re-index
-        _write_synthetic_catbin(cb_dir, "s99999", cut_layer=24, t=4)
-        for rdr in (BoundaryCache(cb_dir), http_cb):
-            with pytest.raises(KeyError, match="not listed in BoundaryCache manifest"):
-                rdr.load_sample("s99999")
-    finally:
-        srv.shutdown()
-        srv.server_close()
-
-    with pytest.raises(ValueError, match="sample set mismatch"):
-        cb.index_catbin_dir(
-            cut_layer=24, model_name="m", run_fingerprint="fp_cb", expected_sequences={"s00000": want_hash}
-        )
-
-
-def _write_catbin_with_fill(dest_dir, sid: str, cut_layer: int, ids: np.ndarray, h_fill: float, logits_val: float | None = None):
-    t = int(ids.shape[0])
-    hc, hidden, hd, ihd = 4, 16, 32, 32
-    h = torch.full((t, hc, hidden), h_fill, dtype=torch.bfloat16)
-    pre = torch.full((t, hc), 0.25, dtype=torch.float32)
-    payload = bytearray(struct.pack(CATBIN_HEADER_FMT, CATBIN_MAGIC, cut_layer, t, hc, hidden, hd, ihd))
-    payload += ids.astype(np.int32).tobytes()
-    payload += h.view(torch.uint16).numpy().tobytes()
-    payload += pre.numpy().tobytes()
-    payload += np.zeros((t, hd // 2), dtype=np.uint8).tobytes()
-    payload += np.zeros((t, hd // 16), dtype=np.uint8).tobytes()
-    payload += np.zeros((t, ihd // 2), dtype=np.uint8).tobytes()
-    payload += np.zeros((t, ihd // 32), dtype=np.uint8).tobytes()
-    (dest_dir / f"{sid}.catbin").write_bytes(bytes(payload))
-    if logits_val is not None:
-        (dest_dir / f"{sid}.logits.f32").write_bytes(np.full(64, logits_val, dtype=np.float32).tobytes())
-
-
-def test_catbin_canonical_paths_and_duplicate_location_rejection(tmp_path):
-    """Local and HTTP readers must resolve the exact manifest-indexed path; duplicate locations must fail."""
-    ids_x = np.array([11, 22, 33, 44], dtype=np.int32)
-    hash_x = sequence_ids_hash(ids_x)
-
-    class _Quiet(SimpleHTTPRequestHandler):
-        def log_message(self, format, *args):
-            pass
-
-    def _serve_and_check(cache_dir, expected_rel, expected_fill, expected_logit):
-        srv = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(_Quiet, directory=str(cache_dir)))
-        th = threading.Thread(target=srv.serve_forever, daemon=True)
-        th.start()
-        try:
-            local_c = BoundaryCache(cache_dir)
-            http_c = BoundaryCache(f"http://127.0.0.1:{srv.server_address[1]}")
-            manifest = local_c.read_manifest()
-            by_id = {s["id"]: s for s in manifest["samples"]}
-            assert by_id["s00000"]["file"] == expected_rel
-            for rdr in (local_c, http_c):
-                got = rdr.load_sample(
-                    "s00000",
-                    expected_cut_layer=24,
-                    expected_run_fingerprint="fp_loc",
-                    expected_ids_sha256=hash_x,
-                )
-                assert torch.allclose(got["h"].float(), torch.full_like(got["h"].float(), expected_fill))
-                assert torch.allclose(got["ref_logits"], torch.full((64,), expected_logit, dtype=torch.float32))
-        finally:
-            srv.shutdown()
-            srv.server_close()
-
-    # 1. Root-only layout
-    root_only = tmp_path / "root_only"
-    root_only.mkdir()
-    _write_catbin_with_fill(root_only, "s00000", 24, ids_x, h_fill=1.0, logits_val=1.5)
-    BoundaryCache(root_only).index_catbin_dir(
-        cut_layer=24, model_name="m", run_fingerprint="fp_loc", expected_sequences={"s00000": hash_x}
-    )
-    _serve_and_check(root_only, "s00000.catbin", 1.0, 1.5)
-
-    # 2. samples/-only layout
-    sub_only = tmp_path / "sub_only"
-    (sub_only / "samples").mkdir(parents=True)
-    _write_catbin_with_fill(sub_only / "samples", "s00000", 24, ids_x, h_fill=2.0, logits_val=2.5)
-    BoundaryCache(sub_only).index_catbin_dir(
-        cut_layer=24, model_name="m", run_fingerprint="fp_loc", expected_sequences={"s00000": hash_x}
-    )
-    _serve_and_check(sub_only, "samples/s00000.catbin", 2.0, 2.5)
-
-    # 3. Mixed non-overlapping layout (s00000 in root, s00001 in samples/): both readers agree per sample
-    mixed_ok = tmp_path / "mixed_ok"
-    (mixed_ok / "samples").mkdir(parents=True)
-    ids_y = np.array([55, 66, 77, 88], dtype=np.int32)
-    hash_y = sequence_ids_hash(ids_y)
-    _write_catbin_with_fill(mixed_ok, "s00000", 24, ids_x, h_fill=1.0, logits_val=1.0)
-    _write_catbin_with_fill(mixed_ok / "samples", "s00001", 24, ids_y, h_fill=2.0, logits_val=2.0)
-    BoundaryCache(mixed_ok).index_catbin_dir(
-        cut_layer=24,
-        model_name="m",
-        run_fingerprint="fp_mixed",
-        expected_sequences={"s00000": hash_x, "s00001": hash_y},
-    )
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(_Quiet, directory=str(mixed_ok)))
-    th = threading.Thread(target=srv.serve_forever, daemon=True)
-    th.start()
-    try:
-        for rdr in (BoundaryCache(mixed_ok), BoundaryCache(f"http://127.0.0.1:{srv.server_address[1]}")):
-            g0 = rdr.load_sample("s00000", expected_cut_layer=24, expected_run_fingerprint="fp_mixed", expected_ids_sha256=hash_x)
-            g1 = rdr.load_sample("s00001", expected_cut_layer=24, expected_run_fingerprint="fp_mixed", expected_ids_sha256=hash_y)
-            assert torch.allclose(g0["h"].float(), torch.full_like(g0["h"].float(), 1.0))
-            assert torch.allclose(g1["h"].float(), torch.full_like(g1["h"].float(), 2.0))
-    finally:
-        srv.shutdown()
-        srv.server_close()
-
-    # 4. Mixed-layout duplicate sample ID (identical token IDs X, hidden states 1 vs 2) MUST be rejected
-    dup_dir = tmp_path / "dup_mixed"
-    (dup_dir / "samples").mkdir(parents=True)
-    _write_catbin_with_fill(dup_dir, "s00000", 24, ids_x, h_fill=1.0)
-    _write_catbin_with_fill(dup_dir / "samples", "s00000", 24, ids_x, h_fill=2.0)
-    with pytest.raises(ValueError, match="Conflicting duplicate sample_id"):
-        BoundaryCache(dup_dir).index_catbin_dir(
-            cut_layer=24, model_name="m", run_fingerprint="fp_dup", expected_sequences={"s00000": hash_x}
-        )
-
-
-def test_producer_metadata_verification_and_rebinding_refusal(tmp_path):
-    """Producer identity is verified on bind; incompatible rebinding and post-hoc spoofing are rejected."""
-    ids_x = np.array([1, 2, 3, 4], dtype=np.int32)
-    hash_x = sequence_ids_hash(ids_x)
-    ckpt_a = {"config_sha256": "aaa", "weights_fingerprint": "w_aaa"}
-    ckpt_b = {"config_sha256": "aaa", "weights_fingerprint": "w_bbb"}
-    ov_a = {"size": 100, "sha256": "ov_aaa"}
-
-    d = tmp_path / "prod_cache"
-    d.mkdir()
-    _write_catbin_with_fill(d, "s00000", 24, ids_x, h_fill=1.0)
-    cache = BoundaryCache(d)
-
-    # Without producer.json, require_producer=True fails; require_producer=False marks producer_verified=False
-    with pytest.raises(FileNotFoundError, match="producer.json"):
-        cache.index_catbin_dir(
-            cut_layer=24,
-            model_name="A",
-            run_fingerprint="fp_a",
-            provenance={"checkpoint_provenance": ckpt_a, "overlay_provenance": ov_a},
-            expected_sequences={"s00000": hash_x},
-            require_producer=True,
-        )
-    m_post = cache.index_catbin_dir(
-        cut_layer=24,
-        model_name="A",
-        run_fingerprint="fp_a",
-        provenance={"checkpoint_provenance": ckpt_a, "overlay_provenance": ov_a},
-        expected_sequences={"s00000": hash_x},
-        require_producer=False,
-    )
-    assert m_post["producer_verified"] is False
-    assert m_post["binding_mode"] == "post_hoc_unverified"
-    with pytest.raises(ValueError, match="producer_verified"):
-        cache.validate_manifest(expected_cut_layer=24, expected_run_fingerprint="fp_a", require_producer_verified=True)
-
-    # Incompatible rebinding of already-bound cache to B MUST fail even with identical tokens
-    with pytest.raises(ValueError, match="Cannot rebind BoundaryCache"):
-        cache.index_catbin_dir(
-            cut_layer=24,
-            model_name="B",
-            run_fingerprint="fp_b",
-            provenance={"checkpoint_provenance": ckpt_b, "overlay_provenance": ov_a},
-            expected_sequences={"s00000": hash_x},
-            require_producer=False,
-        )
-
-    # Fresh dump with dump-time producer.json for A
-    d2 = tmp_path / "prod_verified"
-    d2.mkdir()
-    _write_catbin_with_fill(d2, "s00000", 24, ids_x, h_fill=1.0)
-    c2 = BoundaryCache(d2)
-    c2.write_producer_metadata(
-        cut_layer=24,
-        producer="unit-dumper",
-        checkpoint_provenance=ckpt_a,
-        overlay_provenance=ov_a,
-    )
-    # Binding as B fails against A's producer.json
-    with pytest.raises(ValueError, match="Producer checkpoint mismatch"):
-        c2.index_catbin_dir(
-            cut_layer=24,
-            model_name="B",
-            run_fingerprint="fp_b",
-            provenance={"checkpoint_provenance": ckpt_b, "overlay_provenance": ov_a},
-            expected_sequences={"s00000": hash_x},
-            require_producer=True,
-        )
-    # Binding as A succeeds with producer_verified=True and passes strict validate_manifest
-    m_ok = c2.index_catbin_dir(
-        cut_layer=24,
-        model_name="A",
-        run_fingerprint="fp_a",
-        provenance={"checkpoint_provenance": ckpt_a, "overlay_provenance": ov_a},
-        expected_sequences={"s00000": hash_x},
-        require_producer=True,
-    )
-    assert m_ok["producer_verified"] is True
-    assert m_ok["binding_mode"] == "producer_verified"
-    c2.validate_manifest(expected_cut_layer=24, expected_run_fingerprint="fp_a", require_producer_verified=True)
-    # Idempotent re-index for A still succeeds, while rebinding to B fails
-    c2.index_catbin_dir(
-        cut_layer=24,
-        model_name="A",
-        run_fingerprint="fp_a",
-        provenance={"checkpoint_provenance": ckpt_a, "overlay_provenance": ov_a},
-        expected_sequences={"s00000": hash_x},
-        require_producer=True,
-    )
-    with pytest.raises(ValueError, match="Cannot rebind BoundaryCache"):
-        c2.index_catbin_dir(
-            cut_layer=24,
-            model_name="B",
-            run_fingerprint="fp_b",
-            provenance={"checkpoint_provenance": ckpt_b, "overlay_provenance": ov_a},
-            expected_sequences={"s00000": hash_x},
-            require_producer=True,
-        )
-
-
-def test_load_sample_verifies_consumed_catbin_and_logits_digests_local_and_http(tmp_path):
-    """Ordinary local & HTTP load_sample must reject tampered activations or ref logits against recorded SHA-256s."""
-    import json
-
-    ids_x = np.array([7, 8, 9, 10], dtype=np.int32)
-    hash_x = sequence_ids_hash(ids_x)
-    ckpt_a = {"config_sha256": "aaa", "weights_fingerprint": "w_aaa"}
-    ov_a = {"size": 100, "sha256": "ov_aaa"}
-
-    d = tmp_path / "integrity_cache"
-    d.mkdir()
-    _write_catbin_with_fill(d, "s00000", 24, ids_x, h_fill=1.0, logits_val=1.5)
-    orig_catbin = (d / "s00000.catbin").read_bytes()
-    orig_logits = (d / "s00000.logits.f32").read_bytes()
-
-    local_cache = BoundaryCache(d)
-    local_cache.write_producer_metadata(
-        cut_layer=24,
-        producer="unit-dumper",
-        checkpoint_provenance=ckpt_a,
-        overlay_provenance=ov_a,
-    )
-    manifest = local_cache.index_catbin_dir(
-        cut_layer=24,
-        model_name="A",
-        run_fingerprint="fp_a",
-        provenance={"checkpoint_provenance": ckpt_a, "overlay_provenance": ov_a},
-        expected_sequences={"s00000": hash_x},
-        require_producer=True,
-    )
-    assert manifest["samples"][0]["catbin_sha256"]
-    assert manifest["samples"][0]["logits_sha256"]
-
-    class _Quiet(SimpleHTTPRequestHandler):
-        def log_message(self, *args):
-            return
-
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(_Quiet, directory=str(d)))
-    th = threading.Thread(target=srv.serve_forever, daemon=True)
-    th.start()
-    try:
-        http_cache = BoundaryCache(f"http://127.0.0.1:{srv.server_address[1]}")
-
-        # 1. Valid freshly bound cache validates and loads cleanly both locally and over HTTP
-        for rdr in (local_cache, http_cache):
-            rdr.validate_manifest(
-                expected_cut_layer=24,
-                expected_run_fingerprint="fp_a",
-                expected_sequences={"s00000": hash_x},
-                require_producer_verified=True,
-            )
-            loaded = rdr.load_sample(
-                "s00000",
-                expected_cut_layer=24,
-                expected_run_fingerprint="fp_a",
-                expected_ids_sha256=hash_x,
-            )
-            assert torch.allclose(loaded["h"].float(), torch.full_like(loaded["h"].float(), 1.0))
-            assert torch.allclose(loaded["ref_logits"], torch.full_like(loaded["ref_logits"], 1.5))
-
-        # 2. Same-header, same-token-ID activation replacement (1.0 -> 2.0) MUST be rejected on consumption
-        _write_catbin_with_fill(d, "s00000", 24, ids_x, h_fill=2.0, logits_val=1.5)
-        for rdr in (local_cache, http_cache):
-            with pytest.raises(ValueError, match="CATBIN SHA-256 mismatch"):
-                rdr.load_sample(
-                    "s00000",
-                    expected_cut_layer=24,
-                    expected_run_fingerprint="fp_a",
-                    expected_ids_sha256=hash_x,
-                )
-
-        # 3. Restore valid .catbin and tamper with .logits.f32 -> MUST be rejected on consumption
-        (d / "s00000.catbin").write_bytes(orig_catbin)
-        (d / "s00000.logits.f32").write_bytes(np.full(32, 9.5, dtype=np.float32).tobytes())
-        for rdr in (local_cache, http_cache):
-            with pytest.raises(ValueError, match="Reference logits SHA-256 mismatch"):
-                rdr.load_sample(
-                    "s00000",
-                    expected_cut_layer=24,
-                    expected_run_fingerprint="fp_a",
-                    expected_ids_sha256=hash_x,
-                )
-
-        # 4. Missing .logits.f32 when logits_sha256 is recorded -> MUST be rejected
-        (d / "s00000.logits.f32").unlink()
-        for rdr in (local_cache, http_cache):
-            with pytest.raises(FileNotFoundError, match="Reference logits sidecar missing"):
-                rdr.load_sample(
-                    "s00000",
-                    expected_cut_layer=24,
-                    expected_run_fingerprint="fp_a",
-                    expected_ids_sha256=hash_x,
-                )
-
-        # 5. Stripping catbin_sha256 from manifest.json while claiming producer_verified=True MUST fail validate_manifest
-        (d / "s00000.logits.f32").write_bytes(orig_logits)
-        orig_manifest_text = (d / "manifest.json").read_text(encoding="utf-8")
-        stripped = json.loads(orig_manifest_text)
-        del stripped["samples"][0]["catbin_sha256"]
-        (d / "manifest.json").write_text(json.dumps(stripped), encoding="utf-8")
-        for rdr in (BoundaryCache(d), BoundaryCache(f"http://127.0.0.1:{srv.server_address[1]}")):
-            with pytest.raises(ValueError, match="catbin_sha256 mismatch against producer.json"):
-                rdr.validate_manifest(
-                    expected_cut_layer=24,
-                    expected_run_fingerprint="fp_a",
-                    require_producer_verified=True,
-                )
-
-        # 6. Explicit legacy compatibility: manifest without catbin_sha256/logits_sha256 still loads when not producer-verified
-        legacy_dir = tmp_path / "legacy_nodigest"
-        legacy_dir.mkdir()
-        _write_catbin_with_fill(legacy_dir, "s00000", 24, ids_x, h_fill=3.0, logits_val=3.5)
-        (legacy_dir / "manifest.json").write_text(
-            json.dumps(
-                {
-                    "format": "catpt-boundary-cache-v1",
-                    "model_name": "legacy",
-                    "cut_layer": 24,
-                    "samples": [{"id": "s00000", "file": "s00000.catbin", "format": "catbin01", "ids_sha256": hash_x}],
-                }
-            ),
-            encoding="utf-8",
-        )
-        leg_out = BoundaryCache(legacy_dir).load_sample("s00000", expected_cut_layer=24)
-        assert torch.allclose(leg_out["h"].float(), torch.full_like(leg_out["h"].float(), 3.0))
-        assert torch.allclose(leg_out["ref_logits"], torch.full_like(leg_out["ref_logits"], 3.5))
-    finally:
-        srv.shutdown()
-        srv.server_close()
-
-
-def test_catbin02_fp8_kv_roundtrip_and_indexing(tmp_path: Path) -> None:
-    """Verify CATBIN02 (upstream TensorFold fp8_bf16 KV + FP8 index keys) decoding, indexing, and tamper checks."""
-    import json
-
-    from catpt.cache import CATBIN02_MAGIC, CATBIN_HEADER_FMT, BoundaryCache, sequence_ids_hash
-
-    d = tmp_path / "catbin02"
-    d.mkdir()
-    t, hc, hidden, head_dim, idx_dim = 3, 4, 8, 512, 128
-    ids = np.array([101, 202, 303], dtype="<i4")
-    h_bf16 = torch.full((t, hc, hidden), 1.5, dtype=torch.bfloat16)
-    pre_f32 = torch.full((t, hc), 0.25, dtype=torch.float32)
-
-    # Encode known fp8_bf16 KV rows: 7 tiles of 64 NoPE e4m3 values with scale 2^(129-127)=4.0, plus 64 bf16 RoPE dims
-    comp_v = np.zeros((t, 576), dtype=np.uint8)
-    comp_s = np.zeros((t, 8), dtype=np.uint8)
-    nope_q = torch.full((t, 448), 1.5, dtype=torch.float8_e4m3fn).view(torch.uint8).numpy()
-    rope_u16 = torch.full((t, 64), -2.25, dtype=torch.bfloat16).view(torch.uint16).numpy()
-    comp_v[:, :448] = nope_q
-    comp_v[:, 448:576] = rope_u16.view(np.uint8)
-    comp_s[:, :7] = 129  # 2^(129 - 127) = 4.0 -> 1.5 * 4.0 = 6.0
-
-    # Encode known FP8 index keys: 128 e4m3 values = 2.0, scale = 0.5 -> 1.0
-    idx_k = np.zeros((t, 132), dtype=np.uint8)
-    idx_k[:, :128] = torch.full((t, 128), 2.0, dtype=torch.float8_e4m3fn).view(torch.uint8).numpy()
-    idx_k[:, 128:132] = np.full((t, 1), 0.5, dtype="<f4").view(np.uint8)
-
-    hdr = struct.pack(CATBIN_HEADER_FMT, CATBIN02_MAGIC, 24, t, hc, hidden, head_dim, idx_dim)
-    payload = (
-        hdr
-        + ids.tobytes()
-        + h_bf16.view(torch.uint16).numpy().tobytes()
-        + pre_f32.numpy().tobytes()
-        + comp_v.tobytes()
-        + comp_s.tobytes()
-        + idx_k.tobytes()
-    )
-    (d / "p000.catbin").write_bytes(payload)
-
-    cache = BoundaryCache(d)
-    cache.index_catbin_dir(
-        model_name="dsv41-1214",
-        cut_layer=24,
-        run_fingerprint="fp_1214",
-        expected_sequences={"p000": sequence_ids_hash(ids)},
-    )
-    meta = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
-    assert meta["samples"][0]["format"] == "catbin02"
-
-    loaded = cache.load_sample(
-        "p000",
-        expected_cut_layer=24,
-        expected_run_fingerprint="fp_1214",
-        expected_ids_sha256=sequence_ids_hash(ids),
-    )
-    assert loaded["comp_kv_20"].shape == (t, 512)
-    assert loaded["comp_kv_20"].dtype == torch.bfloat16
-    assert torch.allclose(loaded["comp_kv_20"][:, :448].float(), torch.full((t, 448), 6.0))
-    assert torch.allclose(loaded["comp_kv_20"][:, 448:].float(), torch.full((t, 64), -2.25))
-    assert loaded["idx_k_20"].shape == (t, 128)
-    assert loaded["idx_k_20"].dtype == torch.bfloat16
-    assert torch.allclose(loaded["idx_k_20"].float(), torch.full((t, 128), 1.0))
-
-    # Flip one KV byte -> SHA-256 tamper check MUST reject
-    tampered = bytearray(payload)
-    tampered[-10] ^= 0x01
-    (d / "p000.catbin").write_bytes(bytes(tampered))
-    with pytest.raises(ValueError, match="CATBIN SHA-256 mismatch"):
-        cache.load_sample(
-            "p000",
-            expected_cut_layer=24,
-            expected_run_fingerprint="fp_1214",
-            expected_ids_sha256=sequence_ids_hash(ids),
-        )
-
-    # Finding #8: direct_writer MUST reject catbin02 samples under require_producer_verified=True
-    (d / "p000.catbin").write_bytes(payload)
-    spoof = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
-    spoof["binding_mode"] = "direct_writer"
-    spoof["producer_verified"] = True
-    (d / "manifest.json").write_text(json.dumps(spoof), encoding="utf-8")
-    with pytest.raises(ValueError, match="non-safetensors"):
-        BoundaryCache(d).validate_manifest(expected_cut_layer=24, require_producer_verified=True)
-
-    # Finding #9: unexpected logits sidecar when producer recorded logits_sha256=None MUST fail,
-    # and standalone logits-only dumps MUST record logits_files in producer.json
-    d_nologits = tmp_path / "catbin02_nologits"
-    d_nologits.mkdir()
-    (d_nologits / "p000.catbin").write_bytes(payload)
-    c_nl = BoundaryCache(d_nologits)
-    c_nl.write_producer_metadata(cut_layer=24, producer="unit-dumper")
-    (d_nologits / "p000.logits.f32").write_bytes(np.zeros(16, dtype=np.float32).tobytes())
-    with pytest.raises(ValueError, match="Producer logits SHA-256 mismatch"):
-        c_nl.index_catbin_dir(
-            model_name="dsv41-1214",
-            cut_layer=24,
-            run_fingerprint="fp_nl",
-            require_producer=True,
-        )
-
-    d_only_logits = tmp_path / "logits_only"
-    d_only_logits.mkdir()
-    (d_only_logits / "probe0.logits.f32").write_bytes(np.arange(16, dtype=np.float32).tobytes())
-    prod_l = BoundaryCache(d_only_logits).write_producer_metadata(
-        cut_layer=24,
-        producer="unit-dumper",
-        lora_overlay_provenance={"size": 123, "sha256": "deadbeef"},
-    )
-    assert "probe0" in prod_l["logits_files"]
-    assert prod_l["logits_files"]["probe0"]["size"] == 64
 
 
 def _make_tiny_exl3_dsv41_checkpoint(ckpt_dir, *, n_experts: int = 6, layers: int = 26, cut_layer: int = 24):
@@ -1722,46 +1263,6 @@ def test_peft_adapter_validation_digest_and_legacy_conversion(tmp_path):
         convert_legacy_to_peft(bad_legacy, tmp_path / "should_fail")
 
 
-def test_producer_bound_cache_ignores_unrecorded_logits_and_checks_magic(tmp_path: Path) -> None:
-    """M3 regression: producer-bound samples without logits_file never consume adjacent .logits.f32,
-    and manifest format label must match actual CATBIN magic bytes.
-    """
-    import json
-    from catpt.cache import CATBIN02_MAGIC, CATBIN_HEADER_FMT, BoundaryCache
-
-    d = tmp_path / "catbin02_bound"
-    d.mkdir()
-    t, hc, hidden, head_dim, idx_dim = 4, 4, 16, 128, 32
-    ids = np.arange(1, t + 1, dtype="<i4")
-    h = np.zeros((t, hc, hidden), dtype=np.uint16)
-    pre = np.ones((t, hc), dtype="<f4")
-    comp_v = np.zeros((t, 64 + 128), dtype=np.uint8)
-    comp_s = np.full((t, 8), 127, dtype=np.uint8)
-    idx_k = np.zeros((t, idx_dim + 4), dtype=np.uint8)
-    hdr = struct.pack(CATBIN_HEADER_FMT, CATBIN02_MAGIC, 24, t, hc, hidden, head_dim, idx_dim)
-    (d / "s0.catbin").write_bytes(
-        hdr + ids.tobytes() + h.tobytes() + pre.tobytes() + comp_v.tobytes() + comp_s.tobytes() + idx_k.tobytes()
-    )
-
-    cache = BoundaryCache(d)
-    cache.write_producer_metadata(cut_layer=24, producer="unit-test")
-    cache.index_catbin_dir(model_name="dsv41-test", cut_layer=24, run_fingerprint="fp_m3", require_producer=True)
-
-    # Drop an unrecorded rogue .logits.f32 file after indexing
-    (d / "s0.logits.f32").write_bytes(np.zeros((32,), dtype=np.float32).tobytes())
-    loaded = cache.load_sample("s0", expected_cut_layer=24, expected_run_fingerprint="fp_m3")
-    assert "ref_logits" not in loaded
-
-    # Mislabeling catbin02 as catbin01 in manifest MUST fail magic check
-    mf_path = d / "manifest.json"
-    mf = json.loads(mf_path.read_text(encoding="utf-8"))
-    mf["samples"][0]["format"] = "catbin01"
-    mf_path.write_text(json.dumps(mf, indent=2) + "\n", encoding="utf-8")
-    cache2 = BoundaryCache(d)
-    with pytest.raises(ValueError, match="CATBIN magic mismatch"):
-        cache2.load_sample("s0", expected_cut_layer=24, expected_run_fingerprint="fp_m3")
-
-
 def test_peft_shared_config_fixtures_and_nonfinite_rejection(tmp_path) -> None:
     """Python PEFT validator must match shared Zig fixtures (including lora_dropout: null) and reject non-finite tensors on save & load."""
     import json
@@ -2175,146 +1676,6 @@ def test_dsv41_tail_cut_layer_20_single_and_peft_roundtrip(tmp_path: Path) -> No
         DeepSeekV41Tail(cfg=bad_cfg, cut_layer=20, reader=None, device="cpu")  # type: ignore[arg-type]
 
 
-def _write_synthetic_catbin03(
-    dump_dir: Path,
-    sid: str,
-    cut_layer: int,
-    t: int,
-    *,
-    hc: int = 4,
-    hidden: int = 128,
-    head_dim: int = 512,
-    index_topk: int = 8,
-    seed: int = 77,
-    cidx_override: np.ndarray | None = None,
-    logits: np.ndarray | None = None,
-) -> tuple[np.ndarray, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    from catpt.cache import CATBIN03_MAGIC
-
-    g = torch.Generator().manual_seed(seed)
-    ids = np.arange(10, 10 + t, dtype="<i4")
-    h = (torch.randn(t, hc, hidden, generator=g) * 0.2).to(torch.bfloat16)
-    pre = torch.softmax(torch.randn(t, hc, generator=g), dim=-1).to(torch.float32)
-    n_comp = t // 2
-    nope = head_dim - 64
-    v_b = nope + 128
-    s_b = (((nope // 64) + 7) // 8) * 8
-    comp_v = np.zeros((n_comp, v_b), dtype=np.uint8)
-    comp_s = np.full((n_comp, s_b), 127, dtype=np.uint8)
-    if n_comp > 0:
-        nope_fp8 = (torch.randn(n_comp, nope, generator=g) * 0.3).to(torch.float8_e4m3fn)
-        rope_bf16 = (torch.randn(n_comp, 64, generator=g) * 0.3).to(torch.bfloat16)
-        comp_v[:, :nope] = nope_fp8.view(torch.uint8).numpy()
-        comp_v[:, nope:] = rope_bf16.view(torch.uint16).numpy().view(np.uint8)
-    if cidx_override is not None:
-        cidx_np = np.asarray(cidx_override, dtype="<i4")
-    else:
-        cidx_np = np.full((t, index_topk), -1, dtype="<i4")
-        for r in range(t):
-            nvis = min(index_topk, (r + 1) // 2)
-            for j in range(nvis):
-                cidx_np[r, j] = j
-
-    hdr = struct.pack(CATBIN_HEADER_FMT, CATBIN03_MAGIC, cut_layer, t, hc, hidden, head_dim, index_topk)
-    payload = (
-        hdr
-        + ids.tobytes()
-        + h.view(torch.uint16).numpy().tobytes()
-        + pre.numpy().tobytes()
-        + comp_v.tobytes()
-        + comp_s.tobytes()
-        + cidx_np.tobytes()
-    )
-    (dump_dir / f"{sid}.catbin").write_bytes(payload)
-    if logits is not None:
-        (dump_dir / f"{sid}.logits.f32").write_bytes(np.asarray(logits, dtype="<f4").tobytes())
-    return ids, h, pre, torch.from_numpy(comp_v), torch.from_numpy(cidx_np).long()
-
-
-def test_catbin03_roundtrip_http_and_validation(tmp_path: Path) -> None:
-    """CATBIN03 roundtrips T=1 (n_comp=0), T=2, and T=17 locally and over HTTP, rejecting invalid cidx."""
-    dump_dir = tmp_path / "catbin03_dump"
-    dump_dir.mkdir()
-    ids1, h1, pre1, _, cidx1 = _write_synthetic_catbin03(dump_dir, "s_t1", 15, t=1, seed=1)
-    ids2, h2, pre2, _, cidx2 = _write_synthetic_catbin03(dump_dir, "s_t2", 15, t=2, seed=2)
-    lg17 = np.linspace(-1.5, 1.5, 128, dtype=np.float32)
-    ids17, h17, pre17, _, cidx17 = _write_synthetic_catbin03(dump_dir, "s_t17", 15, t=17, seed=17, logits=lg17)
-
-    cache = BoundaryCache(dump_dir)
-    cache.write_producer_metadata(
-        cut_layer=15,
-        producer="unit-catbin03",
-        checkpoint_provenance={"config_sha256": "c15", "weights_fingerprint": "w15"},
-    )
-    manifest = cache.index_catbin_dir(
-        cut_layer=15,
-        model_name="dsv41-l15",
-        run_fingerprint="fp_l15",
-        provenance={"checkpoint_provenance": {"config_sha256": "c15", "weights_fingerprint": "w15"}},
-        expected_sequences={
-            "s_t1": sequence_ids_hash(ids1),
-            "s_t2": sequence_ids_hash(ids2),
-            "s_t17": sequence_ids_hash(ids17),
-        },
-        require_producer=True,
-    )
-    assert manifest["producer_verified"] is True
-    assert all(s["format"] == "catbin03" for s in manifest["samples"])
-
-    class _Quiet(SimpleHTTPRequestHandler):
-        def log_message(self, *args):
-            return
-
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(_Quiet, directory=str(dump_dir)))
-    th = threading.Thread(target=httpd.serve_forever, daemon=True)
-    th.start()
-    try:
-        http_cache = BoundaryCache(f"http://127.0.0.1:{httpd.server_address[1]}")
-        for rdr in (cache, http_cache):
-            rdr.validate_manifest(
-                expected_cut_layer=15,
-                expected_run_fingerprint="fp_l15",
-                require_producer_verified=True,
-            )
-            g1 = rdr.load_sample("s_t1", expected_cut_layer=15, expected_run_fingerprint="fp_l15")
-            assert g1["comp_kv_prev"].shape == (0, 512)
-            assert torch.equal(g1["cidx_prev"], cidx1)
-            assert (g1["cidx_prev"] == -1).all()
-            assert torch.equal(g1["h"], h1)
-
-            g2 = rdr.load_sample("s_t2", expected_cut_layer=15, expected_run_fingerprint="fp_l15")
-            assert g2["comp_kv_prev"].shape == (1, 512)
-            assert torch.equal(g2["cidx_prev"], cidx2)
-
-            g17 = rdr.load_sample("s_t17", expected_cut_layer=15, expected_run_fingerprint="fp_l15")
-            assert g17["comp_kv_prev"].shape == (8, 512)
-            assert torch.equal(g17["cidx_prev"], cidx17)
-            assert torch.allclose(g17["ref_logits"], torch.from_numpy(lg17))
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-
-    # Reject non-causal cidx (row 0 referencing index 0 when nvis=0) and out-of-range cidx
-    bad_dir = tmp_path / "catbin03_bad"
-    bad_dir.mkdir()
-    bad_causal = np.full((4, 8), -1, dtype="<i4")
-    bad_causal[0, 0] = 0  # row 0 has max_vis = (0+1)//2 = 0!
-    _write_synthetic_catbin03(bad_dir, "s_noncausal", 15, t=4, cidx_override=bad_causal)
-    with pytest.raises(ValueError, match="Non-causal CATBIN03"):
-        BoundaryCache(bad_dir).load_sample("s_noncausal", expected_cut_layer=15, require_in_manifest=False)
-
-    bad_oob = np.full((4, 8), -1, dtype="<i4")
-    bad_oob[3, 0] = 2  # n_comp = 2, valid indices are 0, 1
-    _write_synthetic_catbin03(bad_dir, "s_oob", 15, t=4, cidx_override=bad_oob)
-    with pytest.raises(ValueError, match="Out-of-range CATBIN03"):
-        BoundaryCache(bad_dir).load_sample("s_oob", expected_cut_layer=15, require_in_manifest=False)
-
-    bad_t1 = np.zeros((1, 8), dtype="<i4")
-    _write_synthetic_catbin03(bad_dir, "s_t1_bad", 15, t=1, cidx_override=bad_t1)
-    with pytest.raises(ValueError, match="Out-of-range CATBIN03"):
-        BoundaryCache(bad_dir).load_sample("s_t1_bad", expected_cut_layer=15, require_in_manifest=False)
-
-
 def test_dsv41_tail_cut_layer_15_live_compressor_grad_flow_and_peft(tmp_path: Path) -> None:
     """cut_layer=15 loads Layer 20 live compressor (plain F16 & EXL3), backprops through comp_kv_20 into L15..19, and roundtrips PEFT."""
     import json
@@ -2450,3 +1811,527 @@ def test_dsv41_tail_cut_layer_15_live_compressor_grad_flow_and_peft(tmp_path: Pa
     with pytest.raises(ValueError, match="requires cidx_init"):
         tail_nockpt(h, pre, ckv, None, all_logits=False)
 
+
+
+def test_dsv41_packed_and_ratio2_safetensors_decoding_causality_and_plugin(tmp_path: Path) -> None:
+    """DeepSeek-V4.1 packed ratio-1 & ratio-2 .safetensors schemas, causal cidx_prev validator, and TailPlugin."""
+    import json
+    from catpt.harvesters.tensorfold import TensorFoldHarvester
+    from catpt.models.dsv41_tail import (
+        DeepSeekV41Config,
+        DeepSeekV41Tail,
+        DeepSeekV41TailPlugin,
+        build_dsv41_boundary_spec,
+        decode_dsv41_fp8_bf16_kv,
+        decode_dsv41_fp8_idx_k,
+        validate_dsv41_boundary_tensors,
+    )
+
+    # 1. Exact fp8_bf16 KV & FP8 index key decoding
+    t, head_dim, idx_dim = 3, 512, 128
+    comp_v = torch.zeros((t, 576), dtype=torch.uint8)
+    comp_s = torch.zeros((t, 8), dtype=torch.uint8)
+    comp_v[:, :448] = torch.full((t, 448), 1.5, dtype=torch.float8_e4m3fn).view(torch.uint8)
+    comp_v[:, 448:576] = torch.full((t, 64), -2.25, dtype=torch.bfloat16).view(torch.uint16).view(torch.uint8)
+    comp_s[:, :7] = 129  # 2^(129-127)=4.0 -> 1.5*4.0 = 6.0
+    dec_kv = decode_dsv41_fp8_bf16_kv(comp_v, comp_s, head_dim=head_dim, rope_dim=64)
+    assert dec_kv.shape == (t, 512) and dec_kv.dtype == torch.bfloat16
+    assert torch.allclose(dec_kv[:, :448].float(), torch.full((t, 448), 6.0))
+    assert torch.allclose(dec_kv[:, 448:].float(), torch.full((t, 64), -2.25))
+
+    idx_k = torch.zeros((t, 132), dtype=torch.uint8)
+    idx_k[:, :128] = torch.full((t, 128), 2.0, dtype=torch.float8_e4m3fn).view(torch.uint8)
+    idx_k[:, 128:132] = torch.full((t, 1), 0.5, dtype=torch.float32).view(torch.uint8)
+    dec_ik = decode_dsv41_fp8_idx_k(idx_k, index_dim=idx_dim)
+    assert dec_ik.shape == (t, 128) and torch.allclose(dec_ik.float(), torch.ones(t, 128))
+
+    # 2. Tiny EXL3 cut_layer=15 checkpoint + TensorFoldHarvester.index_dump + T=1/2/11 + causal rejection + forward_sample
+    ckpt_dir = _make_tiny_exl3_dsv41_checkpoint(tmp_path / "ckpt_l15_v3", n_experts=6, layers=26, cut_layer=15)
+    cfg_path = ckpt_dir / "config.json"
+    cfg_raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg_raw["text_config"]["engram_layer_ids"] = [1, 14]
+    cfg_raw["text_config"]["kv_source_layer_ids"] = [14, 20]
+    cfg_raw["text_config"]["index_source_layer_ids"] = [14, 20, 24]
+    cfg_raw["text_config"]["compress_ratios"] = [0, 0] + [2] * 18 + [1] * 6
+    cfg_path.write_text(json.dumps(cfg_raw), encoding="utf-8")
+
+    g = torch.Generator().manual_seed(1503)
+    save_file(
+        {
+            "layers.20.attn.compressor.wkv.weight": (torch.randn(128, 128, generator=g) * 0.08).to(torch.float16),
+            "layers.20.attn.compressor.norm.weight": torch.ones(128, dtype=torch.bfloat16),
+            "layers.20.attn.indexer.wk.weight": (torch.randn(128, 128, generator=g) * 0.08).to(torch.float16),
+            "layers.20.attn.indexer.k_norm.weight": torch.ones(128, dtype=torch.bfloat16),
+        },
+        str(ckpt_dir / "model-00002-of-00002.safetensors"),
+    )
+
+    plan_rep = catpt.plan(ckpt_dir, cut_layer=15, num_tokens=1000)
+    assert plan_rep.valid and plan_rep.boundary_spec is not None
+    assert plan_rep.boundary_spec.numerical_profile["kv_format"] == "fp8_bf16"
+    assert 15 in plan_rep.valid_cut_layers and 20 in plan_rep.valid_cut_layers and 14 not in plan_rep.valid_cut_layers
+    assert catpt.plan(ckpt_dir, cut_layer=14).valid is False
+
+    cfg = DeepSeekV41Config.from_model_dir(ckpt_dir)
+    spec15 = build_dsv41_boundary_spec(cfg, 15, kv_format="fp8_bf16")
+    dump_dir = tmp_path / "tf_l15_dump"
+    dump_dir.mkdir()
+
+    def _mk_r2_tensors(seq_len: int, cidx_override: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
+        n_comp = seq_len // 2
+        cidx = (
+            cidx_override
+            if cidx_override is not None
+            else torch.tensor(
+                [[j if j < (r + 1) // 2 else -1 for j in range(cfg.index_topk)] for r in range(seq_len)],
+                dtype=torch.int32,
+            )
+        )
+        return {
+            "input_ids": torch.arange(10, 10 + seq_len, dtype=torch.int32),
+            "h": (torch.randn(seq_len, cfg.hc, cfg.hidden, generator=g) * 0.2).to(torch.bfloat16),
+            "pre": torch.softmax(torch.randn(seq_len, cfg.hc, generator=g), dim=-1).to(torch.float32),
+            "comp_v_prev": torch.zeros((n_comp, 192), dtype=torch.uint8),
+            "comp_s_prev": torch.full((n_comp, 8), 127, dtype=torch.uint8),
+            "cidx_prev": cidx,
+        }
+
+    t1 = _mk_r2_tensors(1)
+    t2 = _mk_r2_tensors(2)
+    t11 = _mk_r2_tensors(11)
+    for sid, td in (("s_t1", t1), ("s_t2", t2), ("s_t11", t11)):
+        save_file(td, str(dump_dir / f"{sid}.safetensors"), metadata={"sample_id": sid, "cut_layer": "15"})
+
+    BoundaryCache(dump_dir).write_producer_metadata(cut_layer=15, producer="tf-dsv41", boundary_spec=spec15)
+    harvester = TensorFoldHarvester()
+    cache = harvester.index_dump(
+        dump_dir,
+        model_dir=ckpt_dir,
+        cut_layer=15,
+        expected_sequences={
+            "s_t1": t1["input_ids"],
+            "s_t2": t2["input_ids"],
+            "s_t11": t11["input_ids"],
+        },
+        require_producer=True,
+    )
+
+    # Load tail purely from cache BoundarySpec (no kv_format arg needed -> reads explicit fp8_bf16!)
+    tail = catpt.load_tail(ckpt_dir, cache, lora_r=4, lora_alpha=8.0, device="cpu", max_seq_len=64, expert_chunk_size=2)
+    assert isinstance(tail, DeepSeekV41Tail)
+    assert tail.kv_format == "fp8_bf16" and tail.cut_layer == 15
+
+    for sid, seq_len in (("s_t1", 1), ("s_t2", 2), ("s_t11", 11)):
+        samp = cache.load_sample(sid)
+        lg = tail.forward_sample(samp)
+        assert lg.shape == (seq_len, cfg.vocab) and torch.isfinite(lg).all()
+
+    # Semantic validator MUST reject non-causal cidx_prev, out-of-range cidx_prev, and T=1 non-(-1) cidx_prev!
+    bad_causal = torch.full((4, cfg.index_topk), -1, dtype=torch.int32)
+    bad_causal[0, 0] = 0
+    with pytest.raises(ValueError, match="Non-causal DeepSeek-V4.1"):
+        validate_dsv41_boundary_tensors(_mk_r2_tensors(4, cidx_override=bad_causal), spec15)
+
+    bad_oob = torch.full((4, cfg.index_topk), -1, dtype=torch.int32)
+    bad_oob[3, 0] = 2
+    with pytest.raises(ValueError, match="Out-of-range DeepSeek-V4.1"):
+        validate_dsv41_boundary_tensors(_mk_r2_tensors(4, cidx_override=bad_oob), spec15)
+
+    bad_t1 = torch.zeros((1, cfg.index_topk), dtype=torch.int32)
+    with pytest.raises(ValueError, match="Out-of-range DeepSeek-V4.1"):
+        validate_dsv41_boundary_tensors(_mk_r2_tensors(1, cidx_override=bad_t1), spec15)
+
+    # Explicit numerical_profile guard: DeepSeekV41TailPlugin rejects missing kv_format
+    bad_spec = BoundarySpec(
+        schema_id="catpt.deepseek_v41.ratio2_reuse_v1",
+        model_family="deepseek_v41",
+        cut_layer=15,
+        execution_site="layer:15:input",
+        numerical_profile={"dtype": "BF16"},
+        tensors=spec15.tensors,
+    )
+    with pytest.raises(ValueError, match="numerical_profile"):
+        DeepSeekV41TailPlugin().validate_spec(bad_spec, cfg_raw)
+
+
+def _save_tiny_llama_checkpoint(out_dir: Path, *, tie_word_embeddings: bool = False, num_layers: int = 4) -> tuple[Path, Any]:
+    transformers = pytest.importorskip("transformers")
+    torch.manual_seed(42)
+    cfg = transformers.LlamaConfig(
+        vocab_size=256,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=num_layers,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        tie_word_embeddings=tie_word_embeddings,
+    )
+    model = transformers.LlamaForCausalLM(cfg).to(torch.bfloat16)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    model.save_pretrained(str(out_dir))
+    reloaded = transformers.AutoModelForCausalLM.from_pretrained(str(out_dir), dtype=torch.bfloat16).eval()
+    return out_dir, reloaded
+
+
+def test_hf_pytorch_stream_ram_and_disk_and_peft_interop_on_real_llama(tmp_path: Path) -> None:
+    """Real LlamaForCausalLM: 2-slot RAM & disk streaming match full model bit-for-bit, preserve layer IDs, and roundtrip real HF PEFT."""
+    peft = pytest.importorskip("peft")
+    from catpt.harvesters.pytorch_stream import PyTorchStreamHarvester
+    from catpt.models.hf_tail import HFTransformerTail, HFTransformerTailPlugin
+    from catpt.parity import verify_adapter_delta_parity
+    from catpt.testing import assert_plugin_conformance
+
+    ckpt_dir, full_model = _save_tiny_llama_checkpoint(tmp_path / "llama_ckpt", tie_word_embeddings=False, num_layers=4)
+    seqs = [
+        {"id": "probe_0", "ids": [1, 15, 29, 42, 7, 13, 21, 9], "dump_logits": True},
+        {"id": "probe_1", "ids": [2, 8, 19, 31, 5, 11], "dump_logits": True, "logit_positions": [2, 5]},
+        {"id": "train_0", "ids": [3, 14, 27, 40, 55, 68, 72, 88, 91]},
+    ]
+
+    # 1. Full plugin conformance with store_mode="ram", layers_per_group=1
+    conf = assert_plugin_conformance(
+        PyTorchStreamHarvester(),
+        HFTransformerTailPlugin(),
+        ckpt_dir,
+        seqs,
+        cut_layer=2,
+        tmp_path=tmp_path / "conf_ram",
+        harvest_kwargs={"layers_per_group": 1, "store_mode": "ram", "device": "cpu"},
+        tail_kwargs={"lora_r": 4, "lora_alpha": 8.0, "device": "cpu"},
+    )
+    assert conf["parity"]["top1_agreement"] == 1.0
+    assert conf["parity"]["max_abs_diff"] < 1e-4
+
+    # 2. Disk-spilled 2-slot alternating store produces bit-identical boundary activations & logits!
+    cache_disk = catpt.harvest(
+        ckpt_dir,
+        seqs,
+        tmp_path / "cache_disk",
+        cut_layer=2,
+        backend="pytorch_stream",
+        layers_per_group=1,
+        store_mode="disk",
+        device="cpu",
+    )
+    tail = catpt.load_tail(ckpt_dir, cache_disk, lora_r=4, lora_alpha=8.0, device="cpu")
+    assert isinstance(tail, HFTransformerTail)
+    # Original layer IDs MUST be preserved (2, 3 — never renumbered to 0, 1!)
+    assert list(tail.model.layers.keys()) == ["2", "3"]
+    assert tail.model.layers["2"].self_attn.layer_idx == 2
+    assert tail.model.layers["3"].self_attn.layer_idx == 3
+
+    parity_disk = catpt.verify_parity(tail, cache_disk)
+    assert parity_disk.passed and parity_disk.max_abs_diff < 1e-4
+
+    # 3. Direct comparison against unmodified full LlamaForCausalLM AND real HF PeftModel delta parity!
+    sample = cache_disk.load_sample("train_0")
+    ids_batch = sample.input_ids.long().unsqueeze(0)
+    with torch.no_grad():
+        full_base = full_model(input_ids=ids_batch).logits.squeeze(0).float()
+        tail.set_adapter_enabled(False)
+        tail_base = tail.forward_sample(sample).float()
+    assert (full_base - tail_base).abs().max().item() < 1e-4
+
+    # Perturb LoRA weights, export standard PEFT dir, and load back onto the FULL unmodified LlamaForCausalLM!
+    g = torch.Generator().manual_seed(99)
+    with torch.no_grad():
+        for p in tail.trainable_parameters():
+            p.normal_(0.0, 0.08, generator=g)
+        tail.set_adapter_enabled(True)
+        tail_adap = tail.forward_sample(sample).float()
+
+    peft_dir = tmp_path / "llama_peft"
+    tail.save_peft(peft_dir)
+    pm = peft.PeftModel.from_pretrained(full_model, str(peft_dir), is_trainable=False, autocast_adapter_dtype=False)
+    with torch.no_grad():
+        full_adap = pm(input_ids=ids_batch).logits.squeeze(0).float()
+
+    delta_rep = verify_adapter_delta_parity(full_base, full_adap, tail_base, tail_adap)
+    assert delta_rep.passed, delta_rep.to_dict()
+    assert delta_rep.delta_cosine_mean > 0.999
+    assert delta_rep.salient_max_abs_logprob_diff is not None and delta_rep.salient_max_abs_logprob_diff < 5e-3
+
+
+def test_hf_tied_embeddings_and_prefix_invariance_guards(tmp_path: Path) -> None:
+    """Tied lm_head resolves embed_tokens alias & stays frozen; looped/quantized configs are rejected safely."""
+    import json
+    from safetensors import safe_open
+    from catpt.models.hf_tail import HFTransformerTail, HFTransformerTailPlugin
+
+    # 1. Tied embeddings checkpoint: lm_head.weight absent from safetensors -> resolved cleanly via embed_tokens alias
+    tied_dir, full_tied = _save_tiny_llama_checkpoint(tmp_path / "llama_tied", tie_word_embeddings=True, num_layers=4)
+    with safe_open(str(tied_dir / "model.safetensors"), framework="pt", device="cpu") as f:
+        assert "lm_head.weight" not in f.keys()
+        assert "model.embed_tokens.weight" in f.keys()
+
+    seqs = [{"id": "p0", "ids": [1, 7, 13, 19, 25], "dump_logits": True}]
+    cache = catpt.harvest(tied_dir, seqs, tmp_path / "tied_cache", cut_layer=2, layers_per_group=2, device="cpu")
+    tail = catpt.load_tail(tied_dir, cache, lora_r=4, lora_alpha=8.0, device="cpu")
+    assert catpt.verify_parity(tail, cache).max_abs_diff < 1e-4
+
+    # Attempting to train tied lm_head MUST fail prefix-invariance check!
+    with pytest.raises(ValueError, match="Prefix invariance violated"):
+        HFTransformerTail(model_dir=tied_dir, cut_layer=2, target_projections=("q_proj", "lm_head"), lora_r=4)
+
+    # 2. Looped Inkling-style config (loop_layers=[6..17], num_loops=3) & use_attn_res=True MUST be rejected!
+    looped_dir = tmp_path / "looped_ckpt"
+    looped_dir.mkdir()
+    looped_cfg = {
+        "model_type": "llama",
+        "num_hidden_layers": 20,
+        "hidden_size": 64,
+        "vocab_size": 256,
+        "loop_layers": list(range(6, 18)),
+        "num_loops": 3,
+    }
+    (looped_dir / "config.json").write_text(json.dumps(looped_cfg), encoding="utf-8")
+    assert HFTransformerTailPlugin().supports_config(looped_cfg) is False
+    bad_plan = HFTransformerTailPlugin().plan(looped_dir, cut_layer=10)
+    assert bad_plan.valid is False and "loop" in (bad_plan.reason or "").lower()
+    with pytest.raises(ValueError, match="loop"):
+        HFTransformerTail(model_dir=looped_dir, cut_layer=10)
+
+    # Boolean cross-residual flag True == 1 trap MUST be rejected!
+    attnres_cfg = {
+        "model_type": "llama",
+        "num_hidden_layers": 8,
+        "hidden_size": 64,
+        "vocab_size": 256,
+        "use_attn_res": True,
+    }
+    assert HFTransformerTailPlugin().supports_config(attnres_cfg) is False
+
+    # Unsupported architecture-specific scaling/dual-rotary models (Gemma2/3, Granite, Cohere) MUST be rejected
+    for unsupported_mt in ("gemma2", "gemma3_text", "granite", "cohere"):
+        ucfg = {"model_type": unsupported_mt, "num_hidden_layers": 4, "hidden_size": 64, "vocab_size": 256}
+        assert HFTransformerTailPlugin().supports_config(ucfg) is False
+
+    # 3. Quantized config rejected by generic hf_causal_lm plugin
+    quant_dir = tmp_path / "quant_ckpt"
+    quant_dir.mkdir()
+    quant_cfg = {
+        "model_type": "llama",
+        "num_hidden_layers": 4,
+        "hidden_size": 64,
+        "vocab_size": 256,
+        "quantization_config": {"quant_method": "fp8"},
+    }
+    (quant_dir / "config.json").write_text(json.dumps(quant_cfg), encoding="utf-8")
+    assert HFTransformerTailPlugin().supports_config(quant_cfg) is False
+    assert HFTransformerTailPlugin().plan(quant_dir, cut_layer=2).valid is False
+
+
+def test_vllm_hidden_states_config_and_import_roundtrip(tmp_path: Path) -> None:
+    """vLLM extract_hidden_states config defaults + ExampleHiddenStatesConnector .safetensors import + tail parity."""
+    from catpt.harvesters.vllm_hidden_states import (
+        VLLMHiddenStatesHarvester,
+        build_vllm_extraction_config,
+        import_vllm_hidden_states,
+    )
+
+    ckpt_dir, full_model = _save_tiny_llama_checkpoint(tmp_path / "llama_vllm", tie_word_embeddings=False, num_layers=4)
+    vcfg = build_vllm_extraction_config(ckpt_dir, cut_layer=2, dump_dir=tmp_path / "raw_vllm")
+    assert vcfg["enforce_eager"] is True
+    assert vcfg["enable_prefix_caching"] is False
+    assert vcfg["speculative_config"]["method"] == "extract_hidden_states"
+    assert vcfg["speculative_config"]["num_speculative_tokens"] == 1
+    assert vcfg["speculative_config"]["draft_model_config"]["hf_config"]["eagle_aux_hidden_state_layer_ids"] == [2]
+    assert vcfg["kv_transfer_config"]["kv_connector"] == "ExampleHiddenStatesConnector"
+
+    # Synthesize realistic vLLM ExampleHiddenStatesConnector output:
+    # connector-assigned filename + [T, num_extracted_layers=1, H] 3D tensor shape!
+    raw_dir = tmp_path / "raw_vllm"
+    raw_dir.mkdir()
+    ids = torch.tensor([1, 11, 22, 33, 44, 55], dtype=torch.int32)
+    with torch.no_grad():
+        emb = full_model.model.embed_tokens(ids.long().unsqueeze(0))
+        pos = torch.arange(ids.numel()).unsqueeze(0)
+        pe = full_model.model.rotary_emb(emb, pos)
+        h = emb
+        for li in range(2):
+            out = full_model.model.layers[li](h, position_embeddings=pe, position_ids=pos)
+            h = out[0] if isinstance(out, tuple) else out
+        full_lg = full_model(input_ids=ids.long().unsqueeze(0)).logits[0, -1].float()
+
+    connector_file = raw_dir / "req_0001_hidden.safetensors"
+    save_file(
+        {"token_ids": ids, "hidden_states": h.squeeze(0).unsqueeze(1).to(torch.bfloat16).contiguous()},
+        str(connector_file),
+    )
+    save_file(
+        {"logits": full_lg, "positions": torch.tensor([ids.numel() - 1], dtype=torch.int32)},
+        str(raw_dir / "req_0001_hidden.logits.safetensors"),
+    )
+
+    cache = import_vllm_hidden_states(
+        raw_dir,
+        tmp_path / "vllm_cache",
+        model_dir=ckpt_dir,
+        cut_layer=2,
+        sequences=[{"id": "v0", "ids": ids}],
+        output_files={"v0": connector_file},
+    )
+    assert VLLMHiddenStatesHarvester().plan(ckpt_dir, cut_layer=2).valid is True
+    tail = catpt.load_tail(ckpt_dir, cache, lora_r=4, lora_alpha=8.0, device="cpu")
+    rep = catpt.verify_parity(tail, cache)
+    assert rep.passed and rep.top1_agreement == 1.0 and rep.max_abs_diff < 1e-4
+
+
+def test_astra_v03_regressions(tmp_path: Path) -> None:
+    """Lock in all Astra v0.3.0 audit regressions: Qwen2 sliding window, spill containment, cache/producer binding, PEFT policy, & state restoration."""
+    import json
+    import os
+    from catpt.adapter import (
+        DEEPSEEK_V41_PROFILE,
+        STANDARD_PEFT_PROFILE,
+        StandardPEFTProfile,
+        inspect_peft_adapter,
+        load_peft_adapter,
+        save_peft_adapter,
+    )
+    from catpt.cache import BoundaryCache, _validate_rel_path, _validate_sample_id
+    from catpt.streaming import LayerStreamRunner
+
+    # 1. Spill path traversal & isolated cleanup (#1, #15, #16)
+    spill_parent = tmp_path / "shared_spill"
+    spill_parent.mkdir()
+    runner = LayerStreamRunner(cut_layer=1, layers_per_group=1, store_mode="disk", spill_dir=spill_parent)
+    for bad_sid in ("../escape", "/tmp/escape", "a.logits"):
+        with pytest.raises(ValueError, match="Unsafe sample_id"):
+            runner.run(
+                [(bad_sid, torch.tensor([1, 2], dtype=torch.int32))],
+                embed_fn=lambda ids: {"h": torch.zeros(2, 4)},
+                load_group=lambda s, e: None,
+                forward_group=lambda h, st, ids: st,
+                unload_group=lambda h: None,
+                on_sample_complete=lambda sid, ids, st: None,
+            )
+    runner.run(
+        [("ok_0", torch.tensor([1, 2], dtype=torch.int32))],
+        embed_fn=lambda ids: {"h": torch.zeros(2, 4)},
+        load_group=lambda s, e: None,
+        forward_group=lambda h, st, ids: st,
+        unload_group=lambda h: None,
+        on_sample_complete=lambda sid, ids, st: None,
+    )
+    assert list(spill_parent.iterdir()) == [], "Caller spill_dir must be cleaned completely after run"
+
+    # 2. Encoded HTTP path traversal (#17), reserved .logits ID (#15), producer binding (#2), reuse (#14), mtime cache (#18)
+    for bad_rel in ("%2e%2e/secret.safetensors", "samples/%2e%2e/x", "samples/a.safetensors?q=1", "samples/a#b"):
+        with pytest.raises(ValueError):
+            _validate_rel_path(bad_rel)
+    with pytest.raises(ValueError, match="Unsafe sample_id"):
+        _validate_sample_id("s0.logits")
+
+    spec = standard_hidden_spec(cut_layer=2, hidden_size=8, dtype="BF16")
+    c_dir = tmp_path / "cache_reuse"
+    c = BoundaryCache(c_dir)
+    ids = torch.tensor([1, 2, 3], dtype=torch.int32)
+    h = torch.ones(3, 8, dtype=torch.bfloat16)
+    e1 = c.save_sample("s0", {"input_ids": ids, "hidden_states": h}, spec=spec, reference_logits=torch.zeros(16))
+    c.finalize_manifest(
+        spec=spec,
+        samples=[e1],
+        model_name="m",
+        producer="u",
+        checkpoint_provenance={"ckpt": "A"},
+    )
+    # Reusing finalized cache without overwrite=True MUST fail!
+    with pytest.raises(FileExistsError):
+        c.save_sample("s0", {"input_ids": ids, "hidden_states": h}, spec=spec)
+    # Probe -> non-probe overwrite cleans stale .logits.safetensors & passes verify_manifest!
+    e2 = c.save_sample("s0", {"input_ids": ids, "hidden_states": h}, spec=spec, overwrite=True)
+    c.finalize_manifest(spec=spec, samples=[e2], model_name="m", producer="u", checkpoint_provenance={"ckpt": "A"})
+    assert not (c_dir / "samples" / "s0.logits.safetensors").exists()
+    c.verify_manifest(expected_spec=spec, require_producer_verified=True)
+
+    # Timestamp-preserving manifest swap (same mtime_ns, different inode/content) MUST NOT return stale manifest (#18)
+    orig_st = (c_dir / "manifest.json").stat()
+    mf = json.loads((c_dir / "manifest.json").read_text(encoding="utf-8"))
+    mf["provenance"]["checkpoint_provenance"] = {"ckpt": "TAMPERED"}
+    tmp_mf = c_dir / "manifest.new"
+    tmp_mf.write_text(json.dumps(mf, indent=2) + "\n", encoding="utf-8")
+    os.utime(tmp_mf, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+    os.replace(tmp_mf, c_dir / "manifest.json")
+    assert c.read_manifest()["provenance"]["checkpoint_provenance"] == {"ckpt": "TAMPERED"}
+    # Producer verification MUST catch checkpoint_provenance tamper against producer.json (#2)!
+    with pytest.raises(ValueError, match="checkpoint_provenance disagrees with producer.json"):
+        c.verify_manifest(require_producer_verified=True)
+
+    # 3. Real Qwen2 sliding-window parity (T=12 > sliding_window=4, max_window_layers=2) (#3)
+    transformers = pytest.importorskip("transformers")
+    torch.manual_seed(7)
+    qcfg = transformers.Qwen2Config(
+        vocab_size=256,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        use_sliding_window=True,
+        sliding_window=4,
+        max_window_layers=2,
+        tie_word_embeddings=False,
+    )
+    qmodel = transformers.Qwen2ForCausalLM(qcfg).to(torch.bfloat16)
+    qdir = tmp_path / "qwen2_sw"
+    qmodel.save_pretrained(str(qdir))
+    qfull = transformers.AutoModelForCausalLM.from_pretrained(str(qdir), dtype=torch.bfloat16).eval()
+
+    qids = [1, 5, 9, 12, 3, 7, 2, 11, 14, 6, 8, 4]
+    qcache = catpt.harvest(
+        qdir,
+        [{"id": "sw0", "ids": qids, "dump_logits": True}],
+        tmp_path / "qwen2_cache",
+        cut_layer=2,
+        layers_per_group=1,
+        device="cpu",
+    )
+    qtail = catpt.load_tail(qdir, qcache, lora_r=4, lora_alpha=8.0, device="cpu")
+    qsamp = qcache.load_sample("sw0")
+    with torch.no_grad():
+        full_lg = qfull(input_ids=torch.tensor([qids])).logits.squeeze(0).float()
+        qtail.set_adapter_enabled(False)
+        tail_lg = qtail.forward_sample(qsamp).float()
+    assert (full_lg - tail_lg).abs().max().item() < 1e-4
+
+    # Parity verification preserves exact adapter_enabled=False and training=True (#13, #22)
+    qtail.train(True)
+    qtail.set_adapter_enabled(False)
+    rep = catpt.verify_parity(qtail, qcache)
+    assert rep.passed and rep.max_abs_diff < 1e-4
+    assert qtail.training is True
+    assert qtail.is_adapter_enabled() is False
+
+    # 4. AdapterProfile suffix target_modules (#19), F32 save_dtype (#20), & lossless parse_key/format_key (#21)
+    k_attn = STANDARD_PEFT_PROFILE.format_key(2, "self_attn.q_proj", "A")
+    k_mlp = STANDARD_PEFT_PROFILE.format_key(2, "mlp.q_proj", "A")
+    assert STANDARD_PEFT_PROFILE.parse_key(k_attn) == (2, "self_attn.q_proj", "A")
+    assert STANDARD_PEFT_PROFILE.parse_key(k_mlp) == (2, "mlp.q_proj", "A")
+    assert STANDARD_PEFT_PROFILE.format_key(*STANDARD_PEFT_PROFILE.parse_key(k_attn)) == k_attn
+    k_woa = DEEPSEEK_V41_PROFILE.format_key(24, "wo_a.slice.3", "B")
+    assert DEEPSEEK_V41_PROFILE.parse_key(k_woa) == (24, "wo_a.slice.3", "B")
+    assert DEEPSEEK_V41_PROFILE.format_key(*DEEPSEEK_V41_PROFILE.parse_key(k_woa)) == k_woa
+
+    f32_prof = StandardPEFTProfile(name="f32_custom", allowed_dtypes=("F32",))
+    f32_dir = tmp_path / "f32_peft"
+    save_peft_adapter(
+        f32_dir,
+        {
+            "model.layers.2.self_attn.q_proj.lora_A": torch.randn(4, 8, dtype=torch.float32),
+            "model.layers.2.self_attn.q_proj.lora_B": torch.randn(8, 4, dtype=torch.float32),
+        },
+        lora_r=4,
+        lora_alpha=8,
+        profile=f32_prof,
+        verify_bit_exact=True,
+    )
+    _, f32_loaded = load_peft_adapter(f32_dir, profile=f32_prof)
+    assert f32_loaded["model.layers.2.self_attn.q_proj.lora_A"].dtype == torch.float32
+
+    # Suffix target_modules=["q_proj"] accepted cleanly by StandardPEFTProfile (#19)
+    cfg_p = f32_dir / "adapter_config.json"
+    c_raw = json.loads(cfg_p.read_text(encoding="utf-8"))
+    c_raw["target_modules"] = ["q_proj"]
+    cfg_p.write_text(json.dumps(c_raw), encoding="utf-8")
+    assert inspect_peft_adapter(f32_dir, profile=f32_prof).pair_count == 1

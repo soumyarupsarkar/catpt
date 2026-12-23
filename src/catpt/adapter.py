@@ -1,36 +1,38 @@
 """PEFT LoRA directory serialization, validation, and provenance for CAT-LoRA.
 
-Standardizes CAT-LoRA exports on Hugging Face PEFT LoRA directories so the exact
-same directory loads directly in `catpt`, patched TensorFold (`TF_DS_LORA_OVERLAY`),
-Hugging Face `peft`, and vLLM's DeepSeek-V4.1 LoRA loader (`vllm#57245`):
+Decouples generic PEFT artifact validation (atomic directory staging, strict
+safetensors header & byte-span verification, finite BF16/FP16/FP32 payload checks,
+and path-independent provenance digests) from model/engine-specific ``AdapterProfile``
+policies:
 
-    <adapter_dir>/
-      adapter_config.json        # Standard PEFT LORA config (no custom keys)
-      adapter_model.safetensors  # BF16 tensors with `format=pt` metadata
-      catpt_config.json          # Optional CATPT provenance sidecar
-
-Key mapping:
-    layers.<L>.attn.<proj>.lora_{A,B}
-        <-> base_model.model.layers.<L>.attn.<proj>.lora_{A,B}.weight
-
-where `<proj>` is in `{"wq_a", "wq_b", "wkv", "wo_b"}` for serving adapters
-(and additionally `"wo_a.slice.<g>"` for experimental PyTorch-only exports).
+  - ``DEEPSEEK_V41_PROFILE`` (default when ``profile=None`` for backwards compatibility):
+    enforces TensorFold/vLLM DeepSeek-V4.1 serving keys
+    ``base_model.model.layers.<L>.attn.<proj>.lora_{A,B}.weight``
+    (``wq_a``, ``wq_b``, ``wkv``, ``wo_b``, plus ``wo_a.slice.<g>`` when
+    ``allow_non_serving=True``) and ``1 <= r <= 256``.
+  - ``STANDARD_PEFT_PROFILE``: generic PEFT LoRA profile supporting arbitrary
+    dotted module paths (e.g. ``model.layers.12.self_attn.q_proj``) across
+    Hugging Face / PyTorch / custom architectures.
+  - External plugins can supply any custom ``AdapterProfile`` implementing the
+    structural protocol in ``catpt.protocols`` without editing ``catpt``.
 """
 
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import hashlib
 import json
 import math
 import os
+from pathlib import Path
 import re
 import shutil
 import struct
 import tempfile
-from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
+
+from .protocols import AdapterProfile
 
 if TYPE_CHECKING:
     import torch
@@ -78,6 +80,25 @@ _LOGICAL_ALL_TARGET_RE = re.compile(
     re.ASCII,
 )
 
+# Generic PEFT module path: non-empty ASCII dotted segments (no leading-zero layer indices in layers.<L>).
+_STD_SEGMENT = r"[A-Za-z_][A-Za-z0-9_]*|(?:0|[1-9][0-9]*)"
+_STD_LOGICAL_RE = re.compile(rf"^(?:{_STD_SEGMENT})(?:\.(?:{_STD_SEGMENT}))*$", re.ASCII)
+_STD_PEFT_KEY_RE = re.compile(
+    rf"^base_model\.model\.((?:{_STD_SEGMENT})(?:\.(?:{_STD_SEGMENT}))*)\.lora_(A|B)\.weight$",
+    re.ASCII,
+)
+_STD_INTERNAL_KEY_RE = re.compile(
+    rf"^((?:{_STD_SEGMENT})(?:\.(?:{_STD_SEGMENT}))*)\.lora_(A|B)$",
+    re.ASCII,
+)
+_LAYER_SEG_RE = re.compile(rf"(?:^|\.)(?:layers|blocks|h)\.({_CANON_UINT})(?:\.|$)", re.ASCII)
+
+_DTYPE_ELEMENT_BYTES: dict[str, int] = {
+    "BF16": 2,
+    "F16": 2,
+    "F32": 4,
+}
+
 # Harmless PEFT config keys accepted when set to default/inactive values.
 _UNSUPPORTED_TRUE_FLAGS = (
     "use_dora",
@@ -121,14 +142,260 @@ def _normalize_alpha(value: Any) -> int | float:
     return fv
 
 
-def _normalize_rank(value: Any, *, allow_non_serving: bool = False) -> int:
+def _normalize_rank(value: Any, *, max_rank: int | None = MAX_SERVING_RANK, allow_non_serving: bool = False) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValueError(f"Invalid LoRA rank r: {value!r} (must be a positive int)")
-    if not allow_non_serving and value > MAX_SERVING_RANK:
+    if not allow_non_serving and max_rank is not None and value > max_rank:
         raise ValueError(
-            f"Unsupported LoRA rank r={value} (serving adapters require 1 <= r <= {MAX_SERVING_RANK})"
+            f"Unsupported LoRA rank r={value} (serving adapters require 1 <= r <= {max_rank})"
         )
     return int(value)
+
+
+def _validate_common_peft_fields(
+    cfg: Mapping[str, Any],
+    *,
+    max_rank: int | None,
+    allow_non_serving: bool,
+) -> dict[str, Any]:
+    if not isinstance(cfg, Mapping):
+        raise ValueError("adapter_config.json must contain a JSON object")
+
+    peft_type = cfg.get("peft_type")
+    if peft_type != "LORA":
+        raise ValueError(f"Unsupported peft_type={peft_type!r}; expected 'LORA'")
+
+    r = _normalize_rank(cfg.get("r"), max_rank=max_rank, allow_non_serving=allow_non_serving)
+    lora_alpha = _normalize_alpha(cfg.get("lora_alpha"))
+    scale = float(lora_alpha) / float(r)
+    if not math.isfinite(scale) or scale < 0.0 or abs(scale) > _F32_MAX:
+        raise ValueError(f"Invalid LoRA scale={scale!r} from alpha={lora_alpha}, r={r}")
+
+    bias = cfg.get("bias", "none")
+    if bias not in (None, "none"):
+        raise ValueError(f"Unsupported PEFT bias={bias!r}; only 'none' is supported")
+
+    fan_in_fan_out = cfg.get("fan_in_fan_out", False)
+    if fan_in_fan_out not in (None, False):
+        raise ValueError("Unsupported PEFT fan_in_fan_out=True; expected False")
+
+    lora_dropout = cfg.get("lora_dropout", 0.0)
+    if lora_dropout is None:
+        dropout_f = 0.0
+    elif isinstance(lora_dropout, bool) or not isinstance(lora_dropout, (int, float)):
+        raise ValueError(f"Invalid lora_dropout={lora_dropout!r}")
+    else:
+        dropout_f = float(lora_dropout)
+    if not math.isfinite(dropout_f) or dropout_f < 0.0 or dropout_f >= 1.0:
+        raise ValueError(f"Invalid lora_dropout={lora_dropout!r}; expected finite in [0.0, 1.0)")
+
+    for flag in _UNSUPPORTED_TRUE_FLAGS:
+        val = cfg.get(flag)
+        if val not in (None, False, {}):
+            raise ValueError(f"Unsupported active PEFT feature {flag}={val!r}")
+
+    for field_name in _UNSUPPORTED_NONEMPTY_FIELDS:
+        val = cfg.get(field_name)
+        if val not in (None, [], {}):
+            raise ValueError(f"Unsupported active PEFT field {field_name}={val!r}")
+
+    base_model = cfg.get("base_model_name_or_path")
+    if base_model is not None and not isinstance(base_model, str):
+        raise ValueError(f"Invalid base_model_name_or_path={base_model!r}")
+
+    revision = cfg.get("revision")
+    if revision is not None and not isinstance(revision, str):
+        raise ValueError(f"Invalid revision={revision!r}")
+
+    return {
+        "peft_type": "LORA",
+        "r": r,
+        "lora_alpha": lora_alpha,
+        "scale": scale,
+        "bias": "none",
+        "fan_in_fan_out": False,
+        "lora_dropout": dropout_f,
+        "base_model_name_or_path": base_model,
+        "revision": revision,
+    }
+
+
+class DeepSeekV41AdapterProfile:
+    """DeepSeek-V4.1-Flash serving/training PEFT LoRA policy (TensorFold + vLLM + HF PEFT)."""
+
+    name: str = "deepseek_v41"
+    allowed_dtypes: tuple[str, ...] = ("BF16",)
+
+    def normalize_rank(self, value: Any, *, allow_non_serving: bool = False) -> int:
+        return _normalize_rank(value, max_rank=MAX_SERVING_RANK, allow_non_serving=allow_non_serving)
+
+    def internal_to_peft_key(self, internal_key: str, *, allow_non_serving: bool = False) -> str:
+        pat = _INTERNAL_ALL_KEY_RE if allow_non_serving else _INTERNAL_SERVING_KEY_RE
+        m = pat.match(internal_key)
+        if not m:
+            raise ValueError(
+                f"Unsupported CAT-LoRA tensor key {internal_key!r} "
+                f"(allow_non_serving={allow_non_serving})"
+            )
+        logical = m.group(1)
+        half = m.group(m.lastindex)
+        return f"base_model.model.{logical}.lora_{half}.weight"
+
+    def peft_to_internal_key(
+        self, peft_key: str, *, allow_non_serving: bool = False
+    ) -> tuple[str, int, str, str]:
+        pat = _PEFT_ALL_KEY_RE if allow_non_serving else _PEFT_SERVING_KEY_RE
+        m = pat.match(peft_key)
+        if not m:
+            raise ValueError(
+                f"Unsupported PEFT LoRA tensor key {peft_key!r} "
+                f"(allow_non_serving={allow_non_serving})"
+            )
+        logical = m.group(1)
+        layer_idx = int(m.group(2))
+        proj_raw = m.group(3)
+        proj_family = "wo_a" if proj_raw.startswith("wo_a.slice.") else proj_raw
+        half = m.group(m.lastindex)
+        return f"{logical}.lora_{half}", layer_idx, proj_family, half
+
+    def format_key(self, layer_idx: int, projection: str, ab: str) -> str:
+        if ab not in ("A", "B"):
+            raise ValueError(f"ab must be 'A' or 'B', got {ab!r}")
+        return self.internal_to_peft_key(
+            f"layers.{int(layer_idx)}.attn.{projection}.lora_{ab}",
+            allow_non_serving=projection.startswith("wo_a"),
+        )
+
+    def parse_key(self, key: str) -> tuple[int, str, str]:
+        m = _PEFT_ALL_KEY_RE.match(key)
+        if not m:
+            raise ValueError(f"Unsupported DeepSeek-V4.1 PEFT key {key!r}")
+        layer_idx = int(m.group(2))
+        proj_raw = m.group(3)  # preserves exact slice id, e.g. 'wo_a.slice.3'
+        half = m.group(m.lastindex)
+        return layer_idx, proj_raw, half
+
+    def validate_config(
+        self, cfg: Mapping[str, Any], *, allow_non_serving: bool = False
+    ) -> dict[str, Any]:
+        out = _validate_common_peft_fields(
+            cfg, max_rank=MAX_SERVING_RANK, allow_non_serving=allow_non_serving
+        )
+        raw_targets = cfg.get("target_modules")
+        if not isinstance(raw_targets, list) or not raw_targets:
+            raise ValueError(
+                "adapter_config.json target_modules must be a non-empty list of logical module paths "
+                "(e.g. ['layers.24.attn.wq_a', ...])"
+            )
+        target_pat = _LOGICAL_ALL_TARGET_RE if allow_non_serving else _LOGICAL_SERVING_TARGET_RE
+        seen_targets: set[str] = set()
+        target_modules: list[str] = []
+        for item in raw_targets:
+            if not isinstance(item, str) or not target_pat.match(item):
+                raise ValueError(
+                    f"Unsupported target_modules entry {item!r} "
+                    f"(expected exact logical path like 'layers.24.attn.wq_b', allow_non_serving={allow_non_serving})"
+                )
+            if item in seen_targets:
+                raise ValueError(f"Duplicate target_modules entry: {item!r}")
+            seen_targets.add(item)
+            target_modules.append(item)
+        out["target_modules"] = sorted(target_modules)
+        return out
+
+
+class StandardPEFTProfile:
+    """Generic PEFT LoRA profile for standard Hugging Face & custom PyTorch architectures."""
+
+    def __init__(
+        self,
+        *,
+        name: str = "standard_peft",
+        layer_prefix: str = "model.layers",
+        max_rank: int | None = None,
+        allowed_dtypes: tuple[str, ...] = ("BF16",),
+        forbidden_modules: frozenset[str] = frozenset(),
+    ) -> None:
+        self.name = str(name)
+        self.layer_prefix = str(layer_prefix)
+        self.max_rank = max_rank
+        self.allowed_dtypes = tuple(allowed_dtypes)
+        self.forbidden_modules = frozenset(forbidden_modules)
+
+    def normalize_rank(self, value: Any, *, allow_non_serving: bool = False) -> int:
+        return _normalize_rank(value, max_rank=self.max_rank, allow_non_serving=allow_non_serving)
+
+    def internal_to_peft_key(self, internal_key: str, *, allow_non_serving: bool = False) -> str:
+        m = _STD_INTERNAL_KEY_RE.match(internal_key)
+        if not m:
+            raise ValueError(f"Unsupported standard PEFT internal key {internal_key!r}")
+        logical, half = m.group(1), m.group(2)
+        if logical in self.forbidden_modules:
+            raise ValueError(f"Module {logical!r} is forbidden by adapter profile {self.name!r}")
+        return f"base_model.model.{logical}.lora_{half}.weight"
+
+    def peft_to_internal_key(
+        self, peft_key: str, *, allow_non_serving: bool = False
+    ) -> tuple[str, int, str, str]:
+        m = _STD_PEFT_KEY_RE.match(peft_key)
+        if not m:
+            raise ValueError(f"Unsupported standard PEFT key {peft_key!r}")
+        logical, half = m.group(1), m.group(2)
+        if logical in self.forbidden_modules:
+            raise ValueError(f"Module {logical!r} is forbidden by adapter profile {self.name!r}")
+        lm = _LAYER_SEG_RE.search(logical)
+        layer_idx = int(lm.group(1)) if lm else -1
+        proj_family = logical.rsplit(".", 1)[-1]
+        return f"{logical}.lora_{half}", layer_idx, proj_family, half
+
+    def format_key(self, layer_idx: int, projection: str, ab: str) -> str:
+        if ab not in ("A", "B"):
+            raise ValueError(f"ab must be 'A' or 'B', got {ab!r}")
+        logical = f"{self.layer_prefix}.{int(layer_idx)}.{projection}"
+        return self.internal_to_peft_key(f"{logical}.lora_{ab}")
+
+    def parse_key(self, key: str) -> tuple[int, str, str]:
+        internal_key, layer_idx, _, half = self.peft_to_internal_key(key)
+        logical = internal_key.rsplit(".lora_", 1)[0]
+        prefix = f"{self.layer_prefix}.{layer_idx}."
+        if layer_idx >= 0 and logical.startswith(prefix):
+            subpath = logical[len(prefix) :]
+        else:
+            subpath = logical
+        return layer_idx, subpath, half
+
+    def validate_config(
+        self, cfg: Mapping[str, Any], *, allow_non_serving: bool = False
+    ) -> dict[str, Any]:
+        out = _validate_common_peft_fields(
+            cfg, max_rank=self.max_rank, allow_non_serving=allow_non_serving
+        )
+        raw_targets = cfg.get("target_modules")
+        if not isinstance(raw_targets, list) or not raw_targets:
+            raise ValueError(
+                "adapter_config.json target_modules must be a non-empty list of logical module paths"
+            )
+        seen: set[str] = set()
+        targets: list[str] = []
+        for item in raw_targets:
+            if not isinstance(item, str) or not _STD_LOGICAL_RE.match(item):
+                raise ValueError(f"Unsupported target_modules entry {item!r} for profile {self.name!r}")
+            if item in self.forbidden_modules:
+                raise ValueError(f"Forbidden target_modules entry {item!r} for profile {self.name!r}")
+            if item in seen:
+                raise ValueError(f"Duplicate target_modules entry: {item!r}")
+            seen.add(item)
+            targets.append(item)
+        out["target_modules"] = sorted(targets)
+        return out
+
+
+DEEPSEEK_V41_PROFILE = DeepSeekV41AdapterProfile()
+STANDARD_PEFT_PROFILE = StandardPEFTProfile()
+
+
+def _resolve_profile(profile: AdapterProfile | None) -> AdapterProfile:
+    return DEEPSEEK_V41_PROFILE if profile is None else profile
 
 
 def _parse_and_validate_safetensors_header(
@@ -233,127 +500,28 @@ def _fsync_dir(path: Path) -> None:
         pass
 
 
-def internal_to_peft_key(key: str, *, allow_non_serving: bool = False) -> str:
-    """Map `layers.L.attn.P.lora_A` -> `base_model.model.layers.L.attn.P.lora_A.weight`."""
-    pat = _INTERNAL_ALL_KEY_RE if allow_non_serving else _INTERNAL_SERVING_KEY_RE
-    m = pat.match(key)
-    if not m:
-        raise ValueError(
-            f"Unsupported CAT-LoRA tensor key {key!r} "
-            f"(allow_non_serving={allow_non_serving})"
-        )
-    logical = m.group(1)
-    half = m.group(m.lastindex)
-    return f"base_model.model.{logical}.lora_{half}.weight"
+def internal_to_peft_key(
+    key: str, *, allow_non_serving: bool = False, profile: AdapterProfile | None = None
+) -> str:
+    """Map an internal LoRA tensor key to its PEFT safetensors key under ``profile``."""
+    return _resolve_profile(profile).internal_to_peft_key(key, allow_non_serving=allow_non_serving)
 
 
-def peft_to_internal_key(key: str, *, allow_non_serving: bool = False) -> tuple[str, int, str, str]:
-    """Parse a PEFT tensor key -> `(internal_key, layer_idx, proj_family, half)`.
-
-    `proj_family` is one of `wq_a`, `wq_b`, `wkv`, `wo_b`, or `wo_a`.
-    """
-    pat = _PEFT_ALL_KEY_RE if allow_non_serving else _PEFT_SERVING_KEY_RE
-    m = pat.match(key)
-    if not m:
-        raise ValueError(
-            f"Unsupported PEFT LoRA tensor key {key!r} "
-            f"(allow_non_serving={allow_non_serving})"
-        )
-    logical = m.group(1)
-    layer_idx = int(m.group(2))
-    proj_raw = m.group(3)
-    proj_family = "wo_a" if proj_raw.startswith("wo_a.slice.") else proj_raw
-    half = m.group(m.lastindex)
-    return f"{logical}.lora_{half}", layer_idx, proj_family, half
+def peft_to_internal_key(
+    key: str, *, allow_non_serving: bool = False, profile: AdapterProfile | None = None
+) -> tuple[str, int, str, str]:
+    """Parse a PEFT tensor key -> `(internal_key, layer_idx, proj_family, half)`."""
+    return _resolve_profile(profile).peft_to_internal_key(key, allow_non_serving=allow_non_serving)
 
 
 def validate_peft_config(
     cfg: Mapping[str, Any],
     *,
     allow_non_serving: bool = False,
+    profile: AdapterProfile | None = None,
 ) -> dict[str, Any]:
-    """Validate `adapter_config.json` and return normalized core fields."""
-    if not isinstance(cfg, Mapping):
-        raise ValueError("adapter_config.json must contain a JSON object")
-
-    peft_type = cfg.get("peft_type")
-    if peft_type != "LORA":
-        raise ValueError(f"Unsupported peft_type={peft_type!r}; expected 'LORA'")
-
-    r = _normalize_rank(cfg.get("r"), allow_non_serving=allow_non_serving)
-    lora_alpha = _normalize_alpha(cfg.get("lora_alpha"))
-    scale = float(lora_alpha) / float(r)
-    if not math.isfinite(scale) or scale < 0.0 or abs(scale) > _F32_MAX:
-        raise ValueError(f"Invalid LoRA scale={scale!r} from alpha={lora_alpha}, r={r}")
-
-    bias = cfg.get("bias", "none")
-    if bias not in (None, "none"):
-        raise ValueError(f"Unsupported PEFT bias={bias!r}; only 'none' is supported")
-
-    fan_in_fan_out = cfg.get("fan_in_fan_out", False)
-    if fan_in_fan_out not in (None, False):
-        raise ValueError("Unsupported PEFT fan_in_fan_out=True; expected False")
-
-    lora_dropout = cfg.get("lora_dropout", 0.0)
-    if lora_dropout is None:
-        dropout_f = 0.0
-    elif isinstance(lora_dropout, bool) or not isinstance(lora_dropout, (int, float)):
-        raise ValueError(f"Invalid lora_dropout={lora_dropout!r}")
-    else:
-        dropout_f = float(lora_dropout)
-    if not math.isfinite(dropout_f) or dropout_f < 0.0 or dropout_f >= 1.0:
-        raise ValueError(f"Invalid lora_dropout={lora_dropout!r}; expected finite in [0.0, 1.0)")
-
-    for flag in _UNSUPPORTED_TRUE_FLAGS:
-        val = cfg.get(flag)
-        if val not in (None, False, {}):
-            raise ValueError(f"Unsupported active PEFT feature {flag}={val!r}")
-
-    for field_name in _UNSUPPORTED_NONEMPTY_FIELDS:
-        val = cfg.get(field_name)
-        if val not in (None, [], {}):
-            raise ValueError(f"Unsupported active PEFT field {field_name}={val!r}")
-
-    raw_targets = cfg.get("target_modules")
-    if not isinstance(raw_targets, list) or not raw_targets:
-        raise ValueError(
-            "adapter_config.json target_modules must be a non-empty list of logical module paths "
-            "(e.g. ['layers.24.attn.wq_a', ...])"
-        )
-    target_pat = _LOGICAL_ALL_TARGET_RE if allow_non_serving else _LOGICAL_SERVING_TARGET_RE
-    seen_targets: set[str] = set()
-    target_modules: list[str] = []
-    for item in raw_targets:
-        if not isinstance(item, str) or not target_pat.match(item):
-            raise ValueError(
-                f"Unsupported target_modules entry {item!r} "
-                f"(expected exact logical path like 'layers.24.attn.wq_b', allow_non_serving={allow_non_serving})"
-            )
-        if item in seen_targets:
-            raise ValueError(f"Duplicate target_modules entry: {item!r}")
-        seen_targets.add(item)
-        target_modules.append(item)
-
-    base_model = cfg.get("base_model_name_or_path")
-    if base_model is not None and not isinstance(base_model, str):
-        raise ValueError(f"Invalid base_model_name_or_path={base_model!r}")
-
-    revision = cfg.get("revision")
-    if revision is not None and not isinstance(revision, str):
-        raise ValueError(f"Invalid revision={revision!r}")
-
-    return {
-        "peft_type": "LORA",
-        "r": r,
-        "lora_alpha": lora_alpha,
-        "scale": scale,
-        "bias": "none",
-        "fan_in_fan_out": False,
-        "lora_dropout": dropout_f,
-        "target_modules": sorted(target_modules),
-        "base_model_name_or_path": base_model,
-        "revision": revision,
-    }
+    """Validate `adapter_config.json` under ``profile`` and return normalized core fields."""
+    return _resolve_profile(profile).validate_config(cfg, allow_non_serving=allow_non_serving)
 
 
 @dataclass(frozen=True)
@@ -379,10 +547,12 @@ class PeftAdapterInfo:
     adapter_digest: str
     weights_size_bytes: int
     catpt_config: dict[str, Any] | None
+    profile_name: str = "deepseek_v41"
 
     def to_provenance(self) -> dict[str, Any]:
         return {
             "format": CATPT_CONFIG_FORMAT,
+            "profile": self.profile_name,
             "adapter_digest": self.adapter_digest,
             "weights_sha256": self.weights_sha256,
             "config_sha256": self.config_sha256,
@@ -414,7 +584,9 @@ def _validate_and_scan_peft(
     *,
     allow_non_serving: bool = False,
     load_tensors: bool = False,
-) -> tuple[PeftAdapterInfo, dict[str, torch.Tensor]]:
+    profile: AdapterProfile | None = None,
+) -> tuple[PeftAdapterInfo, dict[str, "torch.Tensor"]]:
+    prof = _resolve_profile(profile)
     adir = _resolve_adapter_dir(adapter_dir)
     config_path = adir / ADAPTER_CONFIG_FILENAME
     weights_path = adir / ADAPTER_WEIGHTS_FILENAME
@@ -433,7 +605,7 @@ def _validate_and_scan_peft(
         raw_cfg = json.loads(cfg_raw.decode("utf-8"))
     except Exception as exc:
         raise ValueError(f"Failed to parse {config_path}: {exc}") from exc
-    norm_cfg = validate_peft_config(raw_cfg, allow_non_serving=allow_non_serving)
+    norm_cfg = prof.validate_config(raw_cfg, allow_non_serving=allow_non_serving)
 
     catpt_path = adir / CATPT_CONFIG_FILENAME
     catpt_cfg: dict[str, Any] | None = None
@@ -457,6 +629,7 @@ def _validate_and_scan_peft(
     header_entries = _parse_and_validate_safetensors_header(weights_raw, str(weights_path))
 
     r = norm_cfg["r"]
+    allowed_dtypes = tuple(getattr(prof, "allowed_dtypes", ("BF16",)))
     pairs_seen: dict[str, set[str]] = {}
     layers_seen: set[int] = set()
     projs_seen: set[str] = set()
@@ -466,7 +639,7 @@ def _validate_and_scan_peft(
     tensor_count = 0
 
     for key, (dtype_str, shape, (begin, end)) in header_entries.items():
-        internal_key, layer_idx, proj_family, half = peft_to_internal_key(
+        internal_key, layer_idx, proj_family, half = prof.peft_to_internal_key(
             key, allow_non_serving=allow_non_serving
         )
         logical = internal_key.rsplit(".lora_", 1)[0]
@@ -474,16 +647,17 @@ def _validate_and_scan_peft(
             raise ValueError(f"Duplicate normalized LoRA tensor key {internal_key!r} in {weights_path}")
         seen_internal_keys.add(internal_key)
 
-        if dtype_str != "BF16":
+        if dtype_str not in allowed_dtypes:
             raise ValueError(
-                f"Unsupported dtype {dtype_str!r} for {key!r} in {weights_path}; expected 'BF16'"
+                f"Unsupported dtype {dtype_str!r} for {key!r} in {weights_path}; expected one of {allowed_dtypes}"
             )
+        elem_bytes = _DTYPE_ELEMENT_BYTES.get(dtype_str, 2)
         if len(shape) != 2 or shape[0] <= 0 or shape[1] <= 0:
             raise ValueError(f"Expected non-empty 2D LoRA tensor for {key!r}, got shape={shape}")
-        if end - begin != shape[0] * shape[1] * 2:
+        if end - begin != shape[0] * shape[1] * elem_bytes:
             raise ValueError(
                 f"Byte-length mismatch for {key!r} in {weights_path}: "
-                f"span={end - begin}, expected {shape[0] * shape[1] * 2}"
+                f"span={end - begin}, expected {shape[0] * shape[1] * elem_bytes}"
             )
         if half == "A" and shape[0] != r:
             raise ValueError(f"LoRA A rank mismatch for {key!r}: shape={shape}, config r={r}")
@@ -494,7 +668,8 @@ def _validate_and_scan_peft(
         if half in halves:
             raise ValueError(f"Duplicate half lora_{half} for {logical!r} in {weights_path}")
         halves.add(half)
-        layers_seen.add(layer_idx)
+        if layer_idx >= 0:
+            layers_seen.add(layer_idx)
         projs_seen.add(proj_family)
         peft_to_internal_map[key] = internal_key
         tensor_count += 1
@@ -506,24 +681,37 @@ def _validate_and_scan_peft(
 
     weight_targets = sorted(pairs_seen.keys())
     config_targets = norm_cfg["target_modules"]
-    if weight_targets != config_targets:
-        missing_in_cfg = sorted(set(weight_targets) - set(config_targets))
-        missing_in_w = sorted(set(config_targets) - set(weight_targets))
-        raise ValueError(
-            f"target_modules mismatch between {ADAPTER_CONFIG_FILENAME} and {ADAPTER_WEIGHTS_FILENAME}: "
-            f"missing_in_config={missing_in_cfg[:5]}, missing_in_weights={missing_in_w[:5]}"
-        )
+    if prof.name == "deepseek_v41":
+        if weight_targets != config_targets:
+            missing_in_cfg = sorted(set(weight_targets) - set(config_targets))
+            missing_in_w = sorted(set(config_targets) - set(weight_targets))
+            raise ValueError(
+                f"target_modules mismatch between {ADAPTER_CONFIG_FILENAME} and {ADAPTER_WEIGHTS_FILENAME}: "
+                f"missing_in_config={missing_in_cfg[:5]}, missing_in_weights={missing_in_w[:5]}"
+            )
+    else:
+        # Standard HF PEFT allows either exact module paths or dot-boundary suffix selectors (e.g. ["q_proj"]).
+        def _matches_target(wt: str, sel: str) -> bool:
+            return wt == sel or wt.endswith("." + sel)
+
+        unmatched_w = [wt for wt in weight_targets if not any(_matches_target(wt, sel) for sel in config_targets)]
+        unmatched_cfg = [sel for sel in config_targets if not any(_matches_target(wt, sel) for wt in weight_targets)]
+        if unmatched_w or unmatched_cfg:
+            raise ValueError(
+                f"target_modules mismatch between {ADAPTER_CONFIG_FILENAME} and {ADAPTER_WEIGHTS_FILENAME}: "
+                f"unmatched_weights={unmatched_w[:5]}, unmatched_config={unmatched_cfg[:5]}"
+            )
 
     layers_sorted = tuple(sorted(layers_seen))
-    cut_layer = layers_sorted[0]
+    cut_layer = layers_sorted[0] if layers_sorted else 0
     if catpt_cfg is not None and "cut_layer" in catpt_cfg:
         raw_cut = catpt_cfg["cut_layer"]
         if isinstance(raw_cut, bool) or not isinstance(raw_cut, int) or raw_cut < 0:
             raise ValueError(f"{CATPT_CONFIG_FILENAME} cut_layer must be a non-negative int, got {raw_cut!r}")
         sidecar_cut = int(raw_cut)
-        if sidecar_cut > cut_layer:
+        if layers_sorted and sidecar_cut > layers_sorted[0]:
             raise ValueError(
-                f"{CATPT_CONFIG_FILENAME} cut_layer={sidecar_cut} exceeds minimum adapter layer {cut_layer}"
+                f"{CATPT_CONFIG_FILENAME} cut_layer={sidecar_cut} exceeds minimum adapter layer {layers_sorted[0]}"
             )
         cut_layer = sidecar_cut
 
@@ -541,8 +729,11 @@ def _validate_and_scan_peft(
                 raise ValueError(f"Non-finite value(s) in loaded PEFT tensor {pkey!r} from {weights_path}")
             internal_tensors[ikey] = t
 
-    proj_order = [p for p in ("wq_a", "wq_b", "wkv", "wo_a", "wo_b") if p in projs_seen]
-    # Path-independent digest binding both canonical config semantics and weights SHA-256.
+    if prof.name == "deepseek_v41":
+        proj_order = [p for p in ("wq_a", "wq_b", "wkv", "wo_a", "wo_b") if p in projs_seen]
+    else:
+        proj_order = sorted(projs_seen)
+
     canonical_identity = {
         "format": CATPT_CONFIG_FORMAT,
         "peft_type": "LORA",
@@ -577,6 +768,7 @@ def _validate_and_scan_peft(
         adapter_digest=adapter_digest,
         weights_size_bytes=weights_size_bytes,
         catpt_config=catpt_cfg,
+        profile_name=str(prof.name),
     )
     return info, internal_tensors
 
@@ -585,10 +777,11 @@ def inspect_peft_adapter(
     adapter_dir: str | Path,
     *,
     allow_non_serving: bool = False,
+    profile: AdapterProfile | None = None,
 ) -> PeftAdapterInfo:
     """Validate and inspect a PEFT adapter directory without loading tensor data."""
     info, _ = _validate_and_scan_peft(
-        adapter_dir, allow_non_serving=allow_non_serving, load_tensors=False
+        adapter_dir, allow_non_serving=allow_non_serving, load_tensors=False, profile=profile
     )
     return info
 
@@ -597,10 +790,11 @@ def load_peft_adapter(
     adapter_dir: str | Path,
     *,
     allow_non_serving: bool = False,
-) -> tuple[PeftAdapterInfo, dict[str, torch.Tensor]]:
-    """Validate and load a PEFT adapter directory into internal-keyed CPU BF16 tensors."""
+    profile: AdapterProfile | None = None,
+) -> tuple[PeftAdapterInfo, dict[str, "torch.Tensor"]]:
+    """Validate and load a PEFT adapter directory into internal-keyed CPU tensors."""
     return _validate_and_scan_peft(
-        adapter_dir, allow_non_serving=allow_non_serving, load_tensors=True
+        adapter_dir, allow_non_serving=allow_non_serving, load_tensors=True, profile=profile
     )
 
 
@@ -608,9 +802,12 @@ def compute_adapter_provenance(
     adapter_dir: str | Path,
     *,
     allow_non_serving: bool = False,
+    profile: AdapterProfile | None = None,
 ) -> dict[str, Any]:
     """Return path-independent provenance dict binding config and weights hashes."""
-    return inspect_peft_adapter(adapter_dir, allow_non_serving=allow_non_serving).to_provenance()
+    return inspect_peft_adapter(
+        adapter_dir, allow_non_serving=allow_non_serving, profile=profile
+    ).to_provenance()
 
 
 def save_peft_adapter(
@@ -626,17 +823,29 @@ def save_peft_adapter(
     allow_non_serving: bool = False,
     overwrite: bool = False,
     verify_bit_exact: bool = False,
+    profile: AdapterProfile | None = None,
+    save_dtype: str | None = None,
 ) -> PeftAdapterInfo:
     """Atomically write a standard PEFT LoRA directory (`adapter_model.safetensors`,
     `adapter_config.json`, and optional `catpt_config.json`).
-
-    Refuses symlink destinations, non-directory destinations, and non-empty directories
-    unless `overwrite=True` AND the destination is a positively identified PEFT adapter
-    directory containing only managed adapter files.
     """
     import torch
     from safetensors.torch import save_file
 
+    prof = _resolve_profile(profile)
+    allowed_dtypes = tuple(getattr(prof, "allowed_dtypes", ("BF16",)))
+    if not allowed_dtypes:
+        raise ValueError(f"AdapterProfile {prof.name!r} has empty allowed_dtypes")
+    target_dtype_name = allowed_dtypes[0] if save_dtype is None else str(save_dtype)
+    if target_dtype_name not in allowed_dtypes:
+        raise ValueError(
+            f"save_dtype={target_dtype_name!r} is not permitted by profile {prof.name!r} "
+            f"(allowed: {allowed_dtypes})"
+        )
+    st_to_torch = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32}
+    if target_dtype_name not in st_to_torch:
+        raise ValueError(f"Unsupported PEFT serialization dtype {target_dtype_name!r}")
+    target_torch_dtype = st_to_torch[target_dtype_name]
     out_path = Path(out_dir)
     if out_path.is_symlink():
         raise ValueError(f"Refusing to write PEFT adapter to symlink destination: {out_path}")
@@ -659,7 +868,7 @@ def save_peft_adapter(
                     "and optional catpt_config.json)"
                 )
 
-    r = _normalize_rank(lora_r, allow_non_serving=allow_non_serving)
+    r = prof.normalize_rank(lora_r, allow_non_serving=allow_non_serving)
     alpha = _normalize_alpha(lora_alpha)
     scale = float(alpha) / float(r)
     if not math.isfinite(scale) or scale < 0.0 or abs(scale) > _F32_MAX:
@@ -675,8 +884,8 @@ def save_peft_adapter(
     projs_seen: set[str] = set()
 
     for key, tensor in sorted(internal_tensors.items()):
-        peft_key = internal_to_peft_key(key, allow_non_serving=allow_non_serving)
-        internal_norm, layer_idx, proj_family, half = peft_to_internal_key(
+        peft_key = prof.internal_to_peft_key(key, allow_non_serving=allow_non_serving)
+        internal_norm, layer_idx, proj_family, half = prof.peft_to_internal_key(
             peft_key, allow_non_serving=allow_non_serving
         )
         if peft_key in peft_tensors:
@@ -690,18 +899,20 @@ def save_peft_adapter(
 
         logical = internal_norm.rsplit(".lora_", 1)[0]
         pairs_seen.setdefault(logical, set()).add(half)
-        layers_seen.add(layer_idx)
+        if layer_idx >= 0:
+            layers_seen.add(layer_idx)
         projs_seen.add(proj_family)
         if not bool(torch.isfinite(tensor.detach()).all().item()):
             raise ValueError(f"Non-finite value(s) in LoRA tensor {key!r}; refusing to export corrupted adapter")
-        t_bf16 = tensor.detach().to(torch.bfloat16).cpu().contiguous()
-        if not bool(torch.isfinite(t_bf16).all().item()):
+        t_out = tensor.detach().to(target_torch_dtype).cpu().contiguous()
+        if not bool(torch.isfinite(t_out).all().item()):
             raise ValueError(
-                f"Non-finite BF16 value(s) after casting LoRA tensor {key!r}; refusing to export corrupted adapter"
+                f"Non-finite {target_dtype_name} value(s) after casting LoRA tensor {key!r}; "
+                "refusing to export corrupted adapter"
             )
-        peft_tensors[peft_key] = t_bf16
+        peft_tensors[peft_key] = t_out
         if verify_bit_exact:
-            bf16_internal[internal_norm] = t_bf16
+            bf16_internal[internal_norm] = t_out
 
     incomplete = sorted(k for k, hs in pairs_seen.items() if hs != {"A", "B"})
     if incomplete:
@@ -710,8 +921,8 @@ def save_peft_adapter(
     target_modules = sorted(pairs_seen.keys())
     if cut_layer is not None and (isinstance(cut_layer, bool) or not isinstance(cut_layer, int) or cut_layer < 0):
         raise ValueError(f"Invalid cut_layer={cut_layer!r}")
-    resolved_cut = int(cut_layer) if cut_layer is not None else min(layers_seen)
-    if resolved_cut > min(layers_seen):
+    resolved_cut = int(cut_layer) if cut_layer is not None else (min(layers_seen) if layers_seen else 0)
+    if layers_seen and resolved_cut > min(layers_seen):
         raise ValueError(f"cut_layer={resolved_cut} exceeds minimum adapter layer {min(layers_seen)}")
 
     adapter_cfg: dict[str, Any] = {
@@ -745,15 +956,19 @@ def save_peft_adapter(
         _fsync_file(cfg_tmp)
 
         if catpt_metadata is not None or cut_layer is not None:
-            proj_order = [p for p in ("wq_a", "wq_b", "wkv", "wo_a", "wo_b") if p in projs_seen]
+            if prof.name == "deepseek_v41":
+                proj_order = [p for p in ("wq_a", "wq_b", "wkv", "wo_a", "wo_b") if p in projs_seen]
+            else:
+                proj_order = sorted(projs_seen)
             sidecar: dict[str, Any] = {
                 "format": CATPT_CONFIG_FORMAT,
+                "profile": prof.name,
                 "cut_layer": resolved_cut,
                 "target_projections": proj_order,
             }
             if catpt_metadata:
                 for mk, mv in catpt_metadata.items():
-                    if mv is not None and mk not in ("format", "cut_layer", "target_projections"):
+                    if mv is not None and mk not in ("format", "profile", "cut_layer", "target_projections"):
                         sidecar[str(mk)] = mv
             sidecar_tmp = tmp_dir / CATPT_CONFIG_FILENAME
             sidecar_tmp.write_text(json.dumps(sidecar, indent=2) + "\n", encoding="utf-8")
@@ -762,9 +977,10 @@ def save_peft_adapter(
 
         os.chmod(tmp_dir, 0o755)
         _fsync_dir(tmp_dir)
-        # Validate staging dir (and optional BF16 payload bit-identity) BEFORE publishing.
         if verify_bit_exact:
-            _, reloaded = load_peft_adapter(tmp_dir, allow_non_serving=allow_non_serving)
+            _, reloaded = load_peft_adapter(
+                tmp_dir, allow_non_serving=allow_non_serving, profile=prof
+            )
             if set(reloaded.keys()) != set(bf16_internal.keys()):
                 raise RuntimeError("Staged PEFT keys do not match input tensors")
             for k, orig in bf16_internal.items():
@@ -772,14 +988,13 @@ def save_peft_adapter(
                 if (
                     orig.dtype != got.dtype
                     or orig.shape != got.shape
-                    or not torch.equal(orig.view(torch.uint16), got.view(torch.uint16))
+                    or not torch.equal(orig.view(torch.uint8), got.view(torch.uint8))
                 ):
                     raise RuntimeError(f"Staged payload bit-identity check failed for {k!r}")
         else:
-            inspect_peft_adapter(tmp_dir, allow_non_serving=allow_non_serving)
+            inspect_peft_adapter(tmp_dir, allow_non_serving=allow_non_serving, profile=prof)
 
         if out_path.exists():
-            # Re-verify safety right before moving the existing directory aside.
             if out_path.is_symlink() or not out_path.is_dir():
                 raise ValueError(f"Destination changed to non-directory or symlink before publish: {out_path}")
             if any(out_path.iterdir()):
@@ -804,7 +1019,7 @@ def save_peft_adapter(
             shutil.rmtree(tmp_dir, ignore_errors=True)
         raise
 
-    return inspect_peft_adapter(out_path, allow_non_serving=allow_non_serving)
+    return inspect_peft_adapter(out_path, allow_non_serving=allow_non_serving, profile=prof)
 
 
 def convert_legacy_to_peft(
@@ -922,6 +1137,7 @@ def convert_legacy_to_peft(
         allow_non_serving=allow_non_serving,
         overwrite=overwrite,
         verify_bit_exact=True,
+        profile=DEEPSEEK_V41_PROFILE,
     )
     return info
 
@@ -941,6 +1157,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
     p_insp = sub.add_parser("inspect", help="Validate and inspect a PEFT adapter directory.")
     p_insp.add_argument("adapter_dir", type=Path)
     p_insp.add_argument("--allow-non-serving", action="store_true")
+    p_insp.add_argument("--profile", choices=("deepseek_v41", "standard_peft"), default="deepseek_v41")
 
     args = ap.parse_args(argv)
     if args.cmd == "convert":
@@ -955,7 +1172,10 @@ def _main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(info.to_provenance(), indent=2))
         return 0
     if args.cmd == "inspect":
-        info = inspect_peft_adapter(args.adapter_dir, allow_non_serving=args.allow_non_serving)
+        prof = STANDARD_PEFT_PROFILE if args.profile == "standard_peft" else DEEPSEEK_V41_PROFILE
+        info = inspect_peft_adapter(
+            args.adapter_dir, allow_non_serving=args.allow_non_serving, profile=prof
+        )
         print(json.dumps(info.to_provenance(), indent=2))
         return 0
     return 2

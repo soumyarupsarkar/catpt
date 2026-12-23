@@ -1,20 +1,23 @@
-From 5e1721546971eab9362fadb258158781a69c5b90 Mon Sep 17 00:00:00 2001
+From 994fec8df2dfda49d58804062e49333e6e96cf29 Mon Sep 17 00:00:00 2001
 From: Soumyarup Sarkar <soumyarupsarkar@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 22:13:57 -0800
-Subject: [PATCH] dsv41: add tf-dsv41 cat-dump CATBIN02 boundary dumper (9001)
+Subject: [PATCH] dsv41: add tf-dsv41 cat-dump .safetensors boundary dumper
+ (9001)
 
 ---
  zig/src/families/deepseek_v41/block.zig       |    2 +
  .../families/deepseek_v41/block_prefill.zig   |   35 +
- .../families/deepseek_v41/cat_dump_cli.zig    | 1002 +++++++++++++++++
+ .../families/deepseek_v41/cat_dump_cli.zig    | 1037 +++++++++++++++++
+ .../families/deepseek_v41/cat_safetensors.zig |  332 ++++++
  zig/src/families/deepseek_v41/cuda_model.zig  |   33 +-
  zig/src/families/deepseek_v41/cuda_test.zig   |    1 +
  zig/src/families/deepseek_v41/forward.zig     |    7 +
  .../deepseek_v41/forward_prefill_glue.zig     |    4 +
  .../deepseek_v41/serve_knobs_apply.zig        |   19 +-
  zig/src/families/deepseek_v41/tool_main.zig   |    6 +
- 9 files changed, 1097 insertions(+), 12 deletions(-)
+ 10 files changed, 1464 insertions(+), 12 deletions(-)
  create mode 100644 zig/src/families/deepseek_v41/cat_dump_cli.zig
+ create mode 100644 zig/src/families/deepseek_v41/cat_safetensors.zig
 
 diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
 index 8799c1dd..29223fa5 100644
@@ -92,43 +95,43 @@ index e4c1cbd5..db87abbc 100644
                  try s.postOnly(y);
 diff --git a/zig/src/families/deepseek_v41/cat_dump_cli.zig b/zig/src/families/deepseek_v41/cat_dump_cli.zig
 new file mode 100644
-index 00000000..dbea6175
+index 00000000..ab1cd96d
 --- /dev/null
 +++ b/zig/src/families/deepseek_v41/cat_dump_cli.zig
-@@ -0,0 +1,1002 @@
+@@ -0,0 +1,1037 @@
 +//! `tf-dsv41 cat-dump PACK ASSETS --cut-layer L --manifest FILE [--out-dir DIR]`
 +//!
 +//! Cached-Activation Tail (CAT) trunk activation & probe-logit dumper for DeepSeek-V4.1-Flash (TP1/2/4).
 +//! All ranks execute each manifest sequence (1..2048 tokens, full prefill, start=0) in lockstep through
 +//! layers 0..L-1 (applying Engram on layers 1 & 14 and populating layer 20's compressed fp8_bf16 KV
-+//! & FP8 index keys), emit an out-of-place post-MoE boundary snapshot into `w.cat.h`, and on rank 0 write:
-+//!   - `{out_dir}/{id}.catbin` (when `dump_boundary` is true):
-+//!       * Format `CATBIN02` for `cut_layer >= max(kv_sources)` (e.g. 20, 24, 28, 32, 36):
-+//!           32-byte header: magic "CATBIN02" + 6x u32 (cut_layer, seq_len, hc, hidden, head_dim, index_dim)
-+//!           followed by contiguous little-endian payloads:
-+//!             1. ids            i32  [T]
-+//!             2. h              bf16 [T, hc, hidden]
-+//!             3. pre            f32  [T, hc]
-+//!             4. comp_v_20      u8   [T, 576]   (448 e4m3 NoPE + 64 bf16 RoPE per row)
-+//!             5. comp_s_20      u8   [T, 8]     (7 UE8M0 tile scales + 1 zero pad per row)
-+//!             6. idx_k_fp8_20   u8   [T, 132]   (128 e4m3 + 1 fp32 scale per row)
-+//!       * Format `CATBIN03` for post-Engram ratio-2 reuse cut layers (e.g. 15..19 feeding live Layer 20):
-+//!           32-byte header: magic "CATBIN03" + 6x u32 (cut_layer, seq_len, hc, hidden, head_dim, index_topk)
-+//!           followed by contiguous little-endian payloads (`n_comp = T / 2`):
-+//!             1. ids            i32  [T]
-+//!             2. h              bf16 [T, hc, hidden]
-+//!             3. pre            f32  [T, hc]
-+//!             4. comp_v_prev    u8   [n_comp, 576]
-+//!             5. comp_s_prev    u8   [n_comp, 8]
-+//!             6. cidx_prev      i32  [T, index_topk] (sanitized: visible indices in [0, (r+1)/2), else -1)
-+//!   - `{out_dir}/{id}.logits.f32` (when `dump_logits` is true):
++//! & FP8 index keys), emit an out-of-place post-MoE boundary snapshot into `w.cat.h`, and on rank 0 write
++//! canonical `.safetensors` artifacts (`catpt-safetensors-v3`):
++//!   - `{out_dir}/{id}.safetensors` (when `dump_boundary` is true):
++//!       * Schema `catpt.deepseek_v41.packed_kv_v1` for `cut_layer >= max(kv_sources)` (e.g. 20, 24, 28, 32, 36):
++//!           1. `input_ids`   I32  [T]
++//!           2. `pre`         F32  [T, hc]
++//!           3. `h`           BF16 [T, hc, hidden]
++//!           4. `comp_v_20`   U8   [T, 576]   (448 e4m3 NoPE + 64 bf16 RoPE per row)
++//!           5. `comp_s_20`   U8   [T, 8]     (7 UE8M0 tile scales + 1 zero pad per row)
++//!           6. `idx_k_20`    U8   [T, 132]   (128 e4m3 + 1 fp32 scale per row)
++//!       * Schema `catpt.deepseek_v41.ratio2_reuse_v1` for post-Engram ratio-2 reuse cut layers (e.g. 15..19 feeding live Layer 20):
++//!           1. `input_ids`   I32  [T]
++//!           2. `pre`         F32  [T, hc]
++//!           3. `cidx_prev`   I32  [T, index_topk] (sanitized: visible indices in [0, (r+1)/2), else -1)
++//!           4. `h`           BF16 [T, hc, hidden]
++//!           5. `comp_v_prev` U8   [T/2, 576]
++//!           6. `comp_s_prev` U8   [T/2, 8]
++//!   - `{out_dir}/{id}.logits.safetensors` (when `dump_logits` is true):
 +//!       continues layers L..39 + head (honoring `TF_DS_LORA_OVERLAY` when set for post-training parity)
-+//!       and writes full-vocab last-token fp32 logits `[vocab]` on rank 0.
++//!       and writes separate reference probe file containing:
++//!           1. `logits`      F32  [vocab]
++//!           2. `positions`   I32  [1]        ([T - 1])
 +const std = @import("std");
 +const cuda = @import("cuda");
 +const block = @import("block.zig");
 +const block_prefill = @import("block_prefill.zig");
 +const calls = @import("block_calls.zig");
++const cat_st = @import("cat_safetensors.zig");
 +const config = @import("config.zig");
 +const fwd = @import("forward.zig");
 +const pf = @import("forward_prefill.zig");
@@ -153,64 +156,20 @@ index 00000000..dbea6175
 +    dump_logits: bool = false,
 +};
 +
-+pub fn isValidSampleId(id: []const u8) bool {
-+    if (id.len == 0 or id.len > 128) return false;
-+    if (std.mem.eql(u8, id, ".") or std.mem.eql(u8, id, "..")) return false;
-+    if (std.mem.indexOf(u8, id, "..") != null) return false;
-+    for (id) |ch| {
-+        const ok = (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or
-+            (ch >= '0' and ch <= '9') or ch == '_' or ch == '-' or ch == '.';
-+        if (!ok) return false;
-+    }
-+    return true;
-+}
-+
-+pub fn catbin02RowWidths(head_dim: usize, index_dim: usize) ![3]usize {
-+    if (head_dim <= 64 or (head_dim - 64) % 64 != 0) return error.UnsupportedHeadDim;
-+    const nope = head_dim - 64;
-+    const n_tiles = nope / 64;
-+    const v_bytes = nope + 64 * 2;
-+    const s_bytes = ((n_tiles + 7) / 8) * 8;
-+    const ik_bytes = index_dim + 4;
-+    return .{ v_bytes, s_bytes, ik_bytes };
-+}
-+
-+pub fn catbin02TotalBytes(
-+    seq_len: usize,
-+    hc: usize,
-+    hidden: usize,
-+    head_dim: usize,
-+    index_dim: usize,
-+) !usize {
-+    const rw = try catbin02RowWidths(head_dim, index_dim);
-+    const ids_bytes = seq_len * 4;
-+    const h_bytes = seq_len * hc * hidden * 2;
-+    const pre_bytes = seq_len * hc * 4;
-+    return 32 + ids_bytes + h_bytes + pre_bytes + seq_len * (rw[0] + rw[1] + rw[2]);
-+}
-+
-+pub fn catbin03TotalBytes(
-+    seq_len: usize,
-+    hc: usize,
-+    hidden: usize,
-+    head_dim: usize,
-+    index_topk: usize,
-+) !usize {
-+    if (index_topk == 0) return error.BadKvGeometry;
-+    const rw = try catbin02RowWidths(head_dim, 128);
-+    const ids_bytes = seq_len * 4;
-+    const h_bytes = seq_len * hc * hidden * 2;
-+    const pre_bytes = seq_len * hc * 4;
-+    const n_comp = seq_len / 2;
-+    const cidx_bytes = seq_len * index_topk * 4;
-+    return 32 + ids_bytes + h_bytes + pre_bytes + n_comp * (rw[0] + rw[1]) + cidx_bytes;
-+}
++pub const isValidSampleId = cat_st.isValidSampleId;
++pub const packedRowWidths = cat_st.packedRowWidths;
++pub const StTensorDesc = cat_st.StTensorDesc;
++pub const StLayout = cat_st.StLayout;
++pub const buildSafetensorsHeader = cat_st.buildSafetensorsHeader;
++pub const planBoundarySafetensors = cat_st.planBoundarySafetensors;
++pub const planLogitsSafetensors = cat_st.planLogitsSafetensors;
++pub const encodeLogitsSafetensors = cat_st.encodeLogitsSafetensors;
 +
 +pub const CutPlan = struct {
 +    kv_src: u32,
 +    idx_src: u32,
 +    ratio: u32,
-+    is_catbin03: bool,
++    is_ratio2: bool,
 +    trunk_end: u32,
 +};
 +
@@ -234,7 +193,7 @@ index 00000000..dbea6175
 +            .kv_src = max_ks,
 +            .idx_src = cut_layer,
 +            .ratio = 1,
-+            .is_catbin03 = false,
++            .is_ratio2 = false,
 +            .trunk_end = if (cut_layer == max_ks) cut_layer + 1 else cut_layer,
 +        };
 +    }
@@ -254,7 +213,7 @@ index 00000000..dbea6175
 +        .kv_src = kv_src,
 +        .idx_src = idx_src,
 +        .ratio = 2,
-+        .is_catbin03 = true,
++        .is_ratio2 = true,
 +        .trunk_end = cut_layer,
 +    };
 +}
@@ -298,11 +257,13 @@ index 00000000..dbea6175
 +    kv_src: u32,
 +    idx_src: u32,
 +    ratio: u32,
-+    is_catbin03: bool,
++    is_ratio2: bool,
 +    cut_layer: u32,
 +    id: []const u8 = "",
 +    ids: []const i32 = &.{},
 +    written: bool = false,
++    written_size: usize = 0,
++    written_sha256: [64]u8 = @splat(0),
 +    scratch: *std.ArrayList(u8),
 +    page_stage: []u8,
 +    pt_host: []i32,
@@ -337,55 +298,67 @@ index 00000000..dbea6175
 +    if (cut_layer != ctx.cut_layer) return error.CutLayerMismatch;
 +    const c = f.cfg;
 +    const t = ctx.ids.len;
-+    const rw = try catbin02RowWidths(c.head_dim, c.index_dim);
++    const rw = try packedRowWidths(c.head_dim, c.index_dim);
 +    const v_b = rw[0];
 +    const s_b = rw[1];
 +    const ik_b = rw[2];
-+    const ids_bytes = t * 4;
-+    const h_bytes = t * @as(usize, c.hc_mult) * @as(usize, c.hidden) * 2;
-+    const pre_bytes = t * @as(usize, c.hc_mult) * 4;
-+    const total = if (ctx.is_catbin03)
-+        try catbin03TotalBytes(t, c.hc_mult, c.hidden, c.head_dim, c.index_topk)
-+    else
-+        try catbin02TotalBytes(t, c.hc_mult, c.hidden, c.head_dim, c.index_dim);
 +
-+    try ctx.scratch.resize(ctx.gpa, total);
++    const lay = try planBoundarySafetensors(
++        ctx.id,
++        cut_layer,
++        ctx.kv_src,
++        ctx.idx_src,
++        ctx.is_ratio2,
++        t,
++        c.hc_mult,
++        c.hidden,
++        c.head_dim,
++        c.index_dim,
++        c.index_topk,
++    );
++
++    try ctx.scratch.resize(ctx.gpa, lay.total_bytes);
 +    const buf = ctx.scratch.items;
 +
-+    // 32-byte CATBIN02 or CATBIN03 header
-+    @memcpy(buf[0..8], if (ctx.is_catbin03) "CATBIN03" else "CATBIN02");
-+    std.mem.writeInt(u32, buf[8..12], cut_layer, .little);
-+    std.mem.writeInt(u32, buf[12..16], @intCast(t), .little);
-+    std.mem.writeInt(u32, buf[16..20], c.hc_mult, .little);
-+    std.mem.writeInt(u32, buf[20..24], c.hidden, .little);
-+    std.mem.writeInt(u32, buf[24..28], c.head_dim, .little);
-+    std.mem.writeInt(u32, buf[28..32], if (ctx.is_catbin03) c.index_topk else c.index_dim, .little);
++    // 8-byte LE header length + aligned UTF-8 JSON safetensors header
++    std.mem.writeInt(u64, buf[0..8], @intCast(lay.header_len), .little);
++    @memcpy(buf[8..][0..lay.header_len], lay.header_bytes[0..lay.header_len]);
 +
-+    var off: usize = 32;
-+    @memcpy(buf[off..][0..ids_bytes], std.mem.sliceAsBytes(ctx.ids));
-+    off += ids_bytes;
++    const ds = lay.data_start;
++    // Tensor 0: input_ids I32 [T]
++    @memcpy(buf[ds + lay.offsets[0] ..][0..lay.sizes[0]], std.mem.sliceAsBytes(ctx.ids));
 +
 +    const h_ptr = try r.tensorAddr(h_tensor);
 +    const pre_ptr = try r.tensorAddr(pre_tensor);
 +    const stream = r.stream.handle;
 +    // Drain any in-flight async DtoH transfers before unwinding host scratch/page_stage/pt_host on error.
 +    errdefer r.stream.synchronize() catch {};
-+    try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(buf[off..].ptr, h_ptr, h_bytes, stream), "cuMemcpyDtoHAsync(h)");
-+    off += h_bytes;
-+    try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(buf[off..].ptr, pre_ptr, pre_bytes, stream), "cuMemcpyDtoHAsync(pre)");
-+    off += pre_bytes;
++
++    // Tensor 1: pre F32 [T, hc]
++    try r.d.check(
++        r.d.api.cuMemcpyDtoHAsync_v2(buf[ds + lay.offsets[1] ..].ptr, pre_ptr, lay.sizes[1], stream),
++        "cuMemcpyDtoHAsync(pre)",
++    );
 +
 +    var nb: [64]u8 = undefined;
-+    if (ctx.is_catbin03) {
++    if (ctx.is_ratio2) {
++        // Ratio-2 layout: 0=input_ids, 1=pre, 2=cidx_prev, 3=h, 4=comp_v_prev, 5=comp_s_prev
++        const cidx_off = ds + lay.offsets[2];
++        const cidx_bytes = lay.sizes[2];
++        const h_off = ds + lay.offsets[3];
++        const h_bytes = lay.sizes[3];
++        const comp_v_off = ds + lay.offsets[4];
++        const comp_s_off = ds + lay.offsets[5];
++
 +        const ratio: usize = ctx.ratio;
 +        const n_comp = t / ratio;
 +        const topk: usize = c.index_topk;
-+        const comp_v_off = off;
-+        const comp_s_off = comp_v_off + n_comp * v_b;
-+        const cidx_off = comp_s_off + n_comp * s_b;
-+        const cidx_bytes = t * topk * 4;
-+        std.debug.assert(cidx_off + cidx_bytes == total);
 +        if (t > ctx.cnt_host.len) return error.SelectionCountBufferTooSmall;
++
++        try r.d.check(
++            r.d.api.cuMemcpyDtoHAsync_v2(buf[h_off..].ptr, h_ptr, h_bytes, stream),
++            "cuMemcpyDtoHAsync(h)",
++        );
 +
 +        const sel_ptr = r.addressOf(try std.fmt.bufPrint(&nb, "w.sel{d}", .{ctx.idx_src})) orelse return error.MissingSelectionBuffer;
 +        const cnt_ptr = r.addressOf(try std.fmt.bufPrint(&nb, "w.cnt{d}", .{ctx.idx_src})) orelse return error.MissingSelectionCountBuffer;
@@ -438,10 +411,17 @@ index 00000000..dbea6175
 +        }
 +        try sanitizeSelectionRows(buf[cidx_off..][0..cidx_bytes], ctx.cnt_host[0..t], t, topk, ratio);
 +    } else {
-+        const comp_v_off = off;
-+        const comp_s_off = comp_v_off + t * v_b;
-+        const ik_off = comp_s_off + t * s_b;
-+        std.debug.assert(ik_off + t * ik_b == total);
++        // Ratio-1 layout: 0=input_ids, 1=pre, 2=h, 3=comp_v_20, 4=comp_s_20, 5=idx_k_20
++        const h_off = ds + lay.offsets[2];
++        const h_bytes = lay.sizes[2];
++        const comp_v_off = ds + lay.offsets[3];
++        const comp_s_off = ds + lay.offsets[4];
++        const ik_off = ds + lay.offsets[5];
++
++        try r.d.check(
++            r.d.api.cuMemcpyDtoHAsync_v2(buf[h_off..].ptr, h_ptr, h_bytes, stream),
++            "cuMemcpyDtoHAsync(h)",
++        );
 +
 +        if (f.kv) |kx| {
 +            if (kx.layout.opts.split) return error.SplitKvUnsupported;
@@ -492,15 +472,28 @@ index 00000000..dbea6175
 +    }
 +
 +    var pbuf: [512]u8 = undefined;
-+    const path = try std.fmt.bufPrint(&pbuf, "{s}/{s}.catbin", .{ ctx.out_dir, ctx.id });
++    const path = try std.fmt.bufPrint(&pbuf, "{s}/{s}.safetensors", .{ ctx.out_dir, ctx.id });
 +    try writeFileAtomic(ctx.io, path, buf);
 +    ctx.written = true;
++    ctx.written_size = buf.len;
++    ctx.written_sha256 = cat_st.sha256Hex(buf);
 +}
 +
-+fn writeLogits(io: std.Io, out_dir: []const u8, id: []const u8, logits: []const f32) !void {
++fn writeLogitsSafetensors(
++    gpa: std.mem.Allocator,
++    io: std.Io,
++    out_dir: []const u8,
++    id: []const u8,
++    cut_layer: u32,
++    position: i32,
++    logits: []const f32,
++) !struct { size: usize, sha256: [64]u8 } {
++    const encoded = try encodeLogitsSafetensors(gpa, id, cut_layer, position, logits);
++    defer gpa.free(encoded);
 +    var pbuf: [512]u8 = undefined;
-+    const path = try std.fmt.bufPrint(&pbuf, "{s}/{s}.logits.f32", .{ out_dir, id });
-+    try writeFileAtomic(io, path, std.mem.sliceAsBytes(logits));
++    const path = try std.fmt.bufPrint(&pbuf, "{s}/{s}.logits.safetensors", .{ out_dir, id });
++    try writeFileAtomic(io, path, encoded);
++    return .{ .size = encoded.len, .sha256 = cat_st.sha256Hex(encoded) };
 +}
 +
 +pub fn main(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8) !u8 {
@@ -621,13 +614,13 @@ index 00000000..dbea6175
 +    var out = std.Io.File.stdout().writer(io, &out_buf);
 +    const w = &out.interface;
 +    const lora_pairs: u64 = if (m.f.opts.lora) |sp| sp.pair_count else 0;
-+    try w.print("{{\"rank\": {d}, \"loaded_s\": {d:.1}, \"cut_layer\": {d}, \"kv_src\": {d}, \"idx_src\": {d}, \"format\": \"{s}\", \"seqs\": {d}, \"lora_overlay_pairs\": {d}, \"paged_kv\": {}}}\n", .{
++    try w.print("{{\"rank\": {d}, \"loaded_s\": {d:.1}, \"cut_layer\": {d}, \"kv_src\": {d}, \"idx_src\": {d}, \"format\": \"catpt-safetensors-v3\", \"schema_id\": \"{s}\", \"seqs\": {d}, \"lora_overlay_pairs\": {d}, \"paged_kv\": {}}}\n", .{
 +        rank,
 +        elapsedSec(io, t0),
 +        cut_layer,
 +        plan.kv_src,
 +        plan.idx_src,
-+        if (plan.is_catbin03) "CATBIN03" else "CATBIN02",
++        if (plan.is_ratio2) "catpt.deepseek_v41.ratio2_reuse_v1" else "catpt.deepseek_v41.packed_kv_v1",
 +        specs.items.len,
 +        lora_pairs,
 +        m.f.kv != null,
@@ -639,7 +632,7 @@ index 00000000..dbea6175
 +    for (all_layers, 0..) |*l, i| l.* = @intCast(i);
 +    const trunk_layers = all_layers[0..plan.trunk_end];
 +
-+    // Reusable staging buffers for CATBIN02/CATBIN03 & last-token FP32 logits gather
++    // Reusable staging buffers for boundary safetensors & last-token FP32 logits gather
 +    var scratch: std.ArrayList(u8) = .empty;
 +    defer scratch.deinit(gpa);
 +    const page_stage = try gpa.alloc(u8, @as(usize, @intCast(block.Pool.page)) * @as(usize, @intCast(block.Pool.row_bytes)));
@@ -669,7 +662,7 @@ index 00000000..dbea6175
 +        .kv_src = plan.kv_src,
 +        .idx_src = plan.idx_src,
 +        .ratio = plan.ratio,
-+        .is_catbin03 = plan.is_catbin03,
++        .is_ratio2 = plan.is_ratio2,
 +        .cut_layer = cut_layer,
 +        .scratch = &scratch,
 +        .page_stage = page_stage,
@@ -680,6 +673,8 @@ index 00000000..dbea6175
 +    const run_t0 = std.Io.Clock.awake.now(io).toNanoseconds();
 +    var dumped_boundary: usize = 0;
 +    var dumped_logits: usize = 0;
++    var prod_recs: std.ArrayList(cat_st.ProducerSampleRec) = .empty;
++    defer prod_recs.deinit(gpa);
 +    const st = pf.state(&m.f);
 +
 +    for (specs.items, 0..) |spec, si| {
@@ -731,8 +726,14 @@ index 00000000..dbea6175
 +
 +        try longpf.window(&st.long, gpa, &m.runner, m.f.kv, 0, cs);
 +
++        var rec: cat_st.ProducerSampleRec = .{ .id = spec.id };
 +        if (spec.dump_boundary) {
-+            if (rank == 0 and !dump_ctx.written) return error.BoundaryCallbackMissed;
++            if (rank == 0) {
++                if (!dump_ctx.written) return error.BoundaryCallbackMissed;
++                rec.has_boundary = true;
++                rec.boundary_size = dump_ctx.written_size;
++                rec.boundary_sha256 = dump_ctx.written_sha256;
++            }
 +            dumped_boundary += 1;
 +        }
 +
@@ -740,10 +741,14 @@ index 00000000..dbea6175
 +            errdefer m.stream.synchronize() catch {};
 +            const lg_ptr = m.runner.addressOf("w.logits") orelse return error.MissingLogitsBuffer;
 +            const last_src = lg_ptr + 4 * @as(u64, n - 1) * @as(u64, own_vocab.len);
++            const last_pos: i32 = @intCast(n - 1);
 +            if (world == 1) {
 +                try m.driver.check(m.driver.api.cuMemcpyDtoHAsync_v2(full_logits.ptr, last_src, 4 * @as(usize, c.vocab), m.stream.handle), "cuMemcpyDtoHAsync(logits)");
 +                try m.stream.synchronize();
-+                try writeLogits(io, out_dir.?, spec.id, full_logits);
++                const linfo = try writeLogitsSafetensors(gpa, io, out_dir.?, spec.id, cut_layer, last_pos, full_logits);
++                rec.has_logits = true;
++                rec.logits_size = linfo.size;
++                rec.logits_sha256 = linfo.sha256;
 +            } else {
 +                const src_ptr = if (own_vocab.len < stride_vocab) blk: {
 +                    const sb = logits_send.?.ptr;
@@ -758,7 +763,10 @@ index 00000000..dbea6175
 +                        const part = try partition.share(c.vocab, @intCast(rk), world);
 +                        @memcpy(full_logits[part.lo..][0..part.len], padded_logits[rk * stride_vocab ..][0..part.len]);
 +                    }
-+                    try writeLogits(io, out_dir.?, spec.id, full_logits);
++                    const linfo = try writeLogitsSafetensors(gpa, io, out_dir.?, spec.id, cut_layer, last_pos, full_logits);
++                    rec.has_logits = true;
++                    rec.logits_size = linfo.size;
++                    rec.logits_sha256 = linfo.sha256;
 +                } else {
 +                    try m.stream.synchronize();
 +                }
@@ -767,6 +775,9 @@ index 00000000..dbea6175
 +        } else {
 +            try m.stream.synchronize();
 +        }
++        if (rank == 0) {
++            try prod_recs.append(gpa, rec);
++        }
 +
 +        if (rank == 0 and (spec.dump_logits or (si + 1) % 50 == 0 or si + 1 == specs.items.len)) {
 +            try w.print("{{\"rank\": 0, \"done\": {d}, \"of\": {d}, \"id\": \"{s}\", \"len\": {d}, \"boundary\": {}, \"logits\": {}, \"elapsed_s\": {d:.1}}}\n", .{
@@ -774,6 +785,15 @@ index 00000000..dbea6175
 +            });
 +            try w.flush();
 +        }
++    }
++
++    if (rank == 0) {
++        const msha_hex = std.fmt.bytesToHex(manifest_sha, .lower);
++        const prod_json = try cat_st.encodeProducerJson(gpa, cut_layer, msha_hex[0..64], prod_recs.items);
++        defer gpa.free(prod_json);
++        var pbuf: [512]u8 = undefined;
++        const prod_path = try std.fmt.bufPrint(&pbuf, "{s}/producer.json", .{out_dir.?});
++        try writeFileAtomic(io, prod_path, prod_json);
 +    }
 +
 +    try w.print("{{\"rank\": {d}, \"finished\": true, \"seqs\": {d}, \"boundaries\": {d}, \"logits\": {d}, \"total_s\": {d:.1}}}\n", .{
@@ -792,15 +812,51 @@ index 00000000..dbea6175
 +    try std.testing.expect(!isValidSampleId("../escape"));
 +    try std.testing.expect(!isValidSampleId("a..b"));
 +    try std.testing.expect(!isValidSampleId("dir/s00000"));
++    try std.testing.expect(!isValidSampleId("sample.logits"));
 +}
 +
-+test "catbin02TotalBytes matches exact CATBIN02 binary layout" {
-+    const rw = try catbin02RowWidths(512, 128);
++test "safetensors boundary and logits headers are 8-byte aligned, valid JSON, and handle T=1 empty tensors" {
++    const rw = try packedRowWidths(512, 128);
 +    try std.testing.expectEqual(@as(usize, 576), rw[0]);
 +    try std.testing.expectEqual(@as(usize, 8), rw[1]);
 +    try std.testing.expectEqual(@as(usize, 132), rw[2]);
-+    // 32B header + T * (4 ids + 4*5120*2 h + 4*4 pre + 576 v + 8 s + 132 ik) = 32 + T * 41696
-+    try std.testing.expectEqual(@as(usize, 32 + 17 * 41696), try catbin02TotalBytes(17, 4, 5120, 512, 128));
++
++    // 1. Ratio-1 (cut_layer=24, T=17)
++    const l24 = try planBoundarySafetensors("p001", 24, 20, 24, false, 17, 4, 5120, 512, 128, 512);
++    try std.testing.expectEqual(@as(usize, 0), l24.data_start % 8);
++    try std.testing.expectEqual(@as(usize, l24.data_start + 17 * 41696), l24.total_bytes);
++    const parsed24 = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, l24.header_bytes[0..l24.header_len], .{});
++    defer parsed24.deinit();
++    try std.testing.expect(parsed24.value.object.contains("__metadata__"));
++    try std.testing.expect(parsed24.value.object.contains("comp_v_20"));
++    try std.testing.expect(parsed24.value.object.contains("idx_k_20"));
++
++    // 2. Ratio-2 T=1 (n_comp=0 empty tensors [0, 576] and [0, 8])
++    const l15_t1 = try planBoundarySafetensors("s_t1", 15, 14, 14, true, 1, 4, 5120, 512, 128, 512);
++    try std.testing.expectEqual(@as(usize, 0), l15_t1.data_start % 8);
++    try std.testing.expectEqual(@as(usize, 0), l15_t1.sizes[4]); // comp_v_prev empty
++    try std.testing.expectEqual(@as(usize, 0), l15_t1.sizes[5]); // comp_s_prev empty
++    try std.testing.expectEqual(@as(usize, l15_t1.data_start + 1 * (4 + 16 + 2048 + 40960)), l15_t1.total_bytes);
++    const parsed15 = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, l15_t1.header_bytes[0..l15_t1.header_len], .{});
++    defer parsed15.deinit();
++    try std.testing.expect(parsed15.value.object.contains("cidx_prev"));
++    try std.testing.expect(parsed15.value.object.contains("comp_v_prev"));
++
++    // 3. Ratio-2 T=17 (n_comp=8)
++    const l15_t17 = try planBoundarySafetensors("s_t17", 15, 14, 14, true, 17, 4, 5120, 512, 128, 512);
++    try std.testing.expectEqual(@as(usize, l15_t17.data_start + 17 * (4 + 16 + 2048 + 40960) + 8 * 584), l15_t17.total_bytes);
++
++    // 4. Separate reference logits safetensors
++    const lg = [_]f32{ 1.25, -2.5, 0.5, 3.0 };
++    const lg_bytes = try encodeLogitsSafetensors(std.testing.allocator, "p001", 15, 16, &lg);
++    defer std.testing.allocator.free(lg_bytes);
++    const hdr_len = std.mem.readInt(u64, lg_bytes[0..8], .little);
++    try std.testing.expectEqual(@as(usize, 0), (8 + hdr_len) % 8);
++    const parsed_lg = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, lg_bytes[8..][0..hdr_len], .{});
++    defer parsed_lg.deinit();
++    try std.testing.expect(parsed_lg.value.object.contains("logits"));
++    try std.testing.expect(parsed_lg.value.object.contains("positions"));
++    try std.testing.expectEqual(@as(usize, 8 + hdr_len + 16 + 4), lg_bytes.len);
 +}
 +
 +test "cat_cut_layer emits w.cat.h postOnly and glue.cat_boundary at exact layer boundary" {
@@ -860,8 +916,6 @@ index 00000000..dbea6175
 +    l20_lora.set(20, .wo_b);
 +    const paged_pool: block.Pool = .{ .pts = 64, .comp_pages = 16, .ik_pages = 16, .split = false };
 +
-+    // 1. Trunk-only across short & long sizes (n=1,16,17,32) with paged pool + L20 LoRA:
-+    //    runs L20 compressor only, emits cat_boundary once with intact L19 pre bank, skips L20 wq_b/LoRA/MoE.
 +    for ([_]i64{ 1, 16, 17, 32 }) |n_rows| {
 +        const cs = try block_prefill.emitPrefill(
 +            a,
@@ -903,8 +957,6 @@ index 00000000..dbea6175
 +        try std.testing.expect(!saw_l20_lora);
 +    }
 +
-+    // 2. Full run continuing past L20 (both short n=8 and long n=32) with paged pool + L20 LoRA:
-+    //    emits L20 LoRA + cat_boundary once AFTER L20 attention and BEFORE L20 hc_ffn.
 +    for ([_]i64{ 8, 32 }) |n_rows| {
 +        const cs_full = try block_prefill.emitPrefill(
 +            a,
@@ -941,29 +993,26 @@ index 00000000..dbea6175
 +    }
 +}
 +
-+test "planCutLayer, catbin03TotalBytes, and sanitizeSelectionRows cover CATBIN03 cut_layer=15..19" {
++test "planCutLayer and sanitizeSelectionRows cover ratio-2 cut_layer=15..19 and ratio-1 cut_layer=20..36" {
 +    const c: config.Config = .{};
-+    // Valid CATBIN03 post-Engram reuse cut layers (15..19)
 +    for ([_]u32{ 15, 16, 17, 18, 19 }) |cl| {
 +        const p = try planCutLayer(&c, cl);
-+        try std.testing.expect(p.is_catbin03);
++        try std.testing.expect(p.is_ratio2);
 +        try std.testing.expectEqual(@as(u32, 14), p.kv_src);
 +        try std.testing.expectEqual(@as(u32, 14), p.idx_src);
 +        try std.testing.expectEqual(@as(u32, 2), p.ratio);
 +        try std.testing.expectEqual(cl, p.trunk_end);
 +    }
-+    // Valid CATBIN02 cut layers (20, 24, 28, 32, 36)
 +    const p20 = try planCutLayer(&c, 20);
-+    try std.testing.expect(!p20.is_catbin03);
++    try std.testing.expect(!p20.is_ratio2);
 +    try std.testing.expectEqual(@as(u32, 20), p20.kv_src);
 +    try std.testing.expectEqual(@as(u32, 21), p20.trunk_end);
 +    for ([_]u32{ 24, 28, 32, 36 }) |cl| {
 +        const p = try planCutLayer(&c, cl);
-+        try std.testing.expect(!p.is_catbin03);
++        try std.testing.expect(!p.is_ratio2);
 +        try std.testing.expectEqual(@as(u32, 20), p.kv_src);
 +        try std.testing.expectEqual(cl, p.trunk_end);
 +    }
-+    // Rejects Engram layers (<= 14), out-of-range, and non-index-sources >= 20
 +    for ([_]u32{ 0, 1, 8, 14, 40 }) |bad| {
 +        try std.testing.expectError(error.BadCutLayer, planCutLayer(&c, bad));
 +    }
@@ -971,16 +1020,10 @@ index 00000000..dbea6175
 +        try std.testing.expectError(error.CutLayerNotIndexSource, planCutLayer(&c, bad));
 +    }
 +
-+    // Exact CATBIN03 byte sizes for T=1 (n_comp=0) and T=17 (n_comp=8)
-+    // Header 32 + T*(4 ids + 40960 h + 16 pre + 512*4 cidx) + (T/2)*(576+8)
-+    try std.testing.expectEqual(@as(usize, 32 + 1 * (4 + 40960 + 16 + 2048) + 0), try catbin03TotalBytes(1, 4, 5120, 512, 512));
-+    try std.testing.expectEqual(@as(usize, 32 + 17 * (4 + 40960 + 16 + 2048) + 8 * 584), try catbin03TotalBytes(17, 4, 5120, 512, 512));
-+
-+    // sanitizeSelectionRows masks trailing/invisible slots to -1 (including T=1 garbage 0 at row 0)
 +    var sel_raw: [3 * 4]i32 = .{
-+        0, 99, 7, 8, // r=0: max_vis=0, cnt=0 -> all -1
-+        0, 1, 2, 3, // r=1: max_vis=1, cnt=1 -> [0, -1, -1, -1]
-+        0, 1, 9, 9, // r=2: max_vis=1, cnt=1 -> [0, -1, -1, -1] (Wait: r=3 max_vis=2 tested below)
++        0, 99, 7, 8,
++        0, 1,  2, 3,
++        0, 1,  9, 9,
 +    };
 +    const cnt_ok = [_]i32{ 0, 1, 1 };
 +    try sanitizeSelectionRows(std.mem.sliceAsBytes(&sel_raw), &cnt_ok, 3, 4, 2);
@@ -988,7 +1031,6 @@ index 00000000..dbea6175
 +    try std.testing.expectEqualSlices(i32, &.{ 0, -1, -1, -1 }, sel_raw[4..8]);
 +    try std.testing.expectEqualSlices(i32, &.{ 0, -1, -1, -1 }, sel_raw[8..12]);
 +
-+    // Rejects count > max_vis and out-of-range visible index
 +    var sel_bad = [_]i32{ 0, 1, -1, -1 };
 +    try std.testing.expectError(error.BadSelectionCount, sanitizeSelectionRows(std.mem.sliceAsBytes(&sel_bad), &.{1}, 1, 4, 2));
 +    var sel_oob = [_]i32{ -1, -1, -1, -1, 1, -1, -1, -1 };
@@ -1022,8 +1064,6 @@ index 00000000..dbea6175
 +    }
 +    const paged_pool: block.Pool = .{ .pts = 64, .comp_pages = 16, .ik_pages = 16, .split = false };
 +
-+    // 1. Trunk-only (layers 0..14) across short & long sizes (n=1,16,17,32):
-+    //    populates w.sel14 & w.cnt14, emits glue.cat_boundary(w.cat.h, pre, 15) once, skips L15 LoRA.
 +    for ([_]i64{ 1, 16, 17, 32 }) |n_rows| {
 +        const cs = try block_prefill.emitPrefill(
 +            a,
@@ -1063,8 +1103,6 @@ index 00000000..dbea6175
 +        try std.testing.expect(!saw_l15_lora);
 +    }
 +
-+    // 2. Full run continuing through L15..21 (short n=8 and long n=32) with L15+L20 LoRA:
-+    //    emits cat_boundary once BEFORE L15 attention, and applies all 8 LoRA adapters (L15 + L20).
 +    for ([_]i64{ 8, 32 }) |n_rows| {
 +        const cs_full = try block_prefill.emitPrefill(
 +            a,
@@ -1097,6 +1135,344 @@ index 00000000..dbea6175
 +        try std.testing.expect(b_idx != null and l15_wqa_idx != null);
 +        try std.testing.expect(b_idx.? < l15_wqa_idx.?);
 +    }
++}
+diff --git a/zig/src/families/deepseek_v41/cat_safetensors.zig b/zig/src/families/deepseek_v41/cat_safetensors.zig
+new file mode 100644
+index 00000000..3a2e83d8
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/cat_safetensors.zig
+@@ -0,0 +1,332 @@
++//! Pure std-only canonical `.safetensors` (`catpt-safetensors-v3`) encoder for `tf-dsv41 cat-dump`.
++//!
++//! Produces strictly compliant safetensors files:
++//!   - 8-byte little-endian header length + UTF-8 JSON header padded with ASCII spaces to 8-byte alignment
++//!   - string-valued `__metadata__`
++//!   - contiguous row-major payload-relative end-exclusive offsets (zero holes, zero trailing bytes)
++//!   - checked arithmetic and exact empty-tensor (`[0, D]`) support for `T = 1` ratio-2 boundaries
++const std = @import("std");
++
++pub const MAX_ST_HEADER_BYTES: usize = 1 << 20;
++
++pub fn isValidSampleId(id: []const u8) bool {
++    if (id.len == 0 or id.len > 128) return false;
++    if (std.mem.eql(u8, id, ".") or std.mem.eql(u8, id, "..")) return false;
++    if (std.mem.indexOf(u8, id, "..") != null) return false;
++    if (std.mem.endsWith(u8, id, ".logits")) return false;
++    for (id) |ch| {
++        const ok = (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or
++            (ch >= '0' and ch <= '9') or ch == '_' or ch == '-' or ch == '.';
++        if (!ok) return false;
++    }
++    return true;
++}
++
++pub fn checkedMul(a: usize, b: usize) !usize {
++    const res = @mulWithOverflow(a, b);
++    if (res[1] != 0) return error.Overflow;
++    return res[0];
++}
++
++pub fn checkedAdd(a: usize, b: usize) !usize {
++    const res = @addWithOverflow(a, b);
++    if (res[1] != 0) return error.Overflow;
++    return res[0];
++}
++
++pub fn packedRowWidths(head_dim: usize, index_dim: usize) ![3]usize {
++    if (head_dim <= 64 or (head_dim - 64) % 64 != 0) return error.UnsupportedHeadDim;
++    const nope = head_dim - 64;
++    const n_tiles = nope / 64;
++    const v_bytes = nope + 64 * 2;
++    const s_bytes = ((n_tiles + 7) / 8) * 8;
++    const ik_bytes = index_dim + 4;
++    return .{ v_bytes, s_bytes, ik_bytes };
++}
++
++pub const StTensorDesc = struct {
++    name: []const u8,
++    dtype: []const u8,
++    ndim: usize,
++    shape: [3]usize,
++    begin: usize,
++    end: usize,
++};
++
++pub const StLayout = struct {
++    header_len: usize,
++    data_start: usize,
++    total_bytes: usize,
++    header_bytes: [4096]u8,
++    offsets: [6]usize,
++    sizes: [6]usize,
++};
++
++/// Build an 8-byte-aligned, space-padded safetensors header and exact contiguous payload offsets.
++pub fn buildSafetensorsHeader(
++    meta_json: []const u8,
++    descs: []const StTensorDesc,
++) !StLayout {
++    if (descs.len == 0 or descs.len > 6) return error.BadTensorCount;
++    var out: StLayout = undefined;
++    out.offsets = .{ 0, 0, 0, 0, 0, 0 };
++    out.sizes = .{ 0, 0, 0, 0, 0, 0 };
++
++    var pos: usize = 0;
++    const hb = out.header_bytes[0..];
++    const appendSlice = struct {
++        fn call(dst: []u8, p: *usize, s: []const u8) !void {
++            if (p.* + s.len > dst.len) return error.HeaderTooLarge;
++            @memcpy(dst[p.*..][0..s.len], s);
++            p.* += s.len;
++        }
++    }.call;
++
++    try appendSlice(hb, &pos, "{\"__metadata__\":");
++    try appendSlice(hb, &pos, meta_json);
++
++    var cur_off: usize = 0;
++    var num_buf: [64]u8 = undefined;
++    for (descs, 0..) |d, i| {
++        if (d.begin != cur_off or d.end < d.begin) return error.NonContiguousOffsets;
++        out.offsets[i] = d.begin;
++        out.sizes[i] = d.end - d.begin;
++        cur_off = d.end;
++
++        try appendSlice(hb, &pos, ",\"");
++        try appendSlice(hb, &pos, d.name);
++        try appendSlice(hb, &pos, "\":{\"dtype\":\"");
++        try appendSlice(hb, &pos, d.dtype);
++        try appendSlice(hb, &pos, "\",\"shape\":[");
++        for (0..d.ndim) |ax| {
++            if (ax > 0) try appendSlice(hb, &pos, ",");
++            const s = try std.fmt.bufPrint(&num_buf, "{d}", .{d.shape[ax]});
++            try appendSlice(hb, &pos, s);
++        }
++        try appendSlice(hb, &pos, "],\"data_offsets\":[");
++        const ob = try std.fmt.bufPrint(&num_buf, "{d},{d}", .{ d.begin, d.end });
++        try appendSlice(hb, &pos, ob);
++        try appendSlice(hb, &pos, "]}");
++    }
++    try appendSlice(hb, &pos, "}");
++
++    const pad = (8 - (pos % 8)) % 8;
++    if (pos + pad > hb.len or pos + pad > MAX_ST_HEADER_BYTES) return error.HeaderTooLarge;
++    @memset(hb[pos..][0..pad], ' ');
++    pos += pad;
++
++    out.header_len = pos;
++    out.data_start = try checkedAdd(8, pos);
++    out.total_bytes = try checkedAdd(out.data_start, cur_off);
++    return out;
++}
++
++pub fn planBoundarySafetensors(
++    id: []const u8,
++    cut_layer: u32,
++    kv_src: u32,
++    idx_src: u32,
++    is_ratio2: bool,
++    seq_len: usize,
++    hc: usize,
++    hidden: usize,
++    head_dim: usize,
++    index_dim: usize,
++    index_topk: usize,
++) !StLayout {
++    if (!isValidSampleId(id)) return error.BadSampleId;
++    if (seq_len == 0) return error.BadSeqLength;
++    const rw = try packedRowWidths(head_dim, index_dim);
++    const v_b = rw[0];
++    const s_b = rw[1];
++    const ik_b = rw[2];
++
++    const ids_bytes = try checkedMul(seq_len, 4);
++    const pre_bytes = try checkedMul(try checkedMul(seq_len, hc), 4);
++    const h_bytes = try checkedMul(try checkedMul(try checkedMul(seq_len, hc), hidden), 2);
++
++    var meta_buf: [512]u8 = undefined;
++    const schema_id = if (is_ratio2) "catpt.deepseek_v41.ratio2_reuse_v1" else "catpt.deepseek_v41.packed_kv_v1";
++    const meta_json = try std.fmt.bufPrint(
++        &meta_buf,
++        "{{\"catpt_format\":\"catpt-safetensors-v3\",\"sample_id\":\"{s}\",\"schema_id\":\"{s}\",\"schema_version\":\"1\",\"cut_layer\":\"{d}\",\"kv_format\":\"fp8_bf16\",\"kv_src\":\"{d}\",\"idx_src\":\"{d}\",\"seq_len\":\"{d}\"}}",
++        .{ id, schema_id, cut_layer, kv_src, idx_src, seq_len },
++    );
++
++    if (is_ratio2) {
++        if (index_topk == 0) return error.BadKvGeometry;
++        const n_comp = seq_len / 2;
++        const cidx_bytes = try checkedMul(try checkedMul(seq_len, index_topk), 4);
++        const cv_bytes = try checkedMul(n_comp, v_b);
++        const cs_bytes = try checkedMul(n_comp, s_b);
++
++        const o0: usize = 0;
++        const o1 = try checkedAdd(o0, ids_bytes);
++        const o2 = try checkedAdd(o1, pre_bytes);
++        const o3 = try checkedAdd(o2, cidx_bytes);
++        const o4 = try checkedAdd(o3, h_bytes);
++        const o5 = try checkedAdd(o4, cv_bytes);
++        const o6 = try checkedAdd(o5, cs_bytes);
++
++        const descs = [_]StTensorDesc{
++            .{ .name = "input_ids", .dtype = "I32", .ndim = 1, .shape = .{ seq_len, 0, 0 }, .begin = o0, .end = o1 },
++            .{ .name = "pre", .dtype = "F32", .ndim = 2, .shape = .{ seq_len, hc, 0 }, .begin = o1, .end = o2 },
++            .{ .name = "cidx_prev", .dtype = "I32", .ndim = 2, .shape = .{ seq_len, index_topk, 0 }, .begin = o2, .end = o3 },
++            .{ .name = "h", .dtype = "BF16", .ndim = 3, .shape = .{ seq_len, hc, hidden }, .begin = o3, .end = o4 },
++            .{ .name = "comp_v_prev", .dtype = "U8", .ndim = 2, .shape = .{ n_comp, v_b, 0 }, .begin = o4, .end = o5 },
++            .{ .name = "comp_s_prev", .dtype = "U8", .ndim = 2, .shape = .{ n_comp, s_b, 0 }, .begin = o5, .end = o6 },
++        };
++        return buildSafetensorsHeader(meta_json, &descs);
++    } else {
++        const cv_bytes = try checkedMul(seq_len, v_b);
++        const cs_bytes = try checkedMul(seq_len, s_b);
++        const ik_bytes = try checkedMul(seq_len, ik_b);
++
++        const o0: usize = 0;
++        const o1 = try checkedAdd(o0, ids_bytes);
++        const o2 = try checkedAdd(o1, pre_bytes);
++        const o3 = try checkedAdd(o2, h_bytes);
++        const o4 = try checkedAdd(o3, cv_bytes);
++        const o5 = try checkedAdd(o4, cs_bytes);
++        const o6 = try checkedAdd(o5, ik_bytes);
++
++        const descs = [_]StTensorDesc{
++            .{ .name = "input_ids", .dtype = "I32", .ndim = 1, .shape = .{ seq_len, 0, 0 }, .begin = o0, .end = o1 },
++            .{ .name = "pre", .dtype = "F32", .ndim = 2, .shape = .{ seq_len, hc, 0 }, .begin = o1, .end = o2 },
++            .{ .name = "h", .dtype = "BF16", .ndim = 3, .shape = .{ seq_len, hc, hidden }, .begin = o2, .end = o3 },
++            .{ .name = "comp_v_20", .dtype = "U8", .ndim = 2, .shape = .{ seq_len, v_b, 0 }, .begin = o3, .end = o4 },
++            .{ .name = "comp_s_20", .dtype = "U8", .ndim = 2, .shape = .{ seq_len, s_b, 0 }, .begin = o4, .end = o5 },
++            .{ .name = "idx_k_20", .dtype = "U8", .ndim = 2, .shape = .{ seq_len, ik_b, 0 }, .begin = o5, .end = o6 },
++        };
++        return buildSafetensorsHeader(meta_json, &descs);
++    }
++}
++
++pub fn planLogitsSafetensors(
++    id: []const u8,
++    cut_layer: u32,
++    vocab: usize,
++) !StLayout {
++    if (!isValidSampleId(id)) return error.BadSampleId;
++    const lg_bytes = try checkedMul(vocab, 4);
++    const pos_bytes: usize = 4;
++    const o0: usize = 0;
++    const o1 = try checkedAdd(o0, lg_bytes);
++    const o2 = try checkedAdd(o1, pos_bytes);
++
++    var meta_buf: [320]u8 = undefined;
++    const meta_json = try std.fmt.bufPrint(
++        &meta_buf,
++        "{{\"catpt_format\":\"catpt-safetensors-v3\",\"sample_id\":\"{s}\",\"cut_layer\":\"{d}\",\"role\":\"reference_logits\"}}",
++        .{ id, cut_layer },
++    );
++    const descs = [_]StTensorDesc{
++        .{ .name = "logits", .dtype = "F32", .ndim = 1, .shape = .{ vocab, 0, 0 }, .begin = o0, .end = o1 },
++        .{ .name = "positions", .dtype = "I32", .ndim = 1, .shape = .{ 1, 0, 0 }, .begin = o1, .end = o2 },
++    };
++    return buildSafetensorsHeader(meta_json, &descs);
++}
++
++pub fn encodeLogitsSafetensors(
++    gpa: std.mem.Allocator,
++    id: []const u8,
++    cut_layer: u32,
++    position: i32,
++    logits: []const f32,
++) ![]u8 {
++    const lay = try planLogitsSafetensors(id, cut_layer, logits.len);
++    const buf = try gpa.alloc(u8, lay.total_bytes);
++    errdefer gpa.free(buf);
++    std.mem.writeInt(u64, buf[0..8], @intCast(lay.header_len), .little);
++    @memcpy(buf[8..][0..lay.header_len], lay.header_bytes[0..lay.header_len]);
++    @memcpy(buf[lay.data_start + lay.offsets[0] ..][0..lay.sizes[0]], std.mem.sliceAsBytes(logits));
++    std.mem.writeInt(i32, buf[lay.data_start + lay.offsets[1] ..][0..4], position, .little);
++    return buf;
++}
++
++pub const ProducerSampleRec = struct {
++    id: []const u8,
++    has_boundary: bool = false,
++    boundary_size: usize = 0,
++    boundary_sha256: [64]u8 = @splat(0),
++    has_logits: bool = false,
++    logits_size: usize = 0,
++    logits_sha256: [64]u8 = @splat(0),
++};
++
++pub fn sha256Hex(data: []const u8) [64]u8 {
++    var digest: [32]u8 = undefined;
++    std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
++    return std.fmt.bytesToHex(digest, .lower);
++}
++
++/// Encode dump-time `producer.json` (`catpt-dump-producer-v2`) binding cut_layer, manifest hash, and exact file SHA-256s.
++pub fn encodeProducerJson(
++    gpa: std.mem.Allocator,
++    cut_layer: u32,
++    manifest_sha_hex: ?[]const u8,
++    recs: []const ProducerSampleRec,
++) ![]u8 {
++    var out: std.ArrayList(u8) = .empty;
++    errdefer out.deinit(gpa);
++    var buf: [512]u8 = undefined;
++
++    try out.appendSlice(gpa, "{\n  \"format\": \"catpt-dump-producer-v2\",\n  \"producer\": \"tf-dsv41-cat-dump\",\n");
++    try out.appendSlice(gpa, try std.fmt.bufPrint(&buf, "  \"cut_layer\": {d},\n", .{cut_layer}));
++    try out.appendSlice(gpa, "  \"boundary_spec\": null,\n  \"checkpoint_provenance\": null,\n  \"overlay_provenance\": null,\n  \"lora_overlay_provenance\": null,\n");
++    if (manifest_sha_hex) |msha| {
++        try out.appendSlice(gpa, try std.fmt.bufPrint(&buf, "  \"manifest_sha256\": \"{s}\",\n", .{msha}));
++    } else {
++        try out.appendSlice(gpa, "  \"manifest_sha256\": null,\n");
++    }
++
++    try out.appendSlice(gpa, "  \"sample_files\": {");
++    var first_s = true;
++    for (recs) |r| {
++        if (!r.has_boundary) continue;
++        if (!isValidSampleId(r.id)) return error.BadSampleId;
++        if (!first_s) try out.appendSlice(gpa, ",");
++        first_s = false;
++        try out.appendSlice(gpa, try std.fmt.bufPrint(
++            &buf,
++            "\n    \"{s}\": {{\"file\": \"{s}.safetensors\", \"size\": {d}, \"sha256\": \"{s}\"",
++            .{ r.id, r.id, r.boundary_size, r.boundary_sha256[0..64] },
++        ));
++        if (r.has_logits) {
++            try out.appendSlice(gpa, try std.fmt.bufPrint(
++                &buf,
++                ", \"logits_file\": \"{s}.logits.safetensors\", \"logits_size\": {d}, \"logits_sha256\": \"{s}\"",
++                .{ r.id, r.logits_size, r.logits_sha256[0..64] },
++            ));
++        }
++        try out.appendSlice(gpa, "}");
++    }
++    if (!first_s) try out.appendSlice(gpa, "\n  ");
++    try out.appendSlice(gpa, "}");
++
++    var any_logits = false;
++    for (recs) |r| {
++        if (r.has_logits) {
++            any_logits = true;
++            break;
++        }
++    }
++    if (any_logits) {
++        try out.appendSlice(gpa, ",\n  \"logits_files\": {");
++        var first_l = true;
++        for (recs) |r| {
++            if (!r.has_logits) continue;
++            if (!isValidSampleId(r.id)) return error.BadSampleId;
++            if (!first_l) try out.appendSlice(gpa, ",");
++            first_l = false;
++            try out.appendSlice(gpa, try std.fmt.bufPrint(
++                &buf,
++                "\n    \"{s}\": {{\"file\": \"{s}.logits.safetensors\", \"size\": {d}, \"sha256\": \"{s}\"}}",
++                .{ r.id, r.id, r.logits_size, r.logits_sha256[0..64] },
++            ));
++        }
++        try out.appendSlice(gpa, "\n  }");
++    }
++    try out.appendSlice(gpa, "\n}\n");
++    return out.toOwnedSlice(gpa);
 +}
 diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
 index 5b6aff08..924b7324 100644

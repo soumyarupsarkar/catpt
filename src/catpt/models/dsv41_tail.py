@@ -28,10 +28,17 @@ import torch.nn.functional as F
 from safetensors.torch import load_file, save_file
 from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
+from ..adapter import DEEPSEEK_V41_PROFILE
 from ..exl3 import SafetensorsShardReader, bits_from_trellis_shape, exl3_matmul_from_wq, hadamard_rows, unpack_trellis
+from ..spec import BoundarySample, BoundarySpec, PlanReport, TensorSpec
 
 BF16 = torch.bfloat16
 F32 = torch.float32
+
+DSV41_PACKED_KV_SCHEMA = "catpt.deepseek_v41.packed_kv_v1"
+DSV41_RATIO2_REUSE_SCHEMA = "catpt.deepseek_v41.ratio2_reuse_v1"
+DSV41_DECODED_KV_SCHEMA = "catpt.deepseek_v41.decoded_kv_v1"
+DSV41_RATIO2_DECODED_SCHEMA = "catpt.deepseek_v41.ratio2_decoded_v1"
 
 
 @dataclass(frozen=True)
@@ -69,8 +76,7 @@ class DeepSeekV41Config:
     orig_len: int = 65536
 
     @classmethod
-    def from_model_dir(cls, model_dir: str | Path) -> "DeepSeekV41Config":
-        raw = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
+    def from_dict(cls, raw: dict[str, Any]) -> "DeepSeekV41Config":
         tc = raw.get("text_config", raw)
         rs = tc["rope_scaling"]
         return cls(
@@ -114,6 +120,314 @@ class DeepSeekV41Config:
             beta_slow=float(rs["beta_slow"]),
             orig_len=int(rs["original_max_position_embeddings"]),
         )
+
+    @classmethod
+    def from_model_dir(cls, model_dir: str | Path) -> "DeepSeekV41Config":
+        raw = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
+        return cls.from_dict(raw)
+
+
+def dsv41_packed_row_widths(head_dim: int, rope_dim: int, index_dim: int) -> tuple[int, int, int]:
+    """Return ``(comp_v_bytes, comp_s_bytes, idx_k_bytes)`` matching TensorFold's fp8_bf16 layout."""
+    if head_dim <= rope_dim or (head_dim - rope_dim) % 64 != 0:
+        raise ValueError(f"Unsupported DeepSeek-V4.1 head_dim={head_dim}, rope_dim={rope_dim}")
+    nope = head_dim - rope_dim
+    n_tiles = nope // 64
+    v_bytes = nope + rope_dim * 2
+    s_bytes = ((n_tiles + 7) // 8) * 8
+    ik_bytes = index_dim + 4
+    return v_bytes, s_bytes, ik_bytes
+
+
+def dsv41_valid_cut_layers(cfg: DeepSeekV41Config) -> list[int]:
+    """Return all prefix-invariant valid cut layers for a DeepSeek-V4.1 checkpoint."""
+    max_kv = max(cfg.kv_sources)
+    max_engram = max(cfg.engram_layers) if cfg.engram_layers else -1
+    valid: list[int] = []
+    # Post-Engram ratio-2 reuse zone (e.g. 15..19 feeding live Layer 20 compressor)
+    if (
+        cfg.compress_ratios is not None
+        and len(cfg.compress_ratios) >= cfg.layers
+        and max_kv in cfg.index_sources
+        and all(cfg.compress_ratios[li] == 1 for li in range(max_kv, cfg.layers))
+    ):
+        for cut in range(max(1, max_engram + 1), max_kv):
+            prev_kvs = [ks for ks in cfg.kv_sources if ks < cut]
+            prev_ixs = [ixs for ixs in cfg.index_sources if ixs < cut]
+            if (
+                prev_kvs
+                and prev_ixs
+                and cfg.compress_ratios[max(prev_kvs)] == 2
+                and all(
+                    cfg.compress_ratios[li] == 2
+                    and li not in cfg.kv_sources
+                    and li not in cfg.index_sources
+                    for li in range(cut, max_kv)
+                )
+            ):
+                valid.append(cut)
+    # Post-max_kv index_source layers (e.g. 20, 24, 28, 32, 36)
+    for cut in sorted(cfg.index_sources):
+        if cut >= max_kv and cut > max_engram and 0 < cut < cfg.layers:
+            if cfg.compress_ratios is None or all(
+                cfg.compress_ratios[li] == 1 for li in range(cut, cfg.layers)
+            ):
+                valid.append(cut)
+    return sorted(set(valid))
+
+
+def build_dsv41_boundary_spec(
+    cfg: DeepSeekV41Config,
+    cut_layer: int,
+    *,
+    kv_format: str = "fp8_bf16",
+    decoded: bool = False,
+) -> BoundarySpec:
+    """Build the versioned ``BoundarySpec`` for a DeepSeek-V4.1 cut layer."""
+    if kv_format not in ("fp8_bf16", "fp4"):
+        raise ValueError(f"Unsupported kv_format={kv_format!r}; expected 'fp8_bf16' or 'fp4'")
+    valid = dsv41_valid_cut_layers(cfg)
+    if int(cut_layer) not in valid:
+        raise ValueError(
+            f"cut_layer={cut_layer} is not a valid DeepSeek-V4.1 cut layer (valid: {valid})"
+        )
+    max_kv = max(cfg.kv_sources)
+    v_b, s_b, ik_b = dsv41_packed_row_widths(cfg.head_dim, cfg.rope_dim, cfg.index_head_dim)
+    is_ratio2 = int(cut_layer) < max_kv
+
+    if is_ratio2:
+        prev_kv = max(ks for ks in cfg.kv_sources if ks < cut_layer)
+        prev_idx = max(ixs for ixs in cfg.index_sources if ixs < cut_layer)
+        num_prof = {
+            "dtype": "BF16",
+            "kv_format": kv_format,
+            "compress_ratio": 2,
+            "kv_source_layer": int(prev_kv),
+            "index_source_layer": int(prev_idx),
+            "live_kv_source_layer": int(max_kv),
+            "rope_dim": int(cfg.rope_dim),
+            "fp8_nope_block": 64,
+            "cidx_sentinel": -1,
+            "representation": "decoded_bf16" if decoded else "packed_fp8_bf16",
+        }
+        if decoded:
+            tensors = {
+                "input_ids": TensorSpec("I32", 1, ("T",)),
+                "h": TensorSpec("BF16", 3, ("T", cfg.hc, cfg.hidden)),
+                "pre": TensorSpec("F32", 2, ("T", cfg.hc)),
+                "comp_kv_prev": TensorSpec("BF16", 2, ("T//2", cfg.head_dim)),
+                "cidx_prev": TensorSpec("I32", 2, ("T", cfg.index_topk), encoding="causal_ratio2_topk"),
+            }
+            schema_id = DSV41_RATIO2_DECODED_SCHEMA
+        else:
+            tensors = {
+                "input_ids": TensorSpec("I32", 1, ("T",)),
+                "h": TensorSpec("BF16", 3, ("T", cfg.hc, cfg.hidden)),
+                "pre": TensorSpec("F32", 2, ("T", cfg.hc)),
+                "comp_v_prev": TensorSpec("U8", 2, ("T//2", v_b), encoding="dsv41_fp8_bf16_v"),
+                "comp_s_prev": TensorSpec("U8", 2, ("T//2", s_b), encoding="dsv41_ue8m0_s"),
+                "cidx_prev": TensorSpec("I32", 2, ("T", cfg.index_topk), encoding="causal_ratio2_topk"),
+            }
+            schema_id = DSV41_RATIO2_REUSE_SCHEMA
+    else:
+        num_prof = {
+            "dtype": "BF16",
+            "kv_format": kv_format,
+            "compress_ratio": 1,
+            "kv_source_layer": int(max_kv),
+            "index_source_layer": int(cut_layer),
+            "rope_dim": int(cfg.rope_dim),
+            "fp8_nope_block": 64,
+            "representation": "decoded_bf16" if decoded else "packed_fp8_bf16",
+        }
+        if decoded:
+            tensors = {
+                "input_ids": TensorSpec("I32", 1, ("T",)),
+                "h": TensorSpec("BF16", 3, ("T", cfg.hc, cfg.hidden)),
+                "pre": TensorSpec("F32", 2, ("T", cfg.hc)),
+                "comp_kv_20": TensorSpec("BF16", 2, ("T", cfg.head_dim)),
+                "idx_k_20": TensorSpec("BF16", 2, ("T", cfg.index_head_dim)),
+            }
+            schema_id = DSV41_DECODED_KV_SCHEMA
+        else:
+            tensors = {
+                "input_ids": TensorSpec("I32", 1, ("T",)),
+                "h": TensorSpec("BF16", 3, ("T", cfg.hc, cfg.hidden)),
+                "pre": TensorSpec("F32", 2, ("T", cfg.hc)),
+                "comp_v_20": TensorSpec("U8", 2, ("T", v_b), encoding="dsv41_fp8_bf16_v"),
+                "comp_s_20": TensorSpec("U8", 2, ("T", s_b), encoding="dsv41_ue8m0_s"),
+                "idx_k_20": TensorSpec("U8", 2, ("T", ik_b), encoding="dsv41_fp8_idx_k"),
+            }
+            schema_id = DSV41_PACKED_KV_SCHEMA
+
+    return BoundarySpec(
+        schema_id=schema_id,
+        schema_version=1,
+        model_family="deepseek_v41",
+        cut_layer=int(cut_layer),
+        execution_site=f"layer:{int(cut_layer)}:input",
+        numerical_profile=num_prof,
+        tensors=tensors,
+        prefix_invariant=True,
+    )
+
+
+@torch.no_grad()
+def decode_dsv41_fp8_bf16_kv(
+    comp_v: torch.Tensor,
+    comp_s: torch.Tensor,
+    *,
+    head_dim: int = 512,
+    rope_dim: int = 64,
+) -> torch.Tensor:
+    """Decode TensorFold packed fp8_bf16 KV rows ``(comp_v [N, v_b], comp_s [N, s_b])`` -> ``bf16 [N, head_dim]``."""
+    n = int(comp_v.shape[0])
+    nope = head_dim - rope_dim
+    n_tiles = nope // 64
+    if n == 0:
+        return torch.empty((0, head_dim), dtype=BF16, device=comp_v.device)
+    nope_fp8 = comp_v[:, :nope].contiguous().view(torch.float8_e4m3fn).to(F32).view(n, n_tiles, 64)
+    exp = comp_s[:, :n_tiles].to(torch.int32) - 127
+    scales = torch.ldexp(torch.ones((n, n_tiles), dtype=F32, device=comp_v.device), exp)
+    nope_bf16 = (nope_fp8 * scales.unsqueeze(-1)).reshape(n, nope).to(BF16)
+    rope_bf16 = comp_v[:, nope : nope + rope_dim * 2].contiguous().view(torch.bfloat16).view(n, rope_dim)
+    return torch.cat((nope_bf16, rope_bf16), dim=-1)
+
+
+@torch.no_grad()
+def decode_dsv41_fp8_idx_k(idx_k_packed: torch.Tensor, *, index_dim: int = 128) -> torch.Tensor:
+    """Decode TensorFold packed FP8 index keys ``u8 [T, index_dim + 4]`` -> ``bf16 [T, index_dim]``."""
+    t = int(idx_k_packed.shape[0])
+    if t == 0:
+        return torch.empty((0, index_dim), dtype=BF16, device=idx_k_packed.device)
+    vals = idx_k_packed[:, :index_dim].contiguous().view(torch.float8_e4m3fn).to(F32)
+    scale = idx_k_packed[:, index_dim : index_dim + 4].contiguous().view(torch.float32).view(t, 1)
+    return (vals * scale).to(BF16)
+
+
+def validate_dsv41_boundary_tensors(
+    tensors: dict[str, torch.Tensor],
+    spec: BoundarySpec,
+    source: str = "<memory>",
+) -> None:
+    """DeepSeek-V4.1 semantic validator independent of container format.
+
+    Enforces exact sequence-length coupling across tensors and strict per-row
+    causality on ``cidx_prev`` (every entry in row ``r`` must be ``-1`` or in
+    ``[0, (r + 1) // 2)``; for ``T=1``, ``n_comp=0`` and all entries must be ``-1``).
+    """
+    spec.validate_tensors(tensors, source=source)
+    ids = tensors["input_ids"]
+    t = int(ids.numel())
+    if t <= 0:
+        raise ValueError(f"Empty DeepSeek-V4.1 boundary sequence in {source}")
+    if int(tensors["h"].shape[0]) != t or int(tensors["pre"].shape[0]) != t:
+        raise ValueError(
+            f"Sequence length mismatch in {source}: input_ids={t}, "
+            f"h={tuple(tensors['h'].shape)}, pre={tuple(tensors['pre'].shape)}"
+        )
+
+    if spec.schema_id in (DSV41_RATIO2_REUSE_SCHEMA, DSV41_RATIO2_DECODED_SCHEMA):
+        n_comp = t // 2
+        if spec.schema_id == DSV41_RATIO2_REUSE_SCHEMA:
+            if int(tensors["comp_v_prev"].shape[0]) != n_comp or int(tensors["comp_s_prev"].shape[0]) != n_comp:
+                raise ValueError(
+                    f"Ratio-2 compressed KV row count mismatch in {source}: expected T//2={n_comp}, "
+                    f"got comp_v_prev={tuple(tensors['comp_v_prev'].shape)}, comp_s_prev={tuple(tensors['comp_s_prev'].shape)}"
+                )
+        else:
+            if int(tensors["comp_kv_prev"].shape[0]) != n_comp:
+                raise ValueError(
+                    f"Ratio-2 decoded comp_kv_prev row count mismatch in {source}: expected {n_comp}, "
+                    f"got {tuple(tensors['comp_kv_prev'].shape)}"
+                )
+        cidx = tensors["cidx_prev"]
+        if int(cidx.shape[0]) != t:
+            raise ValueError(f"cidx_prev row count {cidx.shape[0]} != T={t} in {source}")
+        cidx_i64 = cidx.to(torch.int64)
+        min_v = int(cidx_i64.min().item()) if cidx_i64.numel() > 0 else -1
+        max_v = int(cidx_i64.max().item()) if cidx_i64.numel() > 0 else -1
+        if min_v < -1 or (n_comp == 0 and max_v != -1) or (n_comp > 0 and max_v >= n_comp):
+            raise ValueError(
+                f"Out-of-range DeepSeek-V4.1 cidx_prev in {source}: min={min_v}, max={max_v}, n_comp={n_comp}"
+            )
+        # Strict per-row causal check: row r may only reference compressed blocks in [0, (r + 1) // 2)
+        max_vis = ((torch.arange(t, device=cidx_i64.device, dtype=torch.int64) + 1) // 2).unsqueeze(-1)
+        non_causal = (cidx_i64 >= 0) & (cidx_i64 >= max_vis)
+        if bool(non_causal.any().item()):
+            bad_rows = torch.where(non_causal.any(dim=-1))[0][:4].tolist()
+            raise ValueError(
+                f"Non-causal DeepSeek-V4.1 cidx_prev in {source}: row(s) {bad_rows} reference compressed blocks >= (r+1)//2"
+            )
+    elif spec.schema_id == DSV41_PACKED_KV_SCHEMA:
+        for k in ("comp_v_20", "comp_s_20", "idx_k_20"):
+            if int(tensors[k].shape[0]) != t:
+                raise ValueError(f"Tensor {k!r} row count {tensors[k].shape[0]} != T={t} in {source}")
+    elif spec.schema_id == DSV41_DECODED_KV_SCHEMA:
+        for k in ("comp_kv_20", "idx_k_20"):
+            if int(tensors[k].shape[0]) != t:
+                raise ValueError(f"Tensor {k!r} row count {tensors[k].shape[0]} != T={t} in {source}")
+    else:
+        raise ValueError(f"Unknown DeepSeek-V4.1 boundary schema_id {spec.schema_id!r} in {source}")
+
+
+def decode_dsv41_sample(
+    sample: BoundarySample,
+    cfg: DeepSeekV41Config,
+    *,
+    expected_spec: BoundarySpec | None = None,
+    device: torch.device | str | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """Validate and decode a DeepSeek-V4.1 ``BoundarySample`` into ``(h, pre, comp_kv, idx_k, cidx_init)``."""
+    spec = sample.spec or expected_spec
+    if spec is None:
+        raise ValueError(
+            f"BoundarySample {sample.sample_id!r} has no BoundarySpec; "
+            "DeepSeek-V4.1 decoding requires an explicit BoundarySpec"
+        )
+    if expected_spec is not None and spec.spec_sha256() != expected_spec.spec_sha256():
+        # Allow decoded/packed equivalence ONLY if cut_layer and kv_format match? No: enforce exact spec match!
+        raise ValueError(
+            f"DeepSeek-V4.1 sample {sample.sample_id!r} spec mismatch: "
+            f"got {spec.schema_id} ({spec.spec_sha256()[:12]}), "
+            f"expected {expected_spec.schema_id} ({expected_spec.spec_sha256()[:12]})"
+        )
+    all_t = sample.all_boundary_tensors()
+    validate_dsv41_boundary_tensors(all_t, spec, source=f"sample:{sample.sample_id}")
+
+    dev = torch.device(device) if device is not None else sample.input_ids.device
+    h = sample.tensors["h"].to(device=dev, dtype=BF16)
+    pre = sample.tensors["pre"].to(device=dev, dtype=F32)
+
+    if spec.schema_id == DSV41_RATIO2_REUSE_SCHEMA:
+        comp_kv = decode_dsv41_fp8_bf16_kv(
+            sample.tensors["comp_v_prev"].to(device=dev),
+            sample.tensors["comp_s_prev"].to(device=dev),
+            head_dim=cfg.head_dim,
+            rope_dim=cfg.rope_dim,
+        )
+        cidx = sample.tensors["cidx_prev"].to(device=dev, dtype=torch.long)
+        return h, pre, comp_kv, None, cidx
+    if spec.schema_id == DSV41_RATIO2_DECODED_SCHEMA:
+        comp_kv = sample.tensors["comp_kv_prev"].to(device=dev, dtype=BF16)
+        cidx = sample.tensors["cidx_prev"].to(device=dev, dtype=torch.long)
+        return h, pre, comp_kv, None, cidx
+    if spec.schema_id == DSV41_PACKED_KV_SCHEMA:
+        comp_kv = decode_dsv41_fp8_bf16_kv(
+            sample.tensors["comp_v_20"].to(device=dev),
+            sample.tensors["comp_s_20"].to(device=dev),
+            head_dim=cfg.head_dim,
+            rope_dim=cfg.rope_dim,
+        )
+        idx_k = decode_dsv41_fp8_idx_k(
+            sample.tensors["idx_k_20"].to(device=dev), index_dim=cfg.index_head_dim
+        )
+        return h, pre, comp_kv, idx_k, None
+    if spec.schema_id == DSV41_DECODED_KV_SCHEMA:
+        comp_kv = sample.tensors["comp_kv_20"].to(device=dev, dtype=BF16)
+        idx_k = sample.tensors["idx_k_20"].to(device=dev, dtype=BF16)
+        return h, pre, comp_kv, idx_k, None
+    raise ValueError(f"Unsupported DeepSeek-V4.1 schema_id {spec.schema_id!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -1150,6 +1464,10 @@ class DeepSeekV41Tail(nn.Module):
         self.target_projections = tuple(target_projections)
         self.grad_checkpointing = bool(grad_checkpointing)
         self.kv_format = str(kv_format)
+        self.supports_ep: bool = True
+        self.adapter_profile = DEEPSEEK_V41_PROFILE
+        self.spec: BoundarySpec = build_dsv41_boundary_spec(cfg, cut_layer, kv_format=self.kv_format, decoded=False)
+        self._decoded_spec: BoundarySpec = build_dsv41_boundary_spec(cfg, cut_layer, kv_format=self.kv_format, decoded=True)
         if ep_group is not None:
             pg_size = int(dist.get_world_size(ep_group))
             pg_rank = int(dist.get_rank(ep_group))
@@ -1275,6 +1593,12 @@ class DeepSeekV41Tail(nn.Module):
                 target_modules=target_modules,
             )
 
+    def is_adapter_enabled(self) -> bool:
+        return bool(self._adapter_state["enabled"])
+
+    def set_adapter_enabled(self, enabled: bool) -> None:
+        self._adapter_state["enabled"] = bool(enabled)
+
     @contextlib.contextmanager
     def disable_adapter(self) -> Iterator[None]:
         prev = self._adapter_state["enabled"]
@@ -1283,6 +1607,44 @@ class DeepSeekV41Tail(nn.Module):
             yield
         finally:
             self._adapter_state["enabled"] = prev
+
+    def forward_sample(
+        self,
+        sample: BoundarySample,
+        *,
+        logit_indices: torch.Tensor | None = None,
+        all_logits: bool = True,
+    ) -> torch.Tensor:
+        """Protocol-compliant entry point consuming a validated ``BoundarySample``."""
+        dev = self.norm_weight.device
+        if sample.spec is None:
+            raise ValueError(
+                f"DeepSeekV41Tail.forward_sample requires an explicit BoundarySpec on sample {sample.sample_id!r}"
+            )
+        sample_sha = sample.spec.spec_sha256()
+        if sample_sha == self.spec.spec_sha256():
+            canonical_spec = self.spec
+        elif sample_sha == self._decoded_spec.spec_sha256():
+            canonical_spec = self._decoded_spec
+        else:
+            raise ValueError(
+                f"Sample {sample.sample_id!r} BoundarySpec does not match canonical DeepSeek-V4.1 "
+                f"packed or decoded spec for cut_layer={self.cut_layer}, kv_format={self.kv_format!r}: "
+                f"got schema={sample.spec.schema_id!r}, profile={sample.spec.numerical_profile!r}"
+            )
+        h, pre, comp_kv, idx_k, cidx_init = decode_dsv41_sample(
+            sample, self.cfg, expected_spec=canonical_spec, device=dev
+        )
+        idx_dev = logit_indices.to(device=dev, dtype=torch.long) if logit_indices is not None else None
+        return self.forward(
+            h,
+            pre,
+            comp_kv,
+            idx_k,
+            cidx_init=cidx_init,
+            all_logits=all_logits,
+            logit_indices=idx_dev,
+        )
 
     def trainable_parameters(self) -> list[nn.Parameter]:
         return [p for p in self.parameters() if p.requires_grad]
@@ -1556,3 +1918,124 @@ class DeepSeekV41Tail(nn.Module):
                 mod.lora_alpha = new_alpha
             self.lora_alpha = new_alpha
         return info
+
+    # TailModel protocol aliases
+    save_peft = save_lora_peft
+    load_peft = load_lora_peft
+
+
+class DeepSeekV41TailPlugin:
+    """Built-in ``catpt.tails`` plugin for DeepSeek-V4.1-Flash (EXL3 checkpoints)."""
+
+    name: str = "deepseek_v41"
+    version: str = "0.3.0"
+
+    def supports_config(self, config: dict[str, Any]) -> bool:
+        tc = config.get("text_config", config)
+        mt = str(config.get("model_type") or tc.get("model_type") or "").lower()
+        archs = [str(a) for a in (config.get("architectures") or [])]
+        if "deepseek_v41" in mt or any("DeepseekV41" in a or "DeepSeekV41" in a for a in archs):
+            return True
+        return "hc_mult" in tc and "index_source_layer_ids" in tc and "kv_source_layer_ids" in tc
+
+    def plan(
+        self,
+        model_dir: str | Path,
+        *,
+        cut_layer: int,
+        num_tokens: int = 0,
+        kv_format: str = "fp8_bf16",
+        ep_size: int = 1,
+        decoded: bool = False,
+        **kwargs: Any,
+    ) -> PlanReport:
+        cfg = DeepSeekV41Config.from_model_dir(model_dir)
+        valid_cuts = dsv41_valid_cut_layers(cfg)
+        if int(cut_layer) not in valid_cuts:
+            return PlanReport(
+                model_dir=str(model_dir),
+                model_family="deepseek_v41",
+                cut_layer=int(cut_layer),
+                valid=False,
+                valid_cut_layers=valid_cuts,
+                reason=f"cut_layer={cut_layer} is not valid for DeepSeek-V4.1 (valid: {valid_cuts})",
+                num_tokens=int(num_tokens),
+            )
+        spec = build_dsv41_boundary_spec(cfg, int(cut_layer), kv_format=kv_format, decoded=decoded)
+        # Estimate exact bytes/token for packed or decoded boundary schema
+        v_b, s_b, ik_b = dsv41_packed_row_widths(cfg.head_dim, cfg.rope_dim, cfg.index_head_dim)
+        common_bpt = 4 + cfg.hc * cfg.hidden * 2 + cfg.hc * 4
+        if int(cut_layer) < max(cfg.kv_sources):
+            kv_bpt = (cfg.head_dim) if decoded else ((v_b + s_b) // 2)
+            bpt = common_bpt + kv_bpt + cfg.index_topk * 4
+        else:
+            kv_bpt = (cfg.head_dim * 2 + cfg.index_head_dim * 2) if decoded else (v_b + s_b + ik_b)
+            bpt = common_bpt + kv_bpt
+        n_tail_layers = cfg.layers - int(cut_layer)
+        # Rough resident EXL3 (~3 bpw) routed experts (EP-sharded) + BF16 attention + shared expert + LM head
+        ep_div = max(1, int(ep_size))
+        routed_bytes_per_layer = (cfg.experts / ep_div) * (3 * cfg.hidden * cfg.expert_width) * (3.0 / 8.0)
+        attn_shared_bytes_per_layer = (
+            cfg.hidden * cfg.q_lora
+            + cfg.q_lora * cfg.heads * cfg.head_dim
+            + cfg.hidden * cfg.head_dim
+            + cfg.heads * cfg.head_dim * (cfg.o_lora / cfg.o_groups)
+            + cfg.o_lora * cfg.hidden
+            + 3 * cfg.hidden * cfg.expert_width
+        ) * 2
+        head_bytes = cfg.hidden * cfg.vocab * 2
+        est_tail_gib = (n_tail_layers * (routed_bytes_per_layer + attn_shared_bytes_per_layer) + head_bytes) / (1024**3)
+        est_cache_gib = (int(num_tokens) * bpt) / (1024**3)
+        return PlanReport(
+            model_dir=str(model_dir),
+            model_family="deepseek_v41",
+            cut_layer=int(cut_layer),
+            valid=True,
+            valid_cut_layers=valid_cuts,
+            boundary_spec=spec,
+            estimated_tail_weights_gib=est_tail_gib,
+            estimated_bytes_per_token=int(bpt),
+            estimated_cache_gib=est_cache_gib,
+            num_tokens=int(num_tokens),
+            extra={"ep_size": ep_div, "tail_layers": n_tail_layers, "kv_format": kv_format},
+        )
+
+    def validate_spec(self, spec: BoundarySpec, config: dict[str, Any]) -> None:
+        if spec.model_family != "deepseek_v41":
+            raise ValueError(f"DeepSeekV41TailPlugin cannot load spec with model_family={spec.model_family!r}")
+        if not spec.prefix_invariant:
+            raise ValueError("DeepSeekV41 BoundarySpec must satisfy prefix_invariant=True")
+        kv_format = spec.numerical_profile.get("kv_format")
+        if kv_format not in ("fp8_bf16", "fp4"):
+            raise ValueError(
+                f"DeepSeekV41 BoundarySpec missing explicit numerical_profile['kv_format'] "
+                f"(got {kv_format!r}; expected 'fp8_bf16' or 'fp4')"
+            )
+        cfg = DeepSeekV41Config.from_dict(config)
+        packed = build_dsv41_boundary_spec(cfg, spec.cut_layer, kv_format=kv_format, decoded=False)
+        decoded = build_dsv41_boundary_spec(cfg, spec.cut_layer, kv_format=kv_format, decoded=True)
+        got_sha = spec.spec_sha256()
+        if got_sha not in (packed.spec_sha256(), decoded.spec_sha256()):
+            raise ValueError(
+                f"DeepSeekV41 BoundarySpec does not match canonical checkpoint spec for cut_layer={spec.cut_layer}, "
+                f"kv_format={kv_format!r}: got schema={spec.schema_id!r}, profile={spec.numerical_profile!r}"
+            )
+
+    def load_tail(
+        self,
+        model_dir: str | Path,
+        *,
+        spec: BoundarySpec,
+        **kwargs: Any,
+    ) -> DeepSeekV41Tail:
+        raw_cfg = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
+        self.validate_spec(spec, raw_cfg)
+        kv_format = str(spec.numerical_profile["kv_format"])
+        kwargs.pop("cut_layer", None)
+        kwargs.pop("kv_format", None)
+        return DeepSeekV41Tail.from_checkpoint(
+            model_dir,
+            cut_layer=spec.cut_layer,
+            kv_format=kv_format,
+            **kwargs,
+        )

@@ -740,3 +740,265 @@ test "parsePeftConfig matches shared peft_config_fixtures.json" {
     assert "All 6 tests passed." in res.stderr
 
 
+
+
+def test_zig_cat_dump_safetensors_opens_with_official_reader(tmp_path: Path) -> None:
+    """Emit real .safetensors boundary & logits files from Zig 9001 and validate with official Python safetensors + catpt."""
+    import re
+    import shutil
+    import numpy as np
+
+    safetensors = pytest.importorskip("safetensors")
+    safe_open = safetensors.safe_open
+
+    mia_sibling = REPO_ROOT.parent / "DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks"
+    if not (mia_sibling / ".git").exists():
+        pytest.skip("Sibling Mia 1214 repo not present")
+    if shutil.which("docker") is None:
+        pytest.skip("docker not available")
+    img_ls = subprocess.run(
+        ["docker", "images", "--format", "{{.Repository}}:{{.Tag}}", "tensorfold-dsv41"],
+        capture_output=True,
+        text=True,
+    )
+    images = [ln.strip() for ln in img_ls.stdout.splitlines() if ln.strip() and not ln.endswith(":<none>")]
+    if not images:
+        pytest.skip("No local tensorfold-dsv41 Zig image present")
+    image = images[0]
+
+    cfg_txt = subprocess.run(
+        ["git", "-C", str(mia_sibling), "show", "v1.5.0:scripts/config.sh"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    m_ref = re.search(r'^\s*TF_REF="\$\{TF_REF:-([^}]+)\}"', cfg_txt, re.M)
+    assert m_ref is not None
+    tf_ref = m_ref.group(1).strip()
+
+    tf = tmp_path / "tf"
+    tf.mkdir()
+    _git(tf, "init", "-q")
+    _git(tf, "remote", "add", "origin", "https://github.com/ashhart/TensorFold.git")
+    fetch = subprocess.run(["git", "-C", str(tf), "fetch", "-q", "--depth", "1", "origin", tf_ref], capture_output=True)
+    if fetch.returncode != 0:
+        pytest.skip("Network unavailable to fetch upstream TensorFold commit for Zig test")
+    _git(tf, "checkout", "-q", "FETCH_HEAD")
+
+    mia_clean = tmp_path / "mia_clean"
+    mia_clean.mkdir()
+    arch = subprocess.run(
+        ["git", "-C", str(mia_sibling), "archive", "v1.5.0", "zig/patches-upstream"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(["tar", "-xf", "-", "-C", str(mia_clean)], input=arch.stdout, check=True)
+    for p in sorted((mia_clean / "zig" / "patches-upstream").glob("*.patch")):
+        subprocess.run(["git", "-C", str(tf), "apply", str(p)], check=True)
+    subprocess.run(["git", "-C", str(tf), "apply", str(PATCH_DIR / "9000-dsv41-lora-serving.patch")], check=True)
+    subprocess.run(["git", "-C", str(tf), "apply", str(PATCH_DIR / "9001-dsv41-cat-dump.patch")], check=True)
+
+    dsv_dir = tf / "zig" / "src" / "families" / "deepseek_v41"
+    (dsv_dir / "cat_dump_st_emit_test.zig").write_text(
+        '''const std = @import("std");
+const cd = @import("cat_safetensors.zig");
+
+fn writeAll(path: []const u8, data: []const u8) !void {
+    const io = std.testing.io;
+    var f = try std.Io.Dir.cwd().createFile(io, path, .{});
+    defer f.close(io);
+    try f.writeStreamingAll(io, data);
+}
+
+fn emitBoundary(
+    a: std.mem.Allocator,
+    path: []const u8,
+    id: []const u8,
+    cut_layer: u32,
+    kv_src: u32,
+    idx_src: u32,
+    is_ratio2: bool,
+    seq_len: usize,
+) !struct { size: usize, sha256: [64]u8 } {
+    const hc: usize = 4;
+    const hidden: usize = 16;
+    const head_dim: usize = 128;
+    const index_dim: usize = 32;
+    const topk: usize = 8;
+    const lay = try cd.planBoundarySafetensors(id, cut_layer, kv_src, idx_src, is_ratio2, seq_len, hc, hidden, head_dim, index_dim, topk);
+    const buf = try a.alloc(u8, lay.total_bytes);
+    defer a.free(buf);
+    @memset(buf, 0);
+    std.mem.writeInt(u64, buf[0..8], @intCast(lay.header_len), .little);
+    @memcpy(buf[8..][0..lay.header_len], lay.header_bytes[0..lay.header_len]);
+    const ds = lay.data_start;
+    for (0..seq_len) |i| {
+        std.mem.writeInt(i32, buf[ds + lay.offsets[0] + i * 4 ..][0..4], @intCast(100 + i), .little);
+    }
+    const pre_f32: f32 = 0.25;
+    for (0..seq_len * hc) |i| {
+        @memcpy(buf[ds + lay.offsets[1] + i * 4 ..][0..4], std.mem.asBytes(&pre_f32));
+    }
+    if (is_ratio2) {
+        for (0..seq_len) |r| {
+            const nvis = @min(topk, (r + 1) / 2);
+            for (0..topk) |j| {
+                const v: i32 = if (j < nvis) @intCast(j) else -1;
+                std.mem.writeInt(i32, buf[ds + lay.offsets[2] + (r * topk + j) * 4 ..][0..4], v, .little);
+            }
+        }
+        // Fill comp_s_prev with UE8M0 exponent 127 (scale 1.0)
+        @memset(buf[ds + lay.offsets[5] ..][0..lay.sizes[5]], 127);
+    } else {
+        @memset(buf[ds + lay.offsets[4] ..][0..lay.sizes[4]], 127);
+    }
+    try writeAll(path, buf);
+    return .{ .size = buf.len, .sha256 = cd.sha256Hex(buf) };
+}
+
+test "emit real safetensors files and producer.json for Python official reader cross-validation" {
+    const a = std.testing.allocator;
+    _ = try emitBoundary(a, "/zig_out/r1_t5.safetensors", "r1_t5", 24, 20, 24, false, 5);
+    const r2_1 = try emitBoundary(a, "/zig_out/r2_t1.safetensors", "r2_t1", 15, 14, 14, true, 1);
+    const r2_7 = try emitBoundary(a, "/zig_out/r2_t7.safetensors", "r2_t7", 15, 14, 14, true, 7);
+    const lg = [_]f32{ -1.5, 0.25, 2.75, 4.0, -0.5, 1.0, 0.0, 3.25 };
+    const lg_bytes = try cd.encodeLogitsSafetensors(a, "r2_t7", 15, 6, &lg);
+    defer a.free(lg_bytes);
+    try writeAll("/zig_out/r2_t7.logits.safetensors", lg_bytes);
+
+    const recs = [_]cd.ProducerSampleRec{
+        .{ .id = "r2_t1", .has_boundary = true, .boundary_size = r2_1.size, .boundary_sha256 = r2_1.sha256 },
+        .{
+            .id = "r2_t7",
+            .has_boundary = true,
+            .boundary_size = r2_7.size,
+            .boundary_sha256 = r2_7.sha256,
+            .has_logits = true,
+            .logits_size = lg_bytes.len,
+            .logits_sha256 = cd.sha256Hex(lg_bytes),
+        },
+    };
+    const prod_json = try cd.encodeProducerJson(a, 15, null, &recs);
+    defer a.free(prod_json);
+    try writeAll("/zig_out/producer.json", prod_json);
+}
+''',
+        encoding="utf-8",
+    )
+
+    zig_out = tmp_path / "zig_out"
+    zig_out.mkdir()
+    res = subprocess.run(
+        [
+            "docker", "run", "--rm",
+            "-v", f"{tf}:/tf:ro",
+            "-v", f"{zig_out}:/zig_out",
+            "-w", "/tf/zig",
+            "--entrypoint", "/opt/zig/zig",
+            image,
+            "test",
+            "--global-cache-dir", "/tmp/zig-cache",
+            "--cache-dir", "/tmp/zig-local-cache",
+            "src/families/deepseek_v41/cat_dump_st_emit_test.zig",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, f"zig emit test failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+
+    # Open EVERY Zig-emitted file with the official Python safetensors reader (zero torch required)!
+    with safe_open(str(zig_out / "r1_t5.safetensors"), framework="numpy") as f:
+        meta = f.metadata()
+        assert meta["catpt_format"] == "catpt-safetensors-v3"
+        assert meta["sample_id"] == "r1_t5"
+        assert meta["cut_layer"] == "24"
+        assert meta["schema_id"] == "catpt.deepseek_v41.packed_kv_v1"
+        assert set(f.keys()) == {"input_ids", "pre", "h", "comp_v_20", "comp_s_20", "idx_k_20"}
+        assert np.array_equal(f.get_tensor("input_ids"), np.array([100, 101, 102, 103, 104], dtype=np.int32))
+        assert np.allclose(f.get_tensor("pre"), np.full((5, 4), 0.25, dtype=np.float32))
+        assert f.get_slice("h").get_shape() == [5, 4, 16] and f.get_slice("h").get_dtype() == "BF16"
+        assert f.get_tensor("comp_v_20").shape == (5, 192)
+        assert f.get_tensor("comp_s_20").shape == (5, 8)
+        assert f.get_tensor("idx_k_20").shape == (5, 36)
+
+    with safe_open(str(zig_out / "r2_t1.safetensors"), framework="numpy") as f:
+        meta = f.metadata()
+        assert meta["schema_id"] == "catpt.deepseek_v41.ratio2_reuse_v1"
+        assert meta["cut_layer"] == "15"
+        assert f.get_tensor("comp_v_prev").shape == (0, 192)
+        assert f.get_tensor("comp_s_prev").shape == (0, 8)
+        assert (f.get_tensor("cidx_prev") == -1).all()
+
+    with safe_open(str(zig_out / "r2_t7.logits.safetensors"), framework="numpy") as f:
+        meta = f.metadata()
+        assert meta["role"] == "reference_logits"
+        assert np.allclose(f.get_tensor("logits"), np.array([-1.5, 0.25, 2.75, 4.0, -0.5, 1.0, 0.0, 3.25], dtype=np.float32))
+        assert np.array_equal(f.get_tensor("positions"), np.array([6], dtype=np.int32))
+
+    # Verify Zig's OWN emitted producer.json binds exact SHA-256 digests without Python sidecar fabrication!
+    import hashlib
+    import json
+
+    prod = json.loads((zig_out / "producer.json").read_text(encoding="utf-8"))
+    assert prod["format"] == "catpt-dump-producer-v2"
+    assert prod["cut_layer"] == 15
+    assert prod["sample_files"]["r2_t1"]["sha256"] == hashlib.sha256((zig_out / "r2_t1.safetensors").read_bytes()).hexdigest()
+    assert prod["sample_files"]["r2_t7"]["logits_sha256"] == hashlib.sha256((zig_out / "r2_t7.logits.safetensors").read_bytes()).hexdigest()
+
+    # Full catpt BoundaryCache + DeepSeek semantic validator + decoder check using Zig's own producer.json!
+    try:
+        import torch
+        from catpt.cache import BoundaryCache
+        from catpt.models.dsv41_tail import (
+            DeepSeekV41Config,
+            build_dsv41_boundary_spec,
+            decode_dsv41_sample,
+            validate_dsv41_boundary_tensors,
+        )
+    except ImportError:
+        return
+
+    cfg = DeepSeekV41Config(
+        layers=40,
+        hidden=16,
+        vocab=8,
+        heads=4,
+        head_dim=128,
+        rope_dim=64,
+        index_head_dim=32,
+        index_topk=8,
+        index_sources=(14, 20, 24),
+        kv_sources=(14, 20),
+        engram_layers=(1, 14),
+        compress_ratios=(0, 0) + (2,) * 18 + (1,) * 20,
+    )
+    spec24 = build_dsv41_boundary_spec(cfg, 24, kv_format="fp8_bf16")
+    spec15 = build_dsv41_boundary_spec(cfg, 15, kv_format="fp8_bf16")
+
+    with safe_open(str(zig_out / "r1_t5.safetensors"), framework="pt", device="cpu") as f:
+        t24 = {k: f.get_tensor(k) for k in f.keys()}
+    validate_dsv41_boundary_tensors(t24, spec24, source="zig:r1_t5")
+
+    r2_dir = tmp_path / "r2_cache"
+    r2_dir.mkdir()
+    for fname in ("r2_t1.safetensors", "r2_t7.safetensors", "r2_t7.logits.safetensors", "producer.json"):
+        shutil.copy2(zig_out / fname, r2_dir / fname)
+
+    cache = BoundaryCache(r2_dir)
+    cache.index_safetensors_dir(
+        spec=spec15,
+        model_name="dsv41-zig-test",
+        require_producer=True,
+        semantic_validator=validate_dsv41_boundary_tensors,
+    )
+    s1 = cache.load_sample("r2_t1", expected_spec=spec15)
+    h1, pre1, ckv1, ik1, cidx1 = decode_dsv41_sample(s1, cfg, expected_spec=spec15)
+    assert h1.shape == (1, 4, 16) and ckv1.shape == (0, 128) and ik1 is None
+    assert cidx1 is not None and (cidx1 == -1).all()
+
+    s7 = cache.load_sample("r2_t7", include_reference=True, require_reference=True, expected_spec=spec15)
+    h7, pre7, ckv7, ik7, cidx7 = decode_dsv41_sample(s7, cfg, expected_spec=spec15)
+    assert h7.shape == (7, 4, 16) and ckv7.shape == (3, 128) and ik7 is None
+    assert s7.reference_logits is not None
+    assert torch.allclose(s7.reference_logits, torch.tensor([-1.5, 0.25, 2.75, 4.0, -0.5, 1.0, 0.0, 3.25]))
+    assert s7.reference_positions is not None and torch.equal(s7.reference_positions, torch.tensor([6], dtype=torch.int32))
