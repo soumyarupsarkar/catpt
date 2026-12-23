@@ -1,12 +1,14 @@
-# `catpt` — Cached-Activation Tail Post-Training
+# `catpt`: Cached-Activation Tail Post-Training
 
 **A library for memory-constrained post-training: train models up to 20x larger than available VRAM.**
 
-**Cached-Activation Tail post-training (`catpt`)** decouples frozen trunk inference from differentiable suffix training. Run the frozen early layers once to cache boundary activations, unload the trunk, train LoRA adapters on only the remaining suffix layers, and export a standard [PEFT LoRA](https://huggingface.co/docs/peft/developer_guides/checkpoint) adapter straight back into your serving engine.
+Quantization lets consumer GPUs and small clusters serve huge open models, yet standard post-training still demands multi-GPU cloud nodes. `catpt` lets you customize those models on the same hardware you serve them on, or run post-training experiments on much smaller clusters.
+
+It works by running the frozen early layers once to cache boundary activations, unloading the trunk, and training standard [PEFT LoRA](https://huggingface.co/docs/peft/developer_guides/checkpoint) adapters on only the remaining suffix layers. Apply the exported adapter directly over a quantized checkpoint, or merge on CPU and quantize for local serving.
 
 ![catpt architecture comparing cached-activation tail training against full and suffix-only LoRA](assets/cat_architecture.png)
 
-*Proven on **`DeepSeek-V4.1-Flash-1214`** (`199 GiB` quantized checkpoint trained across 2× DGX Spark at `43.6 GiB` resident / `66.3 GiB` peak each), dropping AgentDojo compromises **`22.5×`** with unchanged benign utility (`91/97`) — [systems summary](#systems--scaling-deepseek-v41-flash-1214) · [full case study](docs/CASE_STUDY_DEEPSEEK.md).*
+*Demonstrated on **`DeepSeek-V4.1-Flash-1214`** (`199 GiB` quantized checkpoint trained across 2× DGX Spark at `43.6 GiB` resident / `66.3 GiB` peak each), cutting AgentDojo compromises **`22.5×`** with unchanged benign utility (`91/97`). See [systems summary](#systems--scaling-deepseek-v41-flash-1214) or the [full case study](docs/CASE_STUDY_DEEPSEEK.md).*
 
 ---
 
@@ -20,7 +22,7 @@ uv add "catpt[hf] @ git+https://github.com/soumyarupsarkar/catpt.git"   # includ
 uv add "catpt @ git+https://github.com/soumyarupsarkar/catpt.git"
 ```
 
-Fine-tune the last 8 layers of **`Qwen/Qwen4-35B-A3B`** (`40` layers, `105.8 GiB` full BF16 checkpoint including its `~41 GB` layer-1 PLE n-gram table and vision encoder) on a single 24–32 GB GPU: `catpt` streams frozen layers `0..31` four at a time with on-demand CPU shard lookup for the PLE table, unloads the trunk, trains LoRA on only layers `32..39` (`~13.6 GiB` BF16 weights), and exports a standard PEFT LoRA adapter:
+A 16 GB GPU can serve low-bit (`~2.5 bpw` EXL3 or FITQ2) quantizations of **`Qwen/Qwen4-35B-A3B`**, but standard BF16 LoRA needs `~75–85 GiB` of VRAM (`>500 GiB` for full fine-tuning). With `catpt`, training the last 4 layers of 40 (`cut_layer=36`) drops tail weights to **`7.3 GiB`** (`~10–12 GiB` total VRAM), fitting comfortably on that same 16 GB GPU:
 
 ```python
 import torch
@@ -34,22 +36,23 @@ sequences = [
     {"id": "train_0", "ids": tok.encode("Summarize the key tradeoffs of post-training quantization.")},
 ]
 
-# 1. Dry-run feasibility, prefix-invariance, tail VRAM (~13.6 GiB), and disk estimate (zero weight download)
-plan = catpt.plan(model, cut_layer=32, num_tokens=500_000)
+# 1. Dry-run feasibility, prefix-invariance, tail VRAM (~7.3 GiB), and disk estimate (zero weight download)
+#    (On a 24 GB GPU, use cut_layer=32 for the last 8 layers at ~13.6 GiB weights.)
+plan = catpt.plan(model, cut_layer=36, num_tokens=500_000)
 assert plan.valid, plan.reason
 
-# 2. Stream frozen layers 0..31 four at a time (unloading each group) -> .safetensors cache
+# 2. Stream frozen layers 0..35 four at a time (unloading each group) -> .safetensors cache
 cache = catpt.harvest(
     model,
     sequences,
     out_dir="./boundary_cache",
-    cut_layer=32,
+    cut_layer=36,
     layers_per_group=4,
     store_mode="disk",  # 2-slot ping-pong spill; use "ram" when host RAM fits
     device="cuda",
 )
 
-# 3. Load ONLY layers 32..39 + hyper_connection_mixer + lm_head (no PLE table or vision encoder), verify parity, & train
+# 3. Load ONLY layers 36..39 + hyper_connection_mixer + lm_head (no PLE table or vision encoder), verify parity, & train
 tail = catpt.load_tail(model, cache, lora_r=16, lora_alpha=32.0, device="cuda")
 assert catpt.verify_parity(tail, cache).passed
 
@@ -65,8 +68,8 @@ tail.save_peft("./qwen4_35b_lora")
 ```
 
 Runnable examples:
-- [`examples/hf_layer_stream.py`](examples/hf_layer_stream.py) — CLI script running the full layer-streamed harvest, parity check, training step, and PEFT export on `Qwen4-MoE` or any supported Hugging Face checkpoint.
-- [`examples/custom_plugin.py`](examples/custom_plugin.py) — self-contained CPU demo registering a custom layer-streamed dual-stream architecture with `catpt` in ~1 second (no changes to `catpt` required).
+- [`examples/hf_layer_stream.py`](examples/hf_layer_stream.py): CLI script running the full layer-streamed harvest, parity check, training step, and PEFT export on `Qwen4-MoE` or any supported Hugging Face checkpoint.
+- [`examples/custom_plugin.py`](examples/custom_plugin.py): self-contained CPU demo registering a custom layer-streamed dual-stream architecture with `catpt` in ~1 second (no changes to `catpt` required).
 
 ---
 
@@ -76,9 +79,9 @@ Post-training large checkpoints (dense BF16 models larger than single-GPU VRAM, 
 
 Building on intermediate feature caching from **Embedding Recycling** ([Saad-Falcon et al., EACL Findings 2023](https://arxiv.org/abs/2207.04993)), `catpt` splits training into three verifiable stages:
 
-1. **Harvest boundary activations once:** Run the frozen prefix (`layers 0 .. cut_layer - 1`) with any supported harvester — 2-slot layer-streamed PyTorch, vLLM `extract_hidden_states`, TensorFold, or a custom plugin — writing immutable `.safetensors` boundary payloads, separate `{id}.logits.safetensors` reference probes, and SHA-256 provenance (`producer.json` + finalized `manifest.json`).
+1. **Harvest boundary activations once:** Run the frozen prefix (`layers 0 .. cut_layer - 1`) with any supported harvester (2-slot layer-streamed PyTorch, vLLM `extract_hidden_states`, TensorFold, or a custom plugin) to write immutable `.safetensors` boundary payloads, separate `{id}.logits.safetensors` reference probes, and SHA-256 provenance (`producer.json` + finalized `manifest.json`).
 2. **Unload the trunk & train the suffix:** Materialize only `layers cut_layer .. L - 1` plus the frozen LM head, preserving original layer IDs and verifying step-0 logit parity against the full model before taking an optimizer step. Training loads never touch reference logits, remote workers can stream samples read-only over HTTP (`cache.serve_http()`), and quantized MoE tails keep frozen EXL3 experts compressed in place across GPUs via **All-to-All Expert Parallelism (`ep_dp`)**.
-3. **Verify post-training parity & serve directly:** Re-check full-logit and centered adapter-delta parity (`verify_adapter_delta_parity`) with the exported standard [PEFT LoRA](https://huggingface.co/docs/peft/developer_guides/checkpoint) adapter active in your serving runtime — zero frozen-weight re-quantization required.
+3. **Verify post-training parity & serve directly:** Re-check full-logit and centered adapter-delta parity (`verify_adapter_delta_parity`) with the exported standard [PEFT LoRA](https://huggingface.co/docs/peft/developer_guides/checkpoint) adapter active in your serving runtime, with zero frozen-weight re-quantization required.
 
 Before harvesting or loading a tail, `catpt` validates a versioned **`BoundarySpec`** and automatically rejects cuts that violate prefix invariance (for example, looped/shared layers or tied trainable `lm_head` weights whose updates would invalidate cached trunk activations).
 
@@ -95,7 +98,7 @@ Before harvesting or loading a tail, `catpt` validates a versioned **`BoundarySp
 
 ### Adding Custom Architectures or Inference Engines
 
-Custom models and serving runtimes plug into `catpt` via structural Python `Protocol`s (`BoundaryHarvester`, `TailPlugin`, `TailModel`, `AdapterProfile`) — zero edits to `catpt` and zero monkey-patching. Register at runtime with `catpt.register_harvester()` / `catpt.register_tail()` or advertise entry points in your package's `pyproject.toml`:
+Custom models and serving runtimes plug into `catpt` via structural Python `Protocol`s (`BoundaryHarvester`, `TailPlugin`, `TailModel`, `AdapterProfile`) with zero edits to `catpt` and zero monkey-patching. Register at runtime with `catpt.register_harvester()` / `catpt.register_tail()` or advertise entry points in your package's `pyproject.toml`:
 
 ```toml
 [project.entry-points."catpt.harvesters"]
@@ -105,7 +108,7 @@ my_engine = "my_pkg.catpt_plugin:MyHarvester"
 my_arch = "my_pkg.catpt_plugin:MyTailPlugin"
 ```
 
-Validate any external plugin end-to-end (planning, harvesting, HTTP zero-logits-fetch streaming, step-0 parity, autograd, PEFT roundtrip, and adapter delta parity) with one call to `catpt.testing.assert_plugin_conformance(...)` — see [`examples/custom_plugin.py`](examples/custom_plugin.py) and [`tests/test_external_plugin.py`](tests/test_external_plugin.py).
+Validate any external plugin end-to-end (planning, harvesting, HTTP zero-logits-fetch streaming, step-0 parity, autograd, PEFT roundtrip, and adapter delta parity) with one call to `catpt.testing.assert_plugin_conformance(...)`. See [`examples/custom_plugin.py`](examples/custom_plugin.py) and [`tests/test_external_plugin.py`](tests/test_external_plugin.py).
 
 ---
 
@@ -186,4 +189,4 @@ The TensorFold Zig patches are split so serving users never need training/dump c
 
 ## License
 
-Apache-2.0 — see [LICENSE](LICENSE).
+Apache-2.0. See [LICENSE](LICENSE).

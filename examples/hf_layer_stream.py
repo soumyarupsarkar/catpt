@@ -1,7 +1,7 @@
 """Minimal catpt example: 2-slot layer-streamed harvesting + suffix LoRA training on a Hugging Face model.
 
 Run with a local checkpoint directory or Hugging Face Hub repo ID:
-    uv run python examples/hf_layer_stream.py --model-dir Qwen/Qwen4-35B-A3B --cut-layer 32
+    uv run python examples/hf_layer_stream.py --model-dir Qwen/Qwen4-35B-A3B --cut-layer 36
 """
 
 from __future__ import annotations
