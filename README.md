@@ -24,7 +24,7 @@ uv add "catpt[hf] @ git+https://github.com/soumyarupsarkar/catpt.git"
 uv add "catpt @ git+https://github.com/soumyarupsarkar/catpt.git"
 ```
 
-With a 16 GB GPU, we can serve low-bit (`~2.5 bpw` EXL3 or FITQ2) quantizations of **`Qwen/Qwen4-35B-A3B`** (`105.8 GiB` BF16 checkpoint on disk), but we cannot post-train it: standard BF16 LoRA needs `~75–85 GiB` of VRAM (with the ~38 GiB layer-1 PLE table on CPU), and even 4-bit QLoRA needs `~25–35 GiB`. With `catpt`, we train the last 4 layers of 40 (`cut_layer=36`), cutting tail weights to **`7.3 GiB`** (est. `~10–12 GiB` total VRAM at short sequence lengths with gradient checkpointing and on-demand CPU PLE lookup) and letting us post-train it however we'd like, entirely locally:
+With a 16 GB GPU, we can serve low-bit (`~2.5 bpw` EXL3 or FITQ2) quantizations of **`Qwen/Qwen4-35B-A3B`** (`105.8 GiB` BF16 checkpoint on disk), but standard post-training does not fit: standard BF16 LoRA needs `~75–85 GiB` of VRAM (with the ~38 GiB layer-1 PLE table on CPU), and even 4-bit QLoRA needs `~25–35 GiB`. With `catpt`, we train the last 4 layers of 40 (`cut_layer=36`), cutting BF16 tail weights to **`7.3 GiB`** (est. `~10–12 GiB` total VRAM at short sequence lengths with gradient checkpointing and on-demand CPU PLE lookup) and letting us post-train it however we'd like, entirely locally:
 
 ```python
 import torch
@@ -38,7 +38,7 @@ sequences = [
     {"id": "train_0", "ids": tok.encode("Summarize the key tradeoffs of post-training quantization.")},
 ]
 
-# 1. Dry-run feasibility, prefix-invariance, tail weights (~7.3 GiB), and disk estimate (zero weight download)
+# 1. Dry-run feasibility, trunk invariance, tail weights (~7.3 GiB), and disk estimate (zero weight download)
 #    (On a 24 GB GPU, use cut_layer=32 for the last 8 layers at ~13.6 GiB weights.)
 plan = catpt.plan(model, cut_layer=36, num_tokens=500_000)
 assert plan.valid, plan.reason
@@ -82,11 +82,11 @@ Post-training large checkpoints (dense BF16 models larger than single-GPU VRAM, 
 
 `catpt` splits training into three verifiable stages:
 
-1. **Harvest boundary activations once:** Run the frozen prefix (`layers 0 .. cut_layer - 1`) with any supported harvester (2-slot layer-streamed PyTorch, vLLM `extract_hidden_states`, TensorFold, or a custom plugin) to write immutable `.safetensors` boundary payloads, separate `{id}.logits.safetensors` reference probes, and SHA-256 provenance (`producer.json` + finalized `manifest.json`).
+1. **Harvest boundary activations once:** Run the frozen trunk (`layers 0 .. cut_layer - 1`) with any supported harvester (2-slot layer-streamed PyTorch, vLLM `extract_hidden_states`, TensorFold, or a custom plugin) to write immutable `.safetensors` boundary payloads, separate `{id}.logits.safetensors` reference probes, and SHA-256 provenance (`producer.json` + finalized `manifest.json`).
 2. **Unload the trunk & train the tail:** Materialize only `layers cut_layer .. L - 1` plus the frozen LM head, preserving original layer IDs and verifying step-0 logit parity against the full model before taking an optimizer step. Training loads never touch reference logits, remote workers can stream samples read-only over HTTP (`cache.serve_http()`), and quantized MoE tails keep frozen EXL3 experts compressed in place across GPUs via **All-to-All Expert Parallelism (`ep_dp`)**.
 3. **Verify post-training parity & serve directly:** Re-check full-logit and centered adapter-delta parity (`verify_adapter_delta_parity`) with the exported standard [PEFT LoRA](https://huggingface.co/docs/peft/developer_guides/checkpoint) adapter active in your serving runtime, with zero frozen-weight re-quantization required.
 
-Before harvesting or loading a tail, `catpt` validates a versioned **`BoundarySpec`** and automatically rejects cuts that violate prefix invariance (for example, looped/shared layers or tied trainable `lm_head` weights whose updates would invalidate cached trunk activations).
+Before harvesting or loading a tail, `catpt` validates a versioned **`BoundarySpec`** and automatically rejects cuts that violate trunk invariance (for example, looped/shared layers or tied trainable `lm_head` weights whose updates would invalidate cached trunk activations).
 
 ### Prior Art
 
@@ -193,9 +193,9 @@ The TensorFold Zig patches are split so serving users never need training/dump c
 
 - **Prior Art:**
   - Yuhan Liu, Saurabh Agarwal, and Shivaram Venkataraman, [*"AutoFreeze: Automatically Freezing Model Blocks to Accelerate Fine-tuning"*](https://arxiv.org/abs/2102.01386), 2021.
-  - Jon Saad-Falcon, Amanpreet Singh, Luca Soldaini, Michael D'Arcy, Arman Cohan, and Doug Downey, [*"Embedding Recycling for Language Models"*](https://arxiv.org/abs/2207.04993), Findings of the Association for Computational Linguistics: EACL 2023.
+  - Jon Saad-Falcon, Amanpreet Singh, Luca Soldaini, Mike D'Arcy, Arman Cohan, and Doug Downey, [*"Embedding Recycling for Language Models"*](https://arxiv.org/abs/2207.04993), Findings of the Association for Computational Linguistics: EACL 2023.
   - Nan Chen, Soledad Villar, and Soufiane Hayou, [*"Precision-Aware Learning Rate Transfer Across Block Count in LLM Post-Training"*](https://arxiv.org/abs/2611.31166) (TipSweep), 2026.
-  - [`UnstableLlama/exl3-qlora`](https://github.com/UnstableLlama/exl3-qlora) (native PyTorch/Triton QLoRA training directly on EXL3 weights).
+  - [`UnstableLlama/exl3-qlora`](https://github.com/UnstableLlama/exl3-qlora) (QLoRA fine-tuning directly on EXL3-quantized models, built on ExLlamaV3).
 - **Checkpoints & Quantization:** [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214), [`Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8`](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8), [`Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw), [`Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw), [`deepseek-ai/DeepSeek-V4.1-Flash-1017`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017), [`Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw), [`drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated`](https://huggingface.co/drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated), and [ExLlamaV3 (EXL3)](https://github.com/turboderp-org/exllamav3).
 - **Serving & Recipes:** [TensorFold](https://github.com/ashhart/TensorFold), [`MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks), [vLLM (`#57245`)](https://github.com/vllm-project/vllm/pull/57245), [Bertholomus `deepseek-v41-zig`](https://github.com/bertholomus/TensorFold/tree/deepseek-v41-zig), and [`soumyarupsarkar/deepseek-v4.1-flash-2X-GB10-TensorFold`](https://github.com/soumyarupsarkar/deepseek-v4.1-flash-2X-GB10-TensorFold).
 - **Downstream Case Study:** [Penance](https://github.com/soumyarupsarkar/penance) (`AgentDojo v1.2.1`, `SEP`, `Canary`, `HarmBench`, `JailbreakBench`, `XSTest-Safe`).
