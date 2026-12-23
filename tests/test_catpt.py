@@ -2339,3 +2339,57 @@ def test_astra_v03_regressions(tmp_path: Path) -> None:
     c_raw["target_modules"] = ["q_proj"]
     cfg_p.write_text(json.dumps(c_raw), encoding="utf-8")
     assert inspect_peft_adapter(f32_dir, profile=f32_prof).pair_count == 1
+
+
+def test_resolve_model_dir_local_and_hf_hub_repo_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Local dirs stay zero-network; HF Hub org/repo IDs resolve lazily via snapshot_download."""
+    import sys
+    import types
+
+    local_dir = tmp_path / "local_ckpt"
+    local_dir.mkdir()
+    assert catpt.resolve_model_dir(local_dir) == local_dir
+
+    # Nonexistent local paths (absolute, relative, or single-segment) raise FileNotFoundError without hitting Hub.
+    for missing in (tmp_path / "does_not_exist", "./missing_rel", "not_a_repo_id", "a/b/c"):
+        with pytest.raises(FileNotFoundError):
+            catpt.resolve_model_dir(missing)
+
+    # Create a tiny real Llama checkpoint to back our mocked HF Hub download.
+    transformers = pytest.importorskip("transformers")
+    torch.manual_seed(3)
+    lcfg = transformers.LlamaConfig(
+        vocab_size=128,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        tie_word_embeddings=False,
+    )
+    hub_snap = tmp_path / "mock_hf_snapshot"
+    transformers.LlamaForCausalLM(lcfg).to(torch.bfloat16).save_pretrained(str(hub_snap))
+
+    calls: list[dict[str, object]] = []
+
+    def fake_snapshot_download(*, repo_id: str, **kwargs: object) -> str:
+        calls.append({"repo_id": repo_id, **kwargs})
+        return str(hub_snap)
+
+    fake_hub = types.ModuleType("huggingface_hub")
+    fake_hub.snapshot_download = fake_snapshot_download  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hub)
+
+    # plan() requests config_only allow_patterns so it never downloads full weights.
+    rep = catpt.plan("MockOrg/TinyLlama-Test", cut_layer=2, num_tokens=16)
+    assert rep.valid and rep.cut_layer == 2
+    assert calls[-1]["repo_id"] == "MockOrg/TinyLlama-Test"
+    assert calls[-1]["allow_patterns"] == ["config.json", "model.safetensors.index.json"]
+
+    # harvest() and load_tail() resolve full snapshot seamlessly.
+    seqs = [{"id": "p0", "ids": [1, 4, 7, 11, 2], "dump_logits": True}]
+    cache = catpt.harvest("MockOrg/TinyLlama-Test", seqs, tmp_path / "hub_cache", cut_layer=2, layers_per_group=1)
+    assert "allow_patterns" not in calls[-1]
+    tail = catpt.load_tail("MockOrg/TinyLlama-Test", cache, lora_r=4, lora_alpha=8.0)
+    assert catpt.verify_parity(tail, cache).passed
+

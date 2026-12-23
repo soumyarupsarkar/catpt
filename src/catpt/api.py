@@ -11,7 +11,7 @@ import torch
 from .cache import BoundaryCache
 from .parity import ParityReport, verify_logit_parity
 from .protocols import TailModel
-from .registry import auto_select_harvester, auto_select_tail, load_model_config
+from .registry import auto_select_harvester, auto_select_tail, load_model_config, resolve_model_dir
 from .spec import BoundarySpec, PlanReport
 
 
@@ -25,12 +25,13 @@ def plan(
     **kwargs: Any,
 ) -> PlanReport:
     """Dry-run feasibility, prefix-invariance, VRAM, and disk estimate without allocating GPU memory."""
-    cfg = load_model_config(model_dir)
+    resolved = resolve_model_dir(model_dir, config_only=True)
+    cfg = load_model_config(resolved)
     if harvester is not None:
         h = auto_select_harvester(cfg, backend=harvester)
-        return h.plan(model_dir, cut_layer=cut_layer, num_tokens=num_tokens, **kwargs)
+        return h.plan(resolved, cut_layer=cut_layer, num_tokens=num_tokens, **kwargs)
     t = auto_select_tail(cfg, plugin_name=tail)
-    return t.plan(model_dir, cut_layer=cut_layer, num_tokens=num_tokens, **kwargs)
+    return t.plan(resolved, cut_layer=cut_layer, num_tokens=num_tokens, **kwargs)
 
 
 def harvest(
@@ -43,9 +44,10 @@ def harvest(
     **kwargs: Any,
 ) -> BoundaryCache:
     """Harvest frozen trunk boundary state into a canonical `.safetensors` ``BoundaryCache``."""
-    cfg = load_model_config(model_dir)
+    resolved = resolve_model_dir(model_dir)
+    cfg = load_model_config(resolved)
     h = auto_select_harvester(cfg, backend=backend)
-    return h.harvest(model_dir, sequences, out_dir, cut_layer=cut_layer, **kwargs)
+    return h.harvest(resolved, sequences, out_dir, cut_layer=cut_layer, **kwargs)
 
 
 def load_tail(
@@ -67,9 +69,10 @@ def load_tail(
         spec = cache.read_spec()
         if spec is None:
             raise ValueError(f"BoundaryCache at {cache_or_spec!r} does not contain a 'boundary_spec'")
-    cfg = load_model_config(model_dir)
+    resolved = resolve_model_dir(model_dir)
+    cfg = load_model_config(resolved)
     tail_plugin = auto_select_tail(cfg, plugin_name=plugin)
-    return tail_plugin.load_tail(model_dir, spec=spec, **kwargs)
+    return tail_plugin.load_tail(resolved, spec=spec, **kwargs)
 
 
 def verify_parity(

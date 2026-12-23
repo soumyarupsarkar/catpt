@@ -13,9 +13,12 @@ from __future__ import annotations
 from importlib import metadata as importlib_metadata
 import json
 from pathlib import Path
+import re
 from typing import Any
 
 from .protocols import BoundaryHarvester, TailPlugin
+
+_HF_REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 HARVESTER_ENTRY_POINT_GROUP = "catpt.harvesters"
 TAIL_ENTRY_POINT_GROUP = "catpt.tails"
@@ -131,8 +134,55 @@ def get_tail_plugin(name: str) -> TailPlugin:
     return _TAILS[name]
 
 
+def _looks_like_hf_repo_id(raw: str) -> bool:
+    s = raw.strip()
+    if not s or "\\" in s or s.startswith(("/", ".", "~")):
+        return False
+    parts = s.split("/")
+    if len(parts) != 2:
+        return False
+    org, repo = parts
+    if org in ("", ".", "..") or repo in ("", ".", ".."):
+        return False
+    return bool(_HF_REPO_SEGMENT_RE.match(org) and _HF_REPO_SEGMENT_RE.match(repo))
+
+
+def resolve_model_dir(model_dir: str | Path, *, config_only: bool = False) -> Path:
+    """Resolve a local checkpoint directory or a Hugging Face Hub ``org/repo`` ID.
+
+    Existing local directories return immediately with zero network access.
+    Non-local ``org/repo`` strings resolve via ``huggingface_hub.snapshot_download``
+    (downloading only ``config.json`` + ``model.safetensors.index.json`` when
+    ``config_only=True`` so ``catpt.plan()`` stays fast without pulling weights).
+    """
+    p = Path(model_dir)
+    if p.is_dir():
+        return p
+    if p.exists():
+        raise NotADirectoryError(f"Expected a checkpoint directory, got non-directory path: {p}")
+
+    raw = str(model_dir).strip()
+    if not _looks_like_hf_repo_id(raw):
+        raise FileNotFoundError(f"Checkpoint directory not found: {p}")
+
+    try:
+        from huggingface_hub import snapshot_download
+    except ImportError as exc:
+        raise ImportError(
+            f"{raw!r} is not a local directory and looks like a Hugging Face Hub repo ID. "
+            'Install `huggingface_hub` (e.g. `uv add "catpt[hf]"`) or pass a local checkpoint directory.'
+        ) from exc
+
+    kwargs: dict[str, Any] = {}
+    if config_only:
+        kwargs["allow_patterns"] = ["config.json", "model.safetensors.index.json"]
+    local_path = snapshot_download(repo_id=raw, **kwargs)
+    return Path(local_path)
+
+
 def load_model_config(model_dir: str | Path) -> dict[str, Any]:
-    cfg_path = Path(model_dir) / "config.json"
+    resolved = resolve_model_dir(model_dir, config_only=True)
+    cfg_path = resolved / "config.json"
     if not cfg_path.is_file():
         raise FileNotFoundError(f"Checkpoint config.json not found at {cfg_path}")
     data = json.loads(cfg_path.read_text(encoding="utf-8"))

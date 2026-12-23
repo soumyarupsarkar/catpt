@@ -38,6 +38,7 @@ _LAZY_REGISTRY_EXPORTS = frozenset(
         "list_tails",
         "register_harvester",
         "register_tail",
+        "resolve_model_dir",
         "unregister_harvester",
         "unregister_tail",
     }

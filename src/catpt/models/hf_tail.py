@@ -32,6 +32,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ..adapter import StandardPEFTProfile, load_peft_adapter, save_peft_adapter
+from ..registry import resolve_model_dir
 from ..spec import (
     BoundarySample,
     BoundarySpec,
@@ -790,12 +791,13 @@ class HFTransformerTailPlugin:
         dtype: str = "BF16",
         **kwargs: Any,
     ) -> PlanReport:
-        raw_cfg = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
+        resolved = resolve_model_dir(model_dir, config_only=True)
+        raw_cfg = json.loads((resolved / "config.json").read_text(encoding="utf-8"))
         try:
             arch = _inspect_hf_architecture(raw_cfg)
         except ValueError as exc:
             return PlanReport(
-                model_dir=str(model_dir),
+                model_dir=str(resolved),
                 model_family="hf_causal_lm",
                 cut_layer=int(cut_layer),
                 valid=False,
@@ -807,7 +809,7 @@ class HFTransformerTailPlugin:
         valid_cuts = arch["valid_cut_layers"]
         if int(cut_layer) not in valid_cuts:
             return PlanReport(
-                model_dir=str(model_dir),
+                model_dir=str(resolved),
                 model_family="hf_causal_lm",
                 cut_layer=int(cut_layer),
                 valid=False,
@@ -832,13 +834,13 @@ class HFTransformerTailPlugin:
         ]
         exact = ["model.embed_tokens.weight"] if arch["tie_word_embeddings"] else []
         try:
-            with _ShardTensorLoader(model_dir) as loader:
+            with _ShardTensorLoader(resolved) as loader:
                 tail_bytes = loader.estimate_bytes_for_prefixes(prefixes, exact_keys=exact)
-        except FileNotFoundError:
+        except (FileNotFoundError, OSError):
             tail_bytes = 0
 
         return PlanReport(
-            model_dir=str(model_dir),
+            model_dir=str(resolved),
             model_family="hf_causal_lm",
             cut_layer=int(cut_layer),
             valid=True,
@@ -872,13 +874,14 @@ class HFTransformerTailPlugin:
         spec: BoundarySpec,
         **kwargs: Any,
     ) -> HFTransformerTail:
-        raw_cfg = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
+        resolved = resolve_model_dir(model_dir)
+        raw_cfg = json.loads((resolved / "config.json").read_text(encoding="utf-8"))
         self.validate_spec(spec, raw_cfg)
         dtype_name = str(spec.numerical_profile.get("dtype", "BF16"))
         dtype = kwargs.pop("dtype", _st_dtype_to_torch(dtype_name))
         kwargs.pop("cut_layer", None)
         return HFTransformerTail(
-            model_dir=model_dir,
+            model_dir=resolved,
             cut_layer=spec.cut_layer,
             dtype=dtype,
             **kwargs,

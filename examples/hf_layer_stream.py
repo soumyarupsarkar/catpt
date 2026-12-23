@@ -1,7 +1,7 @@
-"""Minimal CAT-LoRA example: 2-slot layer-streamed harvesting + suffix LoRA training on a Hugging Face model.
+"""Minimal catpt example: 2-slot layer-streamed harvesting + suffix LoRA training on a Hugging Face model.
 
-Run with:
-    uv run python examples/hf_layer_stream.py --model-dir /path/to/hf-checkpoint --cut-layer 16
+Run with a local checkpoint directory or Hugging Face Hub repo ID:
+    uv run python examples/hf_layer_stream.py --model-dir Qwen/Qwen3-32B --cut-layer 48
 """
 
 from __future__ import annotations
@@ -15,7 +15,12 @@ import catpt
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Harvest & fine-tune a Hugging Face CausalLM suffix with catpt.")
-    ap.add_argument("--model-dir", type=Path, required=True)
+    ap.add_argument(
+        "--model-dir",
+        type=str,
+        required=True,
+        help="Local checkpoint directory or Hugging Face Hub repo ID (e.g. Qwen/Qwen3-32B).",
+    )
     ap.add_argument("--cut-layer", type=int, required=True)
     ap.add_argument("--out-dir", type=Path, default=Path("./catpt_demo_out"))
     ap.add_argument("--layers-per-group", type=int, default=4)

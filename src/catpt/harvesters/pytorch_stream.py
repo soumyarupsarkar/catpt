@@ -35,6 +35,7 @@ from ..models.hf_tail import (
     _st_dtype_to_torch,
     _validate_hf_cut_invariance,
 )
+from ..registry import resolve_model_dir
 from ..spec import PlanReport, standard_hidden_spec, torch_dtype_to_st
 from ..streaming import LayerStreamRunner
 
@@ -127,7 +128,7 @@ class PyTorchStreamHarvester:
         **kwargs: Any,
     ) -> BoundaryCache:
         """Harvest frozen trunk ``0 .. cut_layer - 1`` activations into a canonical `.safetensors` cache."""
-        mdir = Path(model_dir)
+        mdir = resolve_model_dir(model_dir)
         raw_cfg = json.loads((mdir / "config.json").read_text(encoding="utf-8"))
         arch = _inspect_hf_architecture(raw_cfg)
         _validate_hf_cut_invariance(arch, int(cut_layer))

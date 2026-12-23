@@ -30,6 +30,7 @@ from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
 from ..adapter import DEEPSEEK_V41_PROFILE
 from ..exl3 import SafetensorsShardReader, bits_from_trellis_shape, exl3_matmul_from_wq, hadamard_rows, unpack_trellis
+from ..registry import resolve_model_dir
 from ..spec import BoundarySample, BoundarySpec, PlanReport, TensorSpec
 
 BF16 = torch.bfloat16
@@ -123,7 +124,8 @@ class DeepSeekV41Config:
 
     @classmethod
     def from_model_dir(cls, model_dir: str | Path) -> "DeepSeekV41Config":
-        raw = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
+        resolved = resolve_model_dir(model_dir, config_only=True)
+        raw = json.loads((resolved / "config.json").read_text(encoding="utf-8"))
         return cls.from_dict(raw)
 
 
@@ -2028,13 +2030,14 @@ class DeepSeekV41TailPlugin:
         spec: BoundarySpec,
         **kwargs: Any,
     ) -> DeepSeekV41Tail:
-        raw_cfg = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
+        resolved = resolve_model_dir(model_dir)
+        raw_cfg = json.loads((resolved / "config.json").read_text(encoding="utf-8"))
         self.validate_spec(spec, raw_cfg)
         kv_format = str(spec.numerical_profile["kv_format"])
         kwargs.pop("cut_layer", None)
         kwargs.pop("kv_format", None)
         return DeepSeekV41Tail.from_checkpoint(
-            model_dir,
+            resolved,
             cut_layer=spec.cut_layer,
             kv_format=kv_format,
             **kwargs,

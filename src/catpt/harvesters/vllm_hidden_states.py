@@ -25,6 +25,7 @@ import torch
 
 from ..cache import BoundaryCache, _validate_sample_id
 from ..models.hf_tail import HFTransformerTailPlugin, _inspect_hf_architecture, _validate_hf_cut_invariance
+from ..registry import resolve_model_dir
 from ..spec import PlanReport, standard_hidden_spec
 
 
@@ -142,7 +143,7 @@ def import_vllm_hidden_states(
     ``output_files`` maps ``sample_id -> path`` as returned by vLLM's
     ``output.kv_transfer_params``; when omitted, falls back to ``{raw_dump_dir}/{id}.safetensors``.
     """
-    mdir = Path(model_dir)
+    mdir = resolve_model_dir(model_dir, config_only=True)
     raw_cfg = json.loads((mdir / "config.json").read_text(encoding="utf-8"))
     arch = _inspect_hf_architecture(raw_cfg)
     _validate_hf_cut_invariance(arch, int(cut_layer))
