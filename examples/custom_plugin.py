@@ -1,9 +1,11 @@
-"""Self-contained runnable example: plug a custom architecture into ``catpt`` without editing ``catpt``.
+"""Self-contained runnable example: plug a custom layer-streamed architecture into ``catpt``.
 
 Defines a tiny 4-block dual-stream model carrying TWO boundary tensors
-(``hidden_states`` + ``aux_carry``), registers a custom ``BoundaryHarvester``
-and ``TailPlugin`` at runtime, and runs the full workflow on CPU in ~1 second:
-    plan -> harvest -> load_tail -> verify_parity -> 1 optimizer step -> save_peft
+(``hidden_states`` + ``aux_carry``), streams the frozen prefix one block at a
+time via ``catpt.LayerStreamRunner`` (unloading each group before loading the
+next), registers a custom ``BoundaryHarvester`` and ``TailPlugin`` with zero
+edits to ``catpt`` core, and runs end-to-end on CPU in ~1 second:
+    plan -> harvest (2-slot layer stream) -> load_tail -> verify_parity -> train -> save_peft
 
 Run directly:
     uv run python examples/custom_plugin.py
@@ -26,7 +28,8 @@ from pathlib import Path
 import tempfile
 from typing import Any
 
-from safetensors.torch import load_file, save_file
+from safetensors import safe_open
+from safetensors.torch import save_file
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -35,6 +38,7 @@ import catpt
 from catpt.adapter import StandardPEFTProfile, load_peft_adapter, save_peft_adapter
 from catpt.cache import BoundaryCache
 from catpt.spec import BoundarySample, BoundarySpec, PlanReport, TensorSpec
+from catpt.streaming import LayerStreamRunner
 
 MODEL_TYPE = "demo_dual_stream"
 SCHEMA_ID = "demo.dual_stream.v1"
@@ -65,16 +69,15 @@ class DualStreamModel(nn.Module):
         self.head = nn.Linear(hidden, vocab, bias=False)
         self.carry_dim = carry_dim
 
-    def forward_with_cut(self, input_ids: torch.Tensor, cut_layer: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        h = self.embed(input_ids.long())
-        carry = torch.zeros((input_ids.shape[0], self.carry_dim), dtype=h.dtype, device=h.device)
-        b_h = b_carry = None
-        for idx, blk in enumerate(self.blocks):
-            if idx == cut_layer:
-                b_h, b_carry = h.clone(), carry.clone()
-            h, carry = blk(h, carry)
-        assert b_h is not None and b_carry is not None
-        return b_h, b_carry, self.head(h).float()
+
+def _load_prefix_tensors(ckpt_path: Path, prefix: str) -> dict[str, torch.Tensor]:
+    """Read ONLY keys matching ``prefix`` from safetensors without loading the full model."""
+    out: dict[str, torch.Tensor] = {}
+    with safe_open(str(ckpt_path), framework="pt", device="cpu") as f:
+        for k in f.keys():
+            if k.startswith(prefix):
+                out[k[len(prefix):]] = f.get_tensor(k)
+    return out
 
 
 def make_spec(cfg: Mapping[str, Any], cut_layer: int) -> BoundarySpec:
@@ -124,19 +127,19 @@ class DualStreamTail(nn.Module):
         self.adapter_profile = ADAPTER_PROFILE
         self._state = {"enabled": True}
 
-        sd = load_file(str(model_dir / "model.safetensors"), device="cpu")
+        ckpt_file = model_dir / "model.safetensors"
         self.blocks = nn.ModuleDict()
         self._loras: dict[str, LoRALinear] = {}
         for li in range(self.cut_layer, self.num_layers):
             blk = DualStreamBlock(int(cfg["hidden_size"]), int(cfg["carry_dim"])).to(torch.bfloat16)
-            blk.load_state_dict({k[len(f"blocks.{li}."):]: v for k, v in sd.items() if k.startswith(f"blocks.{li}.")})
+            blk.load_state_dict(_load_prefix_tensors(ckpt_file, f"blocks.{li}."))
             for p in blk.parameters():
                 p.requires_grad_(False)
             blk.proj_out = LoRALinear(blk.proj_out, self._state, self.lora_r, self.lora_alpha)
             self._loras[f"blocks.{li}.proj_out"] = blk.proj_out
             self.blocks[str(li)] = blk
         self.head = nn.Linear(int(cfg["hidden_size"]), int(cfg["vocab_size"]), bias=False).to(torch.bfloat16)
-        self.head.weight.data.copy_(sd["head.weight"])
+        self.head.load_state_dict(_load_prefix_tensors(ckpt_file, "head."))
         self.head.weight.requires_grad_(False)
 
     def is_adapter_enabled(self) -> bool:
@@ -177,6 +180,8 @@ class DualStreamTail(nn.Module):
 
 
 class DualStreamHarvester:
+    """Streams frozen prefix blocks via ``LayerStreamRunner`` without holding the full model."""
+
     name, version = "demo_dual_stream_harvester", "1.0.0"
 
     def supports_config(self, config: dict[str, Any]) -> bool:
@@ -197,30 +202,95 @@ class DualStreamHarvester:
         )
 
     def harvest(
-        self, model_dir: str | Path, sequences: Iterable[dict[str, Any]], out_dir: str | Path, *, cut_layer: int, **kwargs: Any
+        self,
+        model_dir: str | Path,
+        sequences: Iterable[dict[str, Any]],
+        out_dir: str | Path,
+        *,
+        cut_layer: int,
+        layers_per_group: int = 1,
+        store_mode: str = "ram",
+        **kwargs: Any,
     ) -> BoundaryCache:
         mdir = Path(model_dir)
+        ckpt_file = mdir / "model.safetensors"
         cfg = json.loads((mdir / "config.json").read_text(encoding="utf-8"))
         spec = make_spec(cfg, cut_layer)
-        full = DualStreamModel(cfg["vocab_size"], cfg["hidden_size"], cfg["carry_dim"], cfg["num_hidden_layers"]).to(torch.bfloat16)
-        full.load_state_dict(load_file(str(mdir / "model.safetensors"), device="cpu"))
-        full.eval()
+        hidden, carry_dim, vocab = int(cfg["hidden_size"]), int(cfg["carry_dim"]), int(cfg["vocab_size"])
+        num_layers = int(cfg["num_hidden_layers"])
+
+        seq_list = [(str(s["id"]), torch.tensor(list(s["ids"]), dtype=torch.int32), bool(s.get("dump_logits"))) for s in sequences]
+        probe_ids = {sid for sid, _, dl in seq_list if dl}
+
+        # Stage 0: load ONLY embeddings; unload before first layer group.
+        embed_holder: list[nn.Embedding | None] = [nn.Embedding(vocab, hidden).to(torch.bfloat16)]
+        embed_holder[0].load_state_dict(_load_prefix_tensors(ckpt_file, "embed."))
+        embed_holder[0].eval()
+
+        def embed_fn(input_ids: torch.Tensor) -> dict[str, torch.Tensor]:
+            assert embed_holder[0] is not None
+            h = embed_holder[0](input_ids.long())
+            carry = torch.zeros((input_ids.shape[0], carry_dim), dtype=h.dtype)
+            return {"hidden_states": h, "aux_carry": carry}
+
+        def load_group(start: int, end: int) -> list[DualStreamBlock]:
+            embed_holder[0] = None  # release embeddings before loading blocks
+            blocks: list[DualStreamBlock] = []
+            for li in range(start, end):
+                blk = DualStreamBlock(hidden, carry_dim).to(torch.bfloat16)
+                blk.load_state_dict(_load_prefix_tensors(ckpt_file, f"blocks.{li}."))
+                blk.eval()
+                blocks.append(blk)
+            return blocks
+
+        def forward_group(blocks: list[DualStreamBlock], state: dict[str, torch.Tensor], _ids: torch.Tensor) -> dict[str, torch.Tensor]:
+            h, carry = state["hidden_states"], state["aux_carry"]
+            for blk in blocks:
+                h, carry = blk(h, carry)
+            return {"hidden_states": h, "aux_carry": carry}
+
+        def unload_group(blocks: list[DualStreamBlock]) -> None:
+            blocks.clear()
+
+        boundaries: dict[str, tuple[torch.Tensor, dict[str, torch.Tensor]]] = {}
+        runner = LayerStreamRunner(cut_layer=cut_layer, layers_per_group=layers_per_group, store_mode=store_mode)
+        runner.run(
+            [(sid, ids) for sid, ids, _ in seq_list],
+            embed_fn=embed_fn,
+            load_group=load_group,
+            forward_group=forward_group,
+            unload_group=unload_group,
+            on_sample_complete=lambda sid, ids, st: boundaries.__setitem__(sid, (ids, st)),
+        )
+
+        # Stream ONLY probe sequences through remaining blocks [cut_layer..L-1] + head for reference logits.
+        probe_logits: dict[str, torch.Tensor] = {}
+        if probe_ids:
+            p_states = {sid: dict(boundaries[sid][1]) for sid in probe_ids}
+            with torch.no_grad():
+                for start in range(cut_layer, num_layers, layers_per_group):
+                    group = load_group(start, min(num_layers, start + layers_per_group))
+                    for sid in probe_ids:
+                        p_states[sid] = forward_group(group, p_states[sid], boundaries[sid][0])
+                    unload_group(group)
+                head = nn.Linear(hidden, vocab, bias=False).to(torch.bfloat16)
+                head.load_state_dict(_load_prefix_tensors(ckpt_file, "head."))
+                for sid in probe_ids:
+                    probe_logits[sid] = head(p_states[sid]["hidden_states"][-1:]).float().squeeze(0)
 
         cache = BoundaryCache(out_dir)
         entries = []
-        with torch.no_grad():
-            for seq in sequences:
-                ids = torch.tensor(list(seq["ids"]), dtype=torch.int32)
-                b_h, b_carry, logits = full.forward_with_cut(ids, cut_layer)
-                entries.append(
-                    cache.save_sample(
-                        str(seq["id"]),
-                        {"input_ids": ids, "hidden_states": b_h, "aux_carry": b_carry},
-                        spec=spec,
-                        reference_logits=logits[-1] if seq.get("dump_logits") else None,
-                        reference_positions=torch.tensor([len(ids) - 1], dtype=torch.int32) if seq.get("dump_logits") else None,
-                    )
+        for sid, ids, dl in seq_list:
+            st = boundaries[sid][1]
+            entries.append(
+                cache.save_sample(
+                    sid,
+                    {"input_ids": ids, "hidden_states": st["hidden_states"], "aux_carry": st["aux_carry"]},
+                    spec=spec,
+                    reference_logits=probe_logits[sid] if dl else None,
+                    reference_positions=torch.tensor([len(ids) - 1], dtype=torch.int32) if dl else None,
                 )
+            )
         cache.finalize_manifest(spec=spec, samples=entries, model_name=MODEL_TYPE, producer=f"{self.name}@{self.version}")
         return cache
 
@@ -265,7 +335,7 @@ def main() -> None:
                 {"id": "train_0", "ids": [1, 2, 3, 4, 5, 6, 7, 8, 9]},
             ]
             plan = catpt.plan(ckpt, cut_layer=2, num_tokens=16)
-            cache = catpt.harvest(ckpt, sequences, root / "boundary_cache", cut_layer=2)
+            cache = catpt.harvest(ckpt, sequences, root / "boundary_cache", cut_layer=2, layers_per_group=1, store_mode="disk")
             tail = catpt.load_tail(ckpt, cache, lora_r=4, lora_alpha=8.0)
             parity = catpt.verify_parity(tail, cache)
             assert parity.passed
