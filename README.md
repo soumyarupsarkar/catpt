@@ -150,7 +150,7 @@ Why `ep_dp` is faster as well as half the memory: `Exl3RoutedExperts` is memory-
 
 `catpt` exports standard [PEFT LoRA](https://huggingface.co/docs/peft/developer_guides/checkpoint) directories (`adapter_model.safetensors` + `adapter_config.json` + optional `catpt_config.json` provenance sidecar):
 
-- **Hugging Face & PyTorch models (`StandardPEFTProfile`):** Preserves original full module paths (`base_model.model.model.layers.<L>.self_attn.<proj>.lora_{A,B}.weight`) so adapters load directly onto unmodified full models via `peft.PeftModel.from_pretrained` or vLLM `--lora-modules`.
+- **Hugging Face & PyTorch models (`StandardPEFTProfile`):** Preserves original full module paths (`base_model.model.model.layers.<L>.self_attn.<proj>.lora_{A,B}.weight`, or `model.language_model.layers.<L>.{self_attn,linear_attn}.<proj>` for multimodal models like `Qwen4-MoE`) so adapters load directly onto unmodified full models via `peft.PeftModel.from_pretrained` or vLLM `--lora-modules`.
 - **DeepSeek-V4.1 (`DEEPSEEK_V41_PROFILE`):** Exports `base_model.model.layers.<L>.attn.<proj>.lora_{A,B}.weight` (`BF16`) targeting `{wq_a, wq_b, wkv, wo_b}`, directly compatible with patched TensorFold (`TF_DS_LORA_OVERLAY`), Hugging Face `peft`, and vLLM ([`vllm#57245`](https://github.com/vllm-project/vllm/pull/57245); pass `--max-lora-rank 32`).
 - **Migrating legacy `v0.1.0` single-file adapters:** `uv run python -m catpt.adapter convert <legacy.safetensors> <out_peft_dir>`.
 
