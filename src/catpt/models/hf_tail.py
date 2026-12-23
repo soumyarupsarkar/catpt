@@ -755,12 +755,12 @@ class HFTransformerTail(nn.Module):
 
     def load_peft(self, adapter_dir: str | Path) -> Any:
         info, tensors = load_peft_adapter(adapter_dir, profile=self.adapter_profile)
-        has_explicit_catpt = (Path(adapter_dir) / CATPT_CONFIG_FILENAME).is_file()
-        if has_explicit_catpt and info.cut_layer != self.cut_layer:
+        has_explicit_cut = "cut_layer" in (info.catpt_config or {})
+        if has_explicit_cut and info.cut_layer != self.cut_layer:
             raise ValueError(
                 f"LoRA cut_layer mismatch in {adapter_dir}: got {info.cut_layer}, expected {self.cut_layer}"
             )
-        if not has_explicit_catpt and info.cut_layer < self.cut_layer:
+        if not has_explicit_cut and info.cut_layer < self.cut_layer:
             raise ValueError(
                 f"LoRA adapter in {adapter_dir} adapts layer {info.cut_layer} before cut_layer={self.cut_layer}"
             )
@@ -868,22 +868,34 @@ class HFTransformerTailPlugin:
                 )
             weight_estimate_source = "checkpoint_shards"
         except (FileNotFoundError, OSError):
-            tc = raw_cfg.get("text_config", raw_cfg)
-            h = int(arch["hidden_size"])
-            vocab = int(arch["vocab_size"])
-            n_tail = int(arch["num_layers"]) - int(cut_layer)
-            n_heads = int(tc.get("num_attention_heads") or 1)
-            n_kv = int(tc.get("num_key_value_heads") or n_heads)
-            head_dim = int(tc.get("head_dim") or (h // max(1, n_heads)))
-            inter = int(tc.get("intermediate_size") or (4 * h))
-            q_out = n_heads * head_dim
-            kv_out = n_kv * head_dim
-            attn_p = h * (q_out + 2 * kv_out) + q_out * h
-            mlp_p = 3 * h * inter
-            norm_p = 2 * h
-            tail_params = n_tail * (attn_p + mlp_p + norm_p) + h + h * vocab
-            tail_bytes = int(tail_params) * int(elem_b)
-            weight_estimate_source = "analytical"
+            try:
+                _, meta_model = _build_meta_hf_causal_lm(resolved)
+                tail_bytes = 0
+                for li in range(int(cut_layer), len(meta_model.model.layers)):
+                    for p in meta_model.model.layers[li].parameters():
+                        tail_bytes += p.numel() * (elem_b if p.is_floating_point() else p.element_size())
+                for p in meta_model.model.norm.parameters():
+                    tail_bytes += p.numel() * (elem_b if p.is_floating_point() else p.element_size())
+                for p in meta_model.lm_head.parameters():
+                    tail_bytes += p.numel() * (elem_b if p.is_floating_point() else p.element_size())
+                weight_estimate_source = "meta_skeleton"
+            except Exception:
+                tc = raw_cfg.get("text_config", raw_cfg)
+                h = int(arch["hidden_size"])
+                vocab = int(arch["vocab_size"])
+                n_tail = int(arch["num_layers"]) - int(cut_layer)
+                n_heads = int(tc.get("num_attention_heads") or 1)
+                n_kv = int(tc.get("num_key_value_heads") or n_heads)
+                head_dim = int(tc.get("head_dim") or (h // max(1, n_heads)))
+                inter = int(tc.get("intermediate_size") or (4 * h))
+                q_out = n_heads * head_dim
+                kv_out = n_kv * head_dim
+                attn_p = h * (q_out + 2 * kv_out) + q_out * h
+                mlp_p = 3 * h * inter
+                norm_p = 2 * h
+                tail_params = n_tail * (attn_p + mlp_p + norm_p) + h + h * vocab
+                tail_bytes = int(tail_params) * int(elem_b)
+                weight_estimate_source = "analytical"
 
         return PlanReport(
             model_dir=str(resolved),

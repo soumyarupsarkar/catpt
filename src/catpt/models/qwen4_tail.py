@@ -329,7 +329,7 @@ class _ShardedSafetensorsNGramEmbedding(nn.Module):
             if w.is_floating_point():
                 self.dtype = w.dtype
             if w.device.type != "cpu":
-                self._buffers["weight"] = w.to(device="cpu")
+                self._buffers["weight"] = torch.empty((1,), dtype=self.dtype, device="cpu")
         return self
 
     def forward(self, indices: torch.Tensor) -> torch.Tensor:
@@ -823,12 +823,12 @@ class Qwen4MoeTail(nn.Module):
 
     def load_peft(self, adapter_dir: str | Path) -> Any:
         info, tensors = load_peft_adapter(adapter_dir, profile=self.adapter_profile)
-        has_explicit_catpt = (Path(adapter_dir) / CATPT_CONFIG_FILENAME).is_file()
-        if has_explicit_catpt and info.cut_layer != self.cut_layer:
+        has_explicit_cut = "cut_layer" in (info.catpt_config or {})
+        if has_explicit_cut and info.cut_layer != self.cut_layer:
             raise ValueError(
                 f"LoRA cut_layer mismatch in {adapter_dir}: got {info.cut_layer}, expected {self.cut_layer}"
             )
-        if not has_explicit_catpt and info.cut_layer < self.cut_layer:
+        if not has_explicit_cut and info.cut_layer < self.cut_layer:
             raise ValueError(
                 f"LoRA adapter in {adapter_dir} adapts layer {info.cut_layer} before cut_layer={self.cut_layer}"
             )
@@ -940,8 +940,24 @@ class Qwen4MoeTailPlugin:
                 )
             weight_estimate_source = "checkpoint_shards"
         except (FileNotFoundError, OSError):
-            tail_bytes, cpu_ple_bytes = _estimate_qwen4_tail_bytes_analytical(arch, int(cut_layer), elem_b)
-            weight_estimate_source = "analytical"
+            try:
+                _, meta_text, _ = _build_meta_qwen4_text_model(resolved)
+                tail_bytes = 0
+                cpu_ple_bytes = 0
+                for li in range(int(cut_layer), len(meta_text.layers)):
+                    for pname, p in meta_text.layers[li].named_parameters():
+                        nb = p.numel() * (elem_b if p.is_floating_point() else p.element_size())
+                        if "ple.ple_embedding.ngram_embedding" in pname:
+                            cpu_ple_bytes += nb
+                        else:
+                            tail_bytes += nb
+                for p in meta_text.hyper_connection_mixer.parameters():
+                    tail_bytes += p.numel() * (elem_b if p.is_floating_point() else p.element_size())
+                tail_bytes += int(arch["hidden_size"]) * int(arch["vocab_size"]) * int(elem_b)
+                weight_estimate_source = "meta_skeleton"
+            except Exception:
+                tail_bytes, cpu_ple_bytes = _estimate_qwen4_tail_bytes_analytical(arch, int(cut_layer), elem_b)
+                weight_estimate_source = "analytical"
 
         ple_indices = arch["ple_layer_indices"]
         tail_types = arch["layer_types"][int(cut_layer) :]

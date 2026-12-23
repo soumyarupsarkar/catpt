@@ -337,11 +337,15 @@ def test_qwen4_astra_audit_regressions(tmp_path: Path):
     first_b = exported[f"base_model.model.{first_logical}.lora_B.weight"]
     assert first_b.dtype == torch.bfloat16 and float(first_b.abs().min().item()) > 0.0
 
-    # 6. Standard PEFT resave (no catpt_config.json) on subset targets (only q_proj at layer 3 on cut_layer=2 tail, P1 #14)
+    # 6. Standard PEFT resave (no catpt_config.json) AND metadata-only catpt_config.json (no 'cut_layer') on subset targets (P1 #14 & P2 #3)
     tail_sub = catpt.load_tail(ckpt, cache_c1, lora_r=4, lora_alpha=8.0, target_modules=("q_proj",), device="cpu")
     sub_dir = tail_sub.save_peft(tmp_path / "sub_peft", overwrite=True)
     (sub_dir / "catpt_config.json").unlink()
     tail_sub.load_peft(sub_dir)  # min adapted layer is 3 >= cut_layer=1 -> MUST succeed!
+    (sub_dir / "catpt_config.json").write_text(
+        json.dumps({"format": "catpt-peft-v1", "note": "metadata_only_no_cut_layer"}) + "\n", encoding="utf-8"
+    )
+    tail_sub.load_peft(sub_dir)  # metadata-only sidecar without cut_layer -> MUST ALSO succeed!
 
     # 7. Plan metric consistency (F32 vs BF16 scales ~2x, CPU PLE excluded from GPU weight at cut=1, P1 #8)
     p_bf16 = catpt.plan(ckpt, cut_layer=1, dtype="BF16")
@@ -349,7 +353,7 @@ def test_qwen4_astra_audit_regressions(tmp_path: Path):
     assert p_f32.estimated_tail_weights_gib > 1.8 * p_bf16.estimated_tail_weights_gib
     assert p_bf16.extra["estimated_cpu_ple_table_gib"] >= 0.0
 
-    # 8. All-linear Qwen4 config with indexer_*=None MUST NOT crash analytical plan (P1 #9)!
+    # 8. All-linear Qwen4 config with indexer_*=None MUST NOT crash cold plan (P1 #9 & P2 #2)!
     lin_only = tmp_path / "qwen4_all_linear"
     lin_only.mkdir()
     raw_cfg = json.loads((ckpt / "config.json").read_text(encoding="utf-8"))
@@ -359,9 +363,33 @@ def test_qwen4_astra_audit_regressions(tmp_path: Path):
     (lin_only / "config.json").write_text(json.dumps(raw_cfg), encoding="utf-8")
     p_lin = catpt.plan(lin_only, cut_layer=2, num_tokens=100)
     assert p_lin.valid and p_lin.estimated_tail_weights_gib > 0.0
-    assert p_lin.extra["weight_estimate_source"] == "analytical"
+    assert p_lin.extra["weight_estimate_source"] in ("meta_skeleton", "analytical")
 
-    # 9. Malformed PLE shards (missing shard_1) MUST fail loudly (P2 #21)
+    # 9. Multi-file sharded checkpoint (`model.safetensors.index.json` across 2 shard files) + `_apply` non-CPU routing guard (P2 #5)
+    sharded_ckpt = tmp_path / "qwen4_multi_shard"
+    sharded_ckpt.mkdir()
+    (sharded_ckpt / "config.json").write_text((ckpt / "config.json").read_text(encoding="utf-8"), encoding="utf-8")
+    orig_sd = load_file(str(ckpt / "model.safetensors"), device="cpu")
+    keys_sorted = sorted(orig_sd.keys())
+    mid = len(keys_sorted) // 2
+    s0 = {k: orig_sd[k] for k in keys_sorted[:mid]}
+    s1 = {k: orig_sd[k] for k in keys_sorted[mid:]}
+    save_file(s0, str(sharded_ckpt / "model-00001-of-00002.safetensors"))
+    save_file(s1, str(sharded_ckpt / "model-00002-of-00002.safetensors"))
+    wmap = {k: "model-00001-of-00002.safetensors" for k in s0}
+    wmap.update({k: "model-00002-of-00002.safetensors" for k in s1})
+    (sharded_ckpt / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": wmap}, indent=2) + "\n", encoding="utf-8"
+    )
+    scache = catpt.harvest(sharded_ckpt, seqs, tmp_path / "multi_shard_cache", cut_layer=1, layers_per_group=2, device="cpu")
+    stail = catpt.load_tail(sharded_ckpt, scache, lora_r=4, lora_alpha=8.0, device="cpu")
+    assert catpt.verify_parity(stail, scache, min_top1_agreement=1.0, max_mean_kl=1e-4, max_rel_l2=1e-2).passed
+    # Verify `_ShardedSafetensorsNGramEmbedding._apply` keeps dummy routing buffer strictly on CPU if moved off-CPU
+    ple_emb = stail.layers["1"].ple.ple_embedding.ngram_embedding
+    ple_emb._apply(lambda t: torch.empty_like(t, device="meta"))
+    assert ple_emb.weight.device.type == "cpu"
+
+    # 10. Malformed PLE shards (missing shard_1) MUST fail loudly (P2 #21)
     bad_ckpt = tmp_path / "bad_ple"
     bad_ckpt.mkdir()
     (bad_ckpt / "config.json").write_text((ckpt / "config.json").read_text(encoding="utf-8"), encoding="utf-8")

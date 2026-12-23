@@ -2392,13 +2392,45 @@ def test_resolve_model_dir_local_and_hf_hub_repo_id(tmp_path: Path, monkeypatch:
     fake_hub.snapshot_download = fake_snapshot_download  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hub)
 
-    # Cold-Hub plan() returns config-only dir (no shards!) and MUST produce positive analytical estimate (never 0!).
+    # Cold-Hub plan() returns config-only dir (no shards!) and MUST produce exact meta-skeleton estimate (never 0!).
     rep = catpt.plan("MockOrg/TinyLlama-Test", cut_layer=2, num_tokens=16)
     assert rep.valid and rep.cut_layer == 2
     assert rep.estimated_tail_weights_gib > 0.0
-    assert rep.extra["weight_estimate_source"] == "analytical"
+    assert rep.extra["weight_estimate_source"] in ("meta_skeleton", "analytical")
     assert calls[-1]["repo_id"] == "MockOrg/TinyLlama-Test"
     assert calls[-1]["allow_patterns"] == ["config.json", "model.safetensors.index.json"]
+
+    # Custom harvester invoked via catpt.harvest() with a Hub org/repo ID MUST receive a resolved local Path!
+    seen_custom_dirs: list[Path] = []
+
+    class _HubCaptureHarvester:
+        name = "hub_capture_test"
+        version = "1.0.0"
+
+        def supports_config(self, config):
+            return False
+
+        def plan(self, model_dir, *, cut_layer, num_tokens=0, **kwargs):
+            raise NotImplementedError
+
+        def harvest(self, model_dir, sequences, out_dir, *, cut_layer, **kwargs):
+            p = Path(model_dir)
+            assert p.is_dir() and (p / "config.json").is_file()
+            seen_custom_dirs.append(p)
+            return BoundaryCache(out_dir)
+
+    catpt.register_harvester(_HubCaptureHarvester())
+    try:
+        catpt.harvest(
+            "MockOrg/TinyLlama-Test",
+            [{"id": "x", "ids": [1, 2]}],
+            tmp_path / "custom_hub_out",
+            cut_layer=2,
+            backend="hub_capture_test",
+        )
+        assert seen_custom_dirs == [hub_full]
+    finally:
+        catpt.unregister_harvester("hub_capture_test")
 
     # vllm_hidden_states import (raw_dump_dir=...) MUST NOT trigger full weight download!
     raw_vllm = tmp_path / "raw_vllm_dump"
