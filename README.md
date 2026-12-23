@@ -22,7 +22,7 @@ uv add "catpt[hf] @ git+https://github.com/soumyarupsarkar/catpt.git"   # includ
 uv add "catpt @ git+https://github.com/soumyarupsarkar/catpt.git"
 ```
 
-With a 16 GB GPU, we can serve low-bit (`~2.5 bpw` EXL3 or FITQ2) quantizations of **`Qwen/Qwen4-35B-A3B`**, but we cannot post-train it: standard BF16 LoRA needs `~75–85 GiB` of VRAM, and even 4-bit QLoRA needs `~25–35 GiB`. With `catpt`, we train the last 4 layers of 40 (`cut_layer=36`), cutting tail weights to **`7.3 GiB`** (`~10–12 GiB` total VRAM) so it fits comfortably on that same 16 GB GPU:
+With a 16 GB GPU, we can serve low-bit (`~2.5 bpw` EXL3 or FITQ2) quantizations of **`Qwen/Qwen4-35B-A3B`**, but we cannot post-train it: standard BF16 LoRA needs `~75–85 GiB` of VRAM, and even 4-bit QLoRA needs `~25–35 GiB`. With `catpt`, we train the last 4 layers of 40 (`cut_layer=36`), cutting tail weights to **`7.3 GiB`** (`~10–12 GiB` total VRAM) and letting us post-train it however we'd like, entirely locally:
 
 ```python
 import torch
