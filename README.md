@@ -162,7 +162,7 @@ Why `ep_dp` is faster as well as half the memory: `Exl3RoutedExperts` is memory-
 
 - **Hugging Face & PyTorch models (`StandardPEFTProfile`):** Preserves original full module paths (`base_model.model.model.layers.<L>.self_attn.<proj>.lora_{A,B}.weight`, or `model.language_model.layers.<L>.{self_attn,linear_attn}.<proj>` for multimodal models like `Qwen4-MoE`) so adapters load directly onto unmodified full models via `peft.PeftModel.from_pretrained` or vLLM `--lora-modules`.
 - **DeepSeek-V4.1 (`DEEPSEEK_V41_PROFILE`):** Exports `base_model.model.layers.<L>.attn.<proj>.lora_{A,B}.weight` (`BF16`) targeting `{wq_a, wq_b, wkv, wo_b}`, directly compatible with patched TensorFold (`TF_DS_LORA_OVERLAY`), Hugging Face `peft`, and vLLM ([`vllm#57245`](https://github.com/vllm-project/vllm/pull/57245); pass `--max-lora-rank 32`).
-- **Migrating legacy `v0.1.0` single-file adapters:** `uv run python -m catpt.adapter convert <legacy.safetensors> <out_peft_dir>`.
+- **Migrating legacy `v0.1.0` single-file adapters:** `uv run python -m catpt.adapter convert ./final_lora.safetensors ./peft_dir`.
 
 ---
 
@@ -179,7 +179,7 @@ uv run pytest -v
 The TensorFold Zig patches are split so serving users never need training/dump code, and use the reserved `9000+` numbering range so they never collide with Mia's upstream `00xx`/`01xx` series:
 
 - **Mia's [`DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks) (`v1.5.0`, `TP=2`, tested & benchmarked):**
-  - *Serving only:* Copy [`patches/mia-1214/9000-dsv41-lora-serving.patch`](patches/mia-1214/9000-dsv41-lora-serving.patch) into `zig/patches-upstream/` and apply [`patches/mia-1214/start-sh-lora-overlay.patch`](patches/mia-1214/start-sh-lora-overlay.patch) to `start.sh`. Run `DERISKED=1 LORA_OVERLAY=/path/to/peft_dir ./start.sh restart`.
+  - *Serving only:* Copy [`patches/mia-1214/9000-dsv41-lora-serving.patch`](patches/mia-1214/9000-dsv41-lora-serving.patch) into `zig/patches-upstream/` and apply [`patches/mia-1214/start-sh-lora-overlay.patch`](patches/mia-1214/start-sh-lora-overlay.patch) to `start.sh`. Run `DERISKED=1 LORA_OVERLAY="$HOME/models/DeepSeek-V4.1-Flash-1214-DERISKED-Penance" ./start.sh restart`.
   - *Training boundary dump:* Also copy [`patches/mia-1214/9001-dsv41-cat-dump.patch`](patches/mia-1214/9001-dsv41-cat-dump.patch) into `zig/patches-upstream/` (stacks cleanly on `9000`) to add `tf-dsv41 cat-dump` emitting canonical `.safetensors` boundary files + `.logits.safetensors` reference probes + `producer.json` at cuts `20, 24, 28, 32, 36` or post-Engram `15..19`.
 - **Mia's [`DeepSeek-V4.1-Flash-1214-One-DGX-Spark`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark) (`b08c3201e943`, `TP=1`, `1.55 bpw`, offline-verified):**
   - Copy [`patches/mia-1214-one-spark/9000-dsv41-lora-serving.patch`](patches/mia-1214-one-spark/9000-dsv41-lora-serving.patch) into `zig/patches-upstream/` and apply [`patches/mia-1214-one-spark/start-sh-lora-overlay.patch`](patches/mia-1214-one-spark/start-sh-lora-overlay.patch) to `start.sh`.
