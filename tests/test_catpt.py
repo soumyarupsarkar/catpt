@@ -2486,3 +2486,191 @@ def test_resolve_model_dir_local_and_hf_hub_repo_id(tmp_path: Path, monkeypatch:
     assert "allow_patterns" not in calls[-1]
     tail = catpt.load_tail("MockOrg/TinyLlama-Test", cache, lora_r=4, lora_alpha=8.0)
     assert catpt.verify_parity(tail, cache).passed
+
+
+def test_pytorch_stream_disk_persists_non_probes_immediately(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression: PyTorchStreamHarvester must persist non-probe samples immediately in on_complete() rather than buffering the full dataset in RAM."""
+    from catpt.cache import BoundaryCache
+
+    ckpt_dir, _ = _save_tiny_llama_checkpoint(tmp_path / "llama_disk_stream", tie_word_embeddings=False, num_layers=4)
+    seqs = [
+        {"id": "train_0", "ids": [3, 14, 27, 40, 55, 68]},
+        {"id": "probe_0", "ids": [1, 15, 29, 42, 7, 13], "dump_logits": True},
+        {"id": "train_1", "ids": [9, 18, 22, 31, 44, 51]},
+    ]
+    out_dir = tmp_path / "disk_cache"
+    events: list[tuple[str, str, bool]] = []
+    orig_save = BoundaryCache.save_sample
+    orig_finalize = BoundaryCache.finalize_manifest
+
+    def spy_save(self, sample_id, tensors, **kwargs):
+        # Record exact order of persistence AND whether manifest.json already exists
+        events.append(("save", str(sample_id), self.manifest_path.is_file()))
+        return orig_save(self, sample_id, tensors, **kwargs)
+
+    def spy_finalize(self, **kwargs):
+        events.append(("finalize", "", self.manifest_path.is_file()))
+        return orig_finalize(self, **kwargs)
+
+    monkeypatch.setattr(BoundaryCache, "save_sample", spy_save)
+    monkeypatch.setattr(BoundaryCache, "finalize_manifest", spy_finalize)
+
+    # Also verify non-probe files are already written to disk BEFORE probe tail streaming runs
+    disk_seen_before_tail: dict[str, bool] = {}
+    orig_run_layer = None
+    from catpt.harvesters import pytorch_stream as ps_mod
+
+    orig_run_layer = ps_mod._run_hf_decoder_layer
+
+    def spy_run_layer(layer, *args, **kwargs):
+        if getattr(layer.self_attn, "layer_idx", -1) == 2 and not disk_seen_before_tail:
+            disk_seen_before_tail["train_0"] = (out_dir / "samples" / "train_0.safetensors").is_file()
+            disk_seen_before_tail["train_1"] = (out_dir / "samples" / "train_1.safetensors").is_file()
+            disk_seen_before_tail["probe_0"] = (out_dir / "samples" / "probe_0.safetensors").is_file()
+            disk_seen_before_tail["manifest"] = (out_dir / "manifest.json").is_file()
+        return orig_run_layer(layer, *args, **kwargs)
+
+    monkeypatch.setattr(ps_mod, "_run_hf_decoder_layer", spy_run_layer)
+
+    cache = catpt.harvest(
+        ckpt_dir,
+        seqs,
+        out_dir,
+        cut_layer=2,
+        backend="pytorch_stream",
+        layers_per_group=1,
+        store_mode="disk",
+        device="cpu",
+        provenance={"checkpoint_provenance": {"ckpt": "llama-tiny"}},
+    )
+    # Non-probe samples MUST be persisted BEFORE tail probe pass (layer 2) and BEFORE probe_0 / finalize
+    assert disk_seen_before_tail == {
+        "train_0": True,
+        "train_1": True,
+        "probe_0": False,
+        "manifest": False,
+    }
+    assert events == [
+        ("save", "train_0", False),
+        ("save", "train_1", False),
+        ("save", "probe_0", False),
+        ("finalize", "", False),
+    ]
+    # Also validates general provenance={"checkpoint_provenance": ...} passes verify_manifest cleanly
+    cache.verify_manifest(expected_cut_layer=2, require_producer_verified=True)
+    tail = catpt.load_tail(ckpt_dir, cache, lora_r=4, lora_alpha=8.0, device="cpu")
+    rep = catpt.verify_parity(tail, cache)
+    assert rep.passed and rep.max_abs_diff < 1e-4
+
+
+def test_boundary_cache_provenance_consistency_and_conflict_rejection(tmp_path: Path) -> None:
+    """Regression: finalize_manifest() and index_safetensors_dir() must keep provenance consistent across manifest.json & producer.json and reject conflicts pre-publication."""
+    spec = standard_hidden_spec(cut_layer=2, hidden_size=8, dtype="BF16")
+    ids = torch.tensor([1, 2, 3], dtype=torch.int32)
+    h = torch.ones(3, 8, dtype=torch.bfloat16)
+    ckpt_a = {"weights_sha256": "aaa"}
+    ckpt_b = {"weights_sha256": "bbb"}
+    ov_a = {"overlay_sha256": "111"}
+    ov_b = {"overlay_sha256": "222"}
+
+    # 1. Passing checkpoint_provenance & overlay_provenance ONLY via provenance={} must write both to producer.json & pass verify_manifest()
+    c1 = BoundaryCache(tmp_path / "prov_dict_only")
+    e1 = c1.save_sample("s0", {"input_ids": ids, "hidden_states": h}, spec=spec)
+    mf1 = c1.finalize_manifest(
+        spec=spec,
+        samples=[e1],
+        model_name="m",
+        producer="u",
+        provenance={"checkpoint_provenance": ckpt_a, "overlay_provenance": ov_a, "custom_tag": "ok"},
+    )
+    prod1 = c1.read_producer_metadata()
+    assert prod1 is not None
+    assert prod1["checkpoint_provenance"] == ckpt_a
+    assert prod1["overlay_provenance"] == ov_a
+    assert mf1["provenance"]["checkpoint_provenance"] == ckpt_a
+    assert mf1["provenance"]["overlay_provenance"] == ov_a
+    c1.verify_manifest(
+        expected_spec=spec,
+        expected_provenance={"checkpoint_provenance": ckpt_a, "overlay_provenance": ov_a, "custom_tag": "ok"},
+        require_producer_verified=True,
+    )
+
+    # 2. Matching explicit + provenance dict values succeed cleanly
+    c2 = BoundaryCache(tmp_path / "prov_matching")
+    e2 = c2.save_sample("s0", {"input_ids": ids, "hidden_states": h}, spec=spec)
+    c2.finalize_manifest(
+        spec=spec,
+        samples=[e2],
+        model_name="m",
+        producer="u",
+        checkpoint_provenance=ckpt_a,
+        overlay_provenance=ov_a,
+        provenance={"checkpoint_provenance": ckpt_a, "overlay_provenance": ov_a},
+    )
+    c2.verify_manifest(expected_spec=spec, require_producer_verified=True)
+
+    # 3. Conflicting explicit vs provenance dict MUST fail BEFORE pruning files or writing producer.json/manifest.json
+    c3 = BoundaryCache(tmp_path / "prov_conflict")
+    e3 = c3.save_sample("s0", {"input_ids": ids, "hidden_states": h}, spec=spec)
+    sentinel = c3.samples_dir / "unreferenced_sentinel.safetensors"
+    save_file({"input_ids": ids, "hidden_states": h}, str(sentinel))
+    with pytest.raises(ValueError, match="Conflicting checkpoint_provenance"):
+        c3.finalize_manifest(
+            spec=spec,
+            samples=[e3],
+            model_name="m",
+            producer="u",
+            checkpoint_provenance=ckpt_a,
+            provenance={"checkpoint_provenance": ckpt_b},
+        )
+    assert sentinel.is_file(), "Conflicting finalize_manifest must not prune files before failing"
+    assert not c3.producer_path.exists()
+    assert not c3.manifest_path.exists()
+
+    with pytest.raises(ValueError, match="Conflicting overlay_provenance"):
+        c3.finalize_manifest(
+            spec=spec,
+            samples=[e3],
+            model_name="m",
+            producer="u",
+            overlay_provenance=ov_a,
+            provenance={"overlay_provenance": ov_b},
+        )
+    assert sentinel.is_file()
+    assert not c3.producer_path.exists()
+    assert not c3.manifest_path.exists()
+
+    # 4. index_safetensors_dir() also rejects conflicting expected_* vs provenance dict & populates manifest provenance consistently
+    c4 = BoundaryCache(tmp_path / "idx_prov")
+    c4.save_sample("s0", {"input_ids": ids, "hidden_states": h}, spec=spec)
+    c4.write_producer_metadata(
+        cut_layer=2,
+        producer="ext",
+        boundary_spec=spec,
+        checkpoint_provenance=ckpt_a,
+        overlay_provenance=ov_a,
+    )
+    with pytest.raises(ValueError, match="Conflicting checkpoint_provenance"):
+        c4.index_safetensors_dir(
+            spec=spec,
+            model_name="m",
+            expected_checkpoint_provenance=ckpt_a,
+            provenance={"checkpoint_provenance": ckpt_b},
+            require_producer=True,
+        )
+    with pytest.raises(ValueError, match="Conflicting overlay_provenance"):
+        c4.index_safetensors_dir(
+            spec=spec,
+            model_name="m",
+            expected_overlay_provenance=ov_a,
+            provenance={"overlay_provenance": ov_b},
+            require_producer=True,
+        )
+    c4.index_safetensors_dir(
+        spec=spec,
+        model_name="m",
+        expected_checkpoint_provenance=ckpt_a,
+        expected_overlay_provenance=ov_a,
+        require_producer=True,
+    )
+    c4.verify_manifest(expected_spec=spec, require_producer_verified=True)

@@ -576,6 +576,26 @@ class BoundaryCache:
 
         return entry
 
+    @staticmethod
+    def _resolve_provenance_field(
+        *,
+        key: str,
+        explicit: dict[str, Any] | None,
+        provenance_dict: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Resolve a provenance field consistently from explicit arg + general provenance dict."""
+        has_in_dict = key in provenance_dict and provenance_dict[key] is not None
+        dict_val = provenance_dict.get(key) if has_in_dict else None
+        if explicit is not None and has_in_dict and explicit != dict_val:
+            raise ValueError(
+                f"Conflicting {key}: explicit argument {explicit!r} disagrees with "
+                f"provenance[{key!r}]={dict_val!r}"
+            )
+        eff = explicit if explicit is not None else dict_val
+        if eff is not None:
+            provenance_dict[key] = eff
+        return eff
+
     def finalize_manifest(
         self,
         *,
@@ -591,6 +611,18 @@ class BoundaryCache:
     ) -> dict[str, Any]:
         """Prune unreferenced sample/logits files, then atomically publish ``producer.json`` and ``manifest.json`` LAST."""
         self._require_writable("finalize_manifest")
+        # Resolve & validate provenance BEFORE pruning or writing any files on disk.
+        eff_prov = dict(provenance or {})
+        eff_ckpt = self._resolve_provenance_field(
+            key="checkpoint_provenance",
+            explicit=checkpoint_provenance,
+            provenance_dict=eff_prov,
+        )
+        eff_ov = self._resolve_provenance_field(
+            key="overlay_provenance",
+            explicit=overlay_provenance,
+            provenance_dict=eff_prov,
+        )
         keep_files: set[str] = set()
         for s in samples:
             if s.get("file"):
@@ -601,11 +633,6 @@ class BoundaryCache:
         for p, rel in list(boundaries.values()) + list(logits.values()):
             if rel not in keep_files:
                 p.unlink(missing_ok=True)
-        eff_prov = dict(provenance or {})
-        if checkpoint_provenance is not None:
-            eff_prov.setdefault("checkpoint_provenance", checkpoint_provenance)
-        if overlay_provenance is not None:
-            eff_prov.setdefault("overlay_provenance", overlay_provenance)
         eff_fp = run_fingerprint or compute_run_fingerprint(
             cut_layer=spec.cut_layer,
             spec_sha256=spec.spec_sha256(),
@@ -615,8 +642,8 @@ class BoundaryCache:
             cut_layer=spec.cut_layer,
             producer=producer,
             boundary_spec=spec,
-            checkpoint_provenance=checkpoint_provenance,
-            overlay_provenance=overlay_provenance,
+            checkpoint_provenance=eff_ckpt,
+            overlay_provenance=eff_ov,
             extra=extra,
             overwrite=True,
         )
@@ -658,6 +685,16 @@ class BoundaryCache:
         """Validate & index an externally dumped `.safetensors` directory (e.g. Zig or vLLM)."""
         self._require_writable("index_safetensors_dir")
         eff_prov = dict(provenance or {})
+        eff_ckpt = self._resolve_provenance_field(
+            key="checkpoint_provenance",
+            explicit=expected_checkpoint_provenance,
+            provenance_dict=eff_prov,
+        )
+        eff_ov = self._resolve_provenance_field(
+            key="overlay_provenance",
+            explicit=expected_overlay_provenance,
+            provenance_dict=eff_prov,
+        )
         eff_fp = run_fingerprint or compute_run_fingerprint(
             cut_layer=spec.cut_layer,
             spec_sha256=spec.spec_sha256(),
@@ -711,27 +748,17 @@ class BoundaryCache:
                         f"{prod_spec.schema_id} ({prod_spec.spec_sha256()[:12]}) != "
                         f"{spec.schema_id} ({spec.spec_sha256()[:12]})"
                     )
-            ckpt_check = (
-                expected_checkpoint_provenance
-                if expected_checkpoint_provenance is not None
-                else eff_prov.get("checkpoint_provenance")
-            )
-            if ckpt_check is not None:
-                if prod.get("checkpoint_provenance") != ckpt_check:
+            if eff_ckpt is not None:
+                if prod.get("checkpoint_provenance") != eff_ckpt:
                     raise ValueError(
                         f"{PRODUCER_FILENAME} checkpoint_provenance mismatch: "
-                        f"got {prod.get('checkpoint_provenance')!r}, expected {ckpt_check!r}"
+                        f"got {prod.get('checkpoint_provenance')!r}, expected {eff_ckpt!r}"
                     )
-            ov_check = (
-                expected_overlay_provenance
-                if expected_overlay_provenance is not None
-                else eff_prov.get("overlay_provenance")
-            )
-            if ov_check is not None:
-                if prod.get("overlay_provenance") != ov_check:
+            if eff_ov is not None:
+                if prod.get("overlay_provenance") != eff_ov:
                     raise ValueError(
                         f"{PRODUCER_FILENAME} overlay_provenance mismatch: "
-                        f"got {prod.get('overlay_provenance')!r}, expected {ov_check!r}"
+                        f"got {prod.get('overlay_provenance')!r}, expected {eff_ov!r}"
                     )
 
         prod_samples = (prod or {}).get("sample_files") or {}

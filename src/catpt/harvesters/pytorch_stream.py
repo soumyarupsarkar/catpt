@@ -160,7 +160,8 @@ class PyTorchStreamHarvester:
                 f"BoundaryCache at {out_dir} already has a finalized manifest.json; "
                 "pass overwrite=True or harvest into a fresh directory"
             )
-        saved_boundaries: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        probe_boundaries: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        entries_by_id: dict[str, dict[str, Any]] = {}
 
         with _ShardTensorLoader(mdir) as loader:
             # Stage 0: load ONLY embed_tokens (kept ONLY in embed_holder so clearing releases it completely!).
@@ -242,10 +243,17 @@ class PyTorchStreamHarvester:
                 handle.rotary_emb = None
 
             def on_complete(sid: str, ids: torch.Tensor, final_state: dict[str, torch.Tensor]) -> None:
-                saved_boundaries[sid] = (
-                    ids.detach().to("cpu", dtype=torch.int32).contiguous(),
-                    final_state["hidden_states"].detach().to("cpu", dtype=torch_dtype).contiguous(),
-                )
+                ids_cpu = ids.detach().to("cpu", dtype=torch.int32).contiguous()
+                h_cpu = final_state["hidden_states"].detach().to("cpu", dtype=torch_dtype).contiguous()
+                if sid in probe_meta:
+                    probe_boundaries[sid] = (ids_cpu, h_cpu)
+                else:
+                    entries_by_id[sid] = cache.save_sample(
+                        sid,
+                        {"input_ids": ids_cpu, "hidden_states": h_cpu},
+                        spec=spec,
+                        overwrite=overwrite,
+                    )
 
             runner = LayerStreamRunner(
                 cut_layer=int(cut_layer),
@@ -269,7 +277,7 @@ class PyTorchStreamHarvester:
             probe_logits: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
             if probe_meta:
                 probe_states: dict[str, torch.Tensor] = {
-                    sid: saved_boundaries[sid][1] for sid in probe_meta
+                    sid: probe_boundaries[sid][1] for sid in probe_meta
                 }
                 for start in range(int(cut_layer), arch["num_layers"], max(1, int(layers_per_group))):
                     end = min(arch["num_layers"], start + max(1, int(layers_per_group)))
@@ -277,7 +285,7 @@ class PyTorchStreamHarvester:
                     try:
                         with torch.no_grad():
                             for sid in probe_meta:
-                                ids_cpu = saved_boundaries[sid][0]
+                                ids_cpu = probe_boundaries[sid][0]
                                 out_st = forward_group(handle, {"hidden_states": probe_states[sid]}, ids_cpu)
                                 probe_states[sid] = out_st["hidden_states"].detach().to("cpu").contiguous()
                     finally:
@@ -327,12 +335,11 @@ class PyTorchStreamHarvester:
                 del norm, lm_head
                 gc.collect()
 
-        # Publish every boundary sample atomically, then finalize producer.json + manifest.json LAST!
-        entries: list[dict[str, Any]] = []
-        for sid, ids, _, _ in norm_seqs:
-            ids_t, h_t = saved_boundaries[sid]
-            ref_lg, ref_pos = probe_logits.get(sid, (None, None))
-            entry = cache.save_sample(
+        # Persist probe samples (non-probes were already written & released in on_complete), then finalize LAST!
+        for sid in probe_meta:
+            ids_t, h_t = probe_boundaries[sid]
+            ref_lg, ref_pos = probe_logits[sid]
+            entries_by_id[sid] = cache.save_sample(
                 sid,
                 {"input_ids": ids_t, "hidden_states": h_t},
                 spec=spec,
@@ -340,7 +347,8 @@ class PyTorchStreamHarvester:
                 reference_positions=ref_pos,
                 overwrite=overwrite,
             )
-            entries.append(entry)
+        probe_boundaries.clear()
+        entries = [entries_by_id[sid] for sid, _, _, _ in norm_seqs]
 
         cache.finalize_manifest(
             spec=spec,
