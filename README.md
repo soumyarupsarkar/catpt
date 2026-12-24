@@ -8,7 +8,7 @@ Building on selective layer freezing, `catpt` makes it easy to cache activations
 
 ![catpt architecture comparing cached-activation tail training against full and tail-only LoRA](assets/cat_architecture.png)
 
-*Demonstrated on **`DeepSeek-V4.1-Flash-1214`** (`199 GiB` quantized checkpoint trained across 2× DGX Spark at `cut_layer=15`, last 25/40 layers, `65.5 GiB` resident / `93.2 GiB` peak each), cutting AgentDojo Banner compromises from **`135 → 0 / 949`** (`44.8×` fewer across Banner + Direct, `179 → 4 / 1,898`) and `SEP user/tool` ASR **`11.8×`** (`84.1% → 7.1%`) with unchanged benign utility (`91/97`). See [systems summary](#systems--scaling-deepseek-v41-flash-1214) or the [full case study](docs/CASE_STUDY_DEEPSEEK.md).*
+*Demonstrated on **`DeepSeek-V4.1-Flash-1214`** (`199 GiB` quantized checkpoint trained across 2× DGX Spark at `cut_layer=15`, last 25/40 layers, `65.5 GiB` resident / `93.2 GiB` peak each). See the [full case study](docs/CASE_STUDY_DEEPSEEK.md).*
 
 ---
 
