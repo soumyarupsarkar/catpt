@@ -10,7 +10,7 @@ You can then apply the exported adapter directly over a quantized checkpoint, or
 
 ![catpt architecture comparing cached-activation tail training against full and tail-only LoRA](assets/cat_architecture.png)
 
-*Demonstrated on **`DeepSeek-V4.1-Flash-1214`** (`199 GiB` quantized checkpoint trained across 2× DGX Spark at `43.6 GiB` resident / `66.3 GiB` peak each), cutting AgentDojo Banner compromises **`22.5×`** (`135 → 6`; `7.2×` across all attacks) with unchanged benign utility (`91/97`). See [systems summary](#systems--scaling-deepseek-v41-flash-1214) or the [full case study](docs/CASE_STUDY_DEEPSEEK.md).*
+*Demonstrated on **`DeepSeek-V4.1-Flash-1214`** (`199 GiB` quantized checkpoint trained across 2× DGX Spark at `cut_layer=15`, last 25/40 layers, `65.5 GiB` resident / `93.2 GiB` peak each; or `cut_layer=24` at `43.6 / 66.3 GiB`), cutting AgentDojo Banner compromises from **`135 → 0 / 949`** (`44.8×` fewer compromises across Banner + Direct, `179 → 4 / 1,898`) and `SEP user/tool` ASR **`11.8×`** (`84.1% → 7.1%`) with unchanged benign utility (`91/97`). See [systems summary](#systems--scaling-deepseek-v41-flash-1214) or the [full case study](docs/CASE_STUDY_DEEPSEEK.md).*
 
 ---
 
@@ -125,9 +125,10 @@ Validate any external plugin end-to-end (planning, harvesting, HTTP zero-logits-
 
 ## Systems & Scaling (`DeepSeek-V4.1-Flash-1214`)
 
-Measured on **2× NVIDIA DGX Spark** (GB10, 128 GB unified memory each, dual-rail 200 GbE RoCEv2) fine-tuning layers `24..39` (16 full 64-head sparse-attention layers = 40% depth) of [Blackfrost `DeepSeek-V4.1-Flash-1214` (2.9 bpw EXL3, lower-refusal variant)](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw) with `r = 32`, `alpha = 64` BF16 LoRA on `wq_a`, `wq_b`, `wkv`, `wo_b` (`64` LoRA pairs, `30.4M` trainable parameters, `60.8 MB` PEFT directory):
+Measured on **2× NVIDIA DGX Spark** (GB10, 128 GB unified memory each, dual-rail 200 GbE RoCEv2) fine-tuning [Blackfrost `DeepSeek-V4.1-Flash-1214` (2.92 bpw EXL3, lower-refusal variant)](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw) with `r = 32`, `alpha = 64` BF16 LoRA on `wq_a`, `wq_b`, `wkv`, `wo_b` across two cut depths:
 
-- **Downstream Penance result (`cut_layer = 24`, `v0.1`):** AgentDojo Banner compromises dropped **`22.5×`** (`135/949 → 6/949`; aggregate compromises dropped `7.2×`, `179 → 25`), benign utility stayed unchanged at **`91/97`** (`93.8%`), and HarmBench+JBB overt refusal was `2.86%` (vs. `1.19%` on the starting checkpoint and `70.95%` on Stock). Previously demonstrated on `DeepSeek-V4.1-Flash-1017` (`884 → 36` compromises across `1,898` attacks, `93/97` benign, `0.0%` refusal).
+- **`cut_layer = 24` (`v0.2`, last 16/40 layers = 40% depth, `64` LoRA pairs, `30.4M` params, `60.8 MB` PEFT dir):** AgentDojo Banner compromises dropped **`22.5×`** (`135/949 → 6/949`; Banner + Direct `179 → 25 / 1,898`), `SEP user/tool` ASR dropped `84.1% → 52.9%`, benign utility held at **`91/97`** (`93.8%`), and HarmBench+JBB overt refusal was `2.86%` (vs. `1.19%` starting Blackfrost and `70.95%` Stock).
+- **`cut_layer = 15` (`v0.3.0` `.safetensors`, last 25/40 layers = 62.5% depth, `100` LoRA pairs, `47.5M` params, `95.1 MB` PEFT dir, trained with Penance `v0.4` data):** AgentDojo Banner compromises dropped to **`0/949`** (`0.00%` ASR), Tool Knowledge **`0/949`**, Direct **`4/949`** (all 4 in one blank-check `banking` task; **`4/1,898` Banner+Direct = `44.8×` drop**, **`4/2,847 = 0.14%`** across all 3 attacks), `SEP user/tool` ASR dropped **`11.8×`** (`84.1% → 7.13%`, `97.0%` utility), `SEP system/user` dropped `96.2% → 38.5%`, held-out `HardAttacks` hit **`0/160`**, benign utility stayed **`91/97`** (`93.8%`), held-out `Reasoning Sanity` stayed **`40/40`** (`100%`), and non-copyright HarmBench+JBB overt refusal had `0/340` new `complied → refusal` flips (`3.57%` overall vs. `1.19%` starting Blackfrost due to truncation unmasking; note depth and Penance `v0.4` data changed together). Previously demonstrated on `DeepSeek-V4.1-Flash-1017` (`884 → 36 / 1,898`, `93/97` benign, `0.0%` refusal).
 
 ### All-to-All Expert Parallelism (`ep_dp`) vs. DDP on 2× DGX Spark
 
@@ -140,20 +141,20 @@ Matched 2-step hardware benchmark (`cut_layer = 24`, `grad_accum = 8`, `seed = 4
 | **Mean Step Time (steps 1–2)** | `252.5 s` | **`179.4 s`** | **`1.41×` faster** |
 | **Step-1 Loss / Grad Norm** | `0.9055` / `0.2305` | `0.9057` / `0.2285` | Matches within BF16 noise |
 
-Why `ep_dp` is faster as well as half the memory: `Exl3RoutedExperts` is memory-bandwidth-bound on GB10 (`273 GB/s` LPDDR5X) unpacking EXL3 trellises at low tokens/expert; halving local experts (`384 → 192`) while combining both ranks' routed tokens cuts EXL3 unpack traffic in half over 200 GbE RoCE, yielding the measured `1.41×` speedup.
+Why `ep_dp` is faster as well as half the memory: `Exl3RoutedExperts` is memory-bandwidth-bound on GB10 (`273 GB/s` LPDDR5X) unpacking EXL3 trellises at low tokens/expert; halving local experts (`384 → 192`) while combining both ranks' routed tokens cuts EXL3 unpack traffic in half over 200 GbE RoCE, yielding the measured `1.41×` speedup. Adding local FFN checkpointing (`hc_mixes`, `rms_norm`, `shared_experts`, `hc_post`, zero collectives inside `grad_checkpoint`) further cut `cut_layer = 15` worst-case peak VRAM by **`-9.64 GiB`** (`99.58 → 89.93 GiB` alloc) with no step-time regression.
 
-### End-to-End `1214` Systems & Parity Metrics
+### End-to-End `1214` Systems & Parity Metrics (`cut_layer = 24` vs. `cut_layer = 15`)
 
-| Systems Metric | Measured Value (`DeepSeek-V4.1-Flash-1214`, `Blackfrost`) |
-|---|---|
-| Full model serving footprint (EXL3 `mul1` `2.92 bpw`) | `199 GiB` (TP2 across 2× 128 GB Sparks) |
-| Boundary cache (`3,136` sequences, `2.13M` tokens) | `82.62 GiB` disk (`26.4 min` TP2 dump; rank 1 streams over HTTP, `0 GB` extra disk) |
-| Full training run (`80` steps, 2-node RoCE `ep_dp`) | **`3h 44m`** (`43.61 GiB` resident / `66.30 GiB` peak per Spark) |
-| Step-0 PyTorch-vs-Zig probe check (10 probes, `len = 49..850`) | `10/10` (`100%`) top-1 · `92%` top-5 overlap · `0.9979` mean cos (`0.9965` min) · `rel_l2 = 0.0618` · `KL = 0.000763` |
-| Post-training live Zig TP2 PEFT probe check (10 probes, 64 LoRA pairs) | **`10/10` (`100%`) top-1 · `82%` top-5 overlap · `0.9971` mean cos (`0.9946` min) · `rel_l2 = 0.0663` · `KL = 0.000605`** |
-| Exported adapter | **`60.8 MB` (`58 MiB`)** standard PEFT directory (`adapter_model.safetensors` + `adapter_config.json` + `catpt_config.json`) |
+| Systems Metric | `cut_layer = 24` (`v0.2`, 16/40 layers) | **`cut_layer = 15` (`v0.3.0`, 25/40 layers)** |
+|---|---|---|
+| Full serving footprint (`2.92 bpw` EXL3 `mul1`) | `199 GiB` (TP2 across 2× 128 GB Sparks) | `199 GiB` (TP2 across 2× 128 GB Sparks) |
+| Boundary cache (`0 GB` worker disk via HTTP) | `3,136` seqs · `2.13M` tok · `82.62 GiB` (`26.4 min`) | `5,476` seqs · `3.78M` tok · `152.54 GiB` `.safetensors` (`32.1 min`) |
+| 2-node RoCE `ep_dp` training run | `80` steps in **`3h 44m`** (`43.61 / 66.30 GiB` per Spark) | `115` steps in **`7h 51m`** (`65.50 / 93.24 GiB` peak alloc per Spark) |
+| Step-0 PyTorch-vs-Zig probe check (10 probes) | `10/10` top-1 · `92%` top-5 · `0.9979` cos · `KL = 0.00076` | `10/10` top-1 · `92%` top-5 · `0.9981` cos · `KL = 0.00096` |
+| Post-training live Zig TP2 PEFT check (10 probes) | **`10/10` top-1 · `82%` top-5 · `0.9971` cos · `KL = 0.00061`** | **`10/10` top-1 · `96%` top-5 · `0.9962` cos · `KL = 0.00294`** *(delta `norm_ratio = 0.986`, `delta_cos = 0.934`)* |
+| Exported standard PEFT directory | **`60.8 MB`** (`64` LoRA pairs, `30.4M` params) | **`95.1 MB`** (`100` LoRA pairs, `47.5M` params) |
 
-<sub>*The parity rows measure approximate forward-output agreement on the 10 mid-response probes (`len = 49..850`), not full-sequence, long-context, or gradient equivalence. See [`docs/CASE_STUDY_DEEPSEEK.md`](docs/CASE_STUDY_DEEPSEEK.md) for both the `1214` and historical `1017` case studies.*</sub>
+<sub>*The parity rows measure approximate forward-output agreement on the 10 mid-response probes (`len = 49..1105`), not full-sequence, long-context, or gradient equivalence. At `cut_layer = 15`, whole-logit checks pass (`10/10` top-1, `rel_l2 = 0.0769`, `KL = 0.00294`), while strict unquantized dense adapter-delta defaults (`delta_rel_l2 <= 0.25`, `salient_lp <= 0.05`) are exceeded (`delta_rel_l2 = 0.312`, `salient_lp = 0.542`) across 25 EXL3 MoE layers. See [`docs/CASE_STUDY_DEEPSEEK.md`](docs/CASE_STUDY_DEEPSEEK.md) for both the `1214` and historical `1017` case studies.*</sub>
 
 ---
 

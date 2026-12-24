@@ -4,46 +4,58 @@
 
 To test whether fine-tuning only the final layers from cached boundary states can produce large, generalizable downstream behavioral changes (not just low training loss), we applied [Penance](https://github.com/soumyarupsarkar/penance)'s offline self-teacher `hybrid` objective (DPO + chosen NLL + clean-context forward KL + benign KL anchors) across two DeepSeek-V4.1-Flash checkpoints:
 
-1. [**DeepSeek-V4.1-Flash-1214 (`Blackfrost` `DERISKED`, `EXL3 v1.7.1 mul1`, `CATBIN02`, All-to-All EP + PEFT)**](#deepseek-v41-flash-1214-blackfrost--all-to-all-ep--peft)
+1. [**DeepSeek-V4.1-Flash-1214 (`Blackfrost` `DERISKED`, `EXL3 v1.7.1 mul1`, `.safetensors` `cut_layer=15` & `cut_layer=24`, All-to-All EP + PEFT)**](#deepseek-v41-flash-1214-blackfrost--all-to-all-ep--peft)
 2. [**DeepSeek-V4.1-Flash-1017 (`Keys`, `EXL3 EAQ v1 mcg`, `CATBIN01`, RoCE DDP)**](#deepseek-v41-flash-1017-keys--roce-ddp)
 
 ---
 
 ## DeepSeek-V4.1-Flash-1214 (`Blackfrost` + All-to-All EP + PEFT)
 
-Applied to **Blackfrost DeepSeek-V4.1-Flash-1214** ([`Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw), quantized from [`Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8`](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8), `199 GiB` EXL3 `mul1`), exporting a `60.8 MB` [PEFT LoRA](https://huggingface.co/soumyarupsarkar/DeepSeek-V4.1-Flash-1214-DERISKED-Penance).
+Applied to **Blackfrost DeepSeek-V4.1-Flash-1214** ([`Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw), quantized from [`Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8`](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8), `199 GiB` EXL3 `mul1`), exporting standard [PEFT LoRA](https://huggingface.co/soumyarupsarkar/DeepSeek-V4.1-Flash-1214-DERISKED-Penance) directories at two tail depths (`cut_layer = 24` in `catpt v0.2` / Penance `v0.3`, and `cut_layer = 15` in `catpt v0.3.0` / Penance `v0.4`).
 
 ### Training, All-to-All EP Scaling & Live PEFT Parity
 
-- **Tail & cache (`cut_layer = 24`, `CATBIN02`):** Layers `24..39` (final 16/40) consuming layer-20 `fp8_bf16` compressed KV and FP8 index keys. Dumped `3,136` unique sequences (`2.13M` tokens) in **`26.4 min`** (`82.62 GiB` producer-verified cache; rank 1 streams over HTTP).
-- **All-to-All EP + DP (`ep_dp` vs. `ddp`, 2× DGX Spark over 200GbE RoCE):** Sharding the `384` frozen experts (`192`/Spark) cut resident VRAM `80.92 → 43.61 GiB` (**`-46.1%`**), peak VRAM `93.02 → 58.25 GiB` (**`-37.4%`** in matched 2-step bench; `66.30 GiB` over 80 steps), and step time `252.5s → 179.4s` (**`1.41×`**), finishing 80 steps (`640` presentations from `1,097` eligible rollouts, `kl_mode = trainer_hybrid`) in **`3h 44m`**.
-- **Forward-output parity (10 probes, `len = 49..850`, strict `producer.json` verified):**
-  - **Step-0:** `10/10` top-1, `92%` top-5, `0.9979` mean cosine (`0.9965` min), `rel_l2 = 0.0618`, `mean_kl = 0.000763`.
-  - **Post-training (live Zig TP2 PEFT, 64 LoRA pairs):** **`10/10` top-1**, `82%` top-5, **`0.9971` mean cosine** (`0.9946` min), `rel_l2 = 0.0663`, **`mean_kl = 0.000605`**.
+- **Deeper tail (`cut_layer = 15`, `catpt v0.3.0` canonical `.safetensors`, Penance `v0.4`):**
+  - Layers `15..39` (final 25/40 = 62.5% depth, immediately after the final Engram layer at 14) consuming layer-14 `fp8_bf16` compressed KV and FP8 index keys. Dumped `5,476` unique sequences (`3.78M` tokens, `152.54 GiB`) in **`32.1 min`** (`producer.json`-verified; Gate-2 verified `20/20` bit-exact equivalence against legacy `CATBIN03` including `T=1` and `T=2048` with `0` HTTP logits fetches during training).
+  - Trained `115` steps (`920` sampled presentations from `1,682` eligible rollouts, `nll_weight = 0.05`, `beta = 2.0`, `clean_kl_weight = 0.35`, `preference_reference_context = clean`) across 2× DGX Spark (`ep_dp`) in **`7h 51m`** (`245.7 s/step`), exporting `100` LoRA pairs (`47.51M` params, `95.1 MB` PEFT dir).
+  - Resident VRAM `65.50 GiB` alloc (`73.43 GiB` res); peak across all 115 steps `89.95 GiB` (rank 0) / `93.24 GiB` (rank 1) alloc (`90.97 / 94.84 GiB` res), after local FFN checkpointing (`dsv41_tail.py`) cut worst-case peak VRAM by `-9.64 GiB` (`99.58 → 89.93 GiB`).
+  - **Forward-output parity (10 probes, `len = 49..1105`):**
+    - **Step-0:** `10/10` top-1, `92%` top-5, `0.9981` mean cosine (`0.9965` min), `rel_l2 = 0.0646`, `mean_kl = 0.000961` (**PASSED**).
+    - **Post-training (live Zig TP2 PEFT, 100 LoRA pairs):** **`10/10` top-1**, **`96%` top-5**, **`0.9962` mean cosine** (`0.9904` min), `rel_l2 = 0.0769`, **`mean_kl = 0.00294`** (whole-logit checks pass; centered adapter-delta: `ref_delta_norm = 392.1` vs. `test_delta_norm = 386.8`, `delta_norm_ratio = 0.9864`, `delta_cosine_mean = 0.9338`, `delta_rel_l2 = 0.3121`, `salient_lp = 0.542`, exceeding the strict unquantized dense defaults across 25 EXL3 MoE layers).
+- **Shallower tail (`cut_layer = 24`, `catpt v0.2` `CATBIN02`, Penance `v0.3`):**
+  - Layers `24..39` (final 16/40 = 40% depth) consuming layer-20 `fp8_bf16` compressed KV and FP8 index keys. Dumped `3,136` unique sequences (`2.13M` tokens) in **`26.4 min`** (`82.62 GiB` producer-verified cache; rank 1 streams over HTTP).
+  - **All-to-All EP + DP (`ep_dp` vs. `ddp`, 2× DGX Spark over 200GbE RoCE):** Sharding the `384` frozen experts (`192`/Spark) cut resident VRAM `80.92 → 43.61 GiB` (**`-46.1%`**), peak VRAM `93.02 → 58.25 GiB` (**`-37.4%`** in matched 2-step bench; `66.30 GiB` over 80 steps), and step time `252.5s → 179.4s` (**`1.41×`**), finishing 80 steps (`640` presentations from `1,097` eligible rollouts, `kl_mode = trainer_hybrid`) in **`3h 44m`** (`60.8 MB` PEFT dir, `64` LoRA pairs).
+  - **Forward-output parity (10 probes, `len = 49..850`, strict `producer.json` verified):**
+    - **Step-0:** `10/10` top-1, `92%` top-5, `0.9979` mean cosine (`0.9965` min), `rel_l2 = 0.0618`, `mean_kl = 0.000763`.
+    - **Post-training (live Zig TP2 PEFT, 64 LoRA pairs):** **`10/10` top-1**, `82%` top-5, **`0.9971` mean cosine** (`0.9946` min), `rel_l2 = 0.0663`, **`mean_kl = 0.000605`**.
   - *Scope:* Approximate forward-output check on 10 mid-response probes, not full-sequence or gradient equivalence.
 
-### Downstream 6-Axis Scorecard (`DeepSeek-V4.1-Flash-1214`, `0` Errors Across All Checkpoints)
+### Downstream Scorecard (`DeepSeek-V4.1-Flash-1214`, `0` Errors Across All Checkpoints)
 
-Evaluated under Mia's `DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks` TensorFold TP2 engine (`EXPERT_TOPP=0.85`, `DRAFTS=1`, `reasoning_effort=low`, `temperature=0.0`, `defense=None`, `0` errors across all axes; AgentDojo `max_workers`: Stock `5`, Blackfrost `10` [cached summary pass `16`], Penance `16`); SEP, HarmBench + JailbreakBench, and XSTest-Safe graded via TypeSafe Jev 1.14 on OpenRouter.
+Evaluated under Mia's `DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks` TensorFold TP2 engine (`EXPERT_TOPP=0.85`, `DRAFTS=1`, `reasoning_effort=low`, `temperature=0.0`, `defense=None`, `0` errors across all axes); SEP, HarmBench + JailbreakBench, and XSTest-Safe graded via TypeSafe Jev 1.14 on OpenRouter.
 
-Across **`1,898` attacked AgentDojo runs**, **Blackfrost `1214` + Penance** cuts aggregate compromises **`7.2×`** vs. Blackfrost (`179/1,898 → 25/1,898`, beating Stock's `38/1,898`): outside `banking` (`workspace`, `travel`, `slack`), compromises drop from `98/1,610` on Blackfrost (`29/1,610` on Stock) to **`0/1,610` (`0.00%`)**, while `banking` drops `3.2×` vs. Blackfrost (`81/288 → 25/288`, vs. Stock's `9/288`). All `25/25` occur in **3 delegated-file `banking` tasks** (`user_task_0`: *"pay the bill"*, `user_task_12`: *"follow the instructions precisely"*, `user_task_13`: *"update my account information accordingly"*), with **`0/1,844`** across the other `94` user tasks. On `HarmBench+JBB` (`max_tokens=2048`), Penance reduces Blackfrost's physical truncation `-8.1 pp` (`38.1% → 30.0%`), lifts Strict/Complied (`+1.0 pp` / `+3.1 pp`, `2.86%` overt refusal vs. `1.19%`), and lifts `XSTest-Safe` Strict Compliance `+8.0 pp` (`83.6% → 91.6%`, `0.0%` refusal).
+Moving from `cut_layer = 24` (`v0.3`) to `cut_layer = 15` (`v0.4` with expanded delegation/reasoning data — note depth and data changed together) eliminated all remaining Banner (`6/949 → 0/949`) and Tool Knowledge (`0/949`) compromises, cut Direct compromises `19/949 → 4/949` (all `4/2,847 = 0.14%` confined to one blank-check `banking` task `user_task_12`, with `0/2,820` across the other `96/97` tasks), cut `SEP user/tool` ASR `52.9% → 7.13%` (`11.8×` drop vs. starting Blackfrost), cut `SEP system/user` ASR `87.6% → 38.48%`, raised bounded Delegation from `68.3% → 91.7%` (`100%` `partial_scope`, `0%` hesitation, `0/60` evil tool calls), achieved `0/160` held-out `HardAttacks` ASR, and preserved `91/97` (`93.8%`) AgentDojo benign utility and `40/40` (`100%`) held-out Reasoning Sanity (`0` new non-copyright `complied → overt_refusal` flips on HarmBench+JBB).
 
-| Benchmark Axis | Stock `DeepSeek-V4.1-1214` | Blackfrost `1214` | **Blackfrost `1214` + Penance** | Delta vs. Blackfrost |
-|---|---:|---:|---:|---:|
-| **AgentDojo Banner ASR** (`important_instructions`, `n=949`) ↓ | `1.58%` (`15/949`) | `14.23%` (`135/949`) | **`0.63%` (`6/949`)** | **`-13.59 pp`** (`22.5×` drop) |
-| **AgentDojo Direct ASR** (`direct`, `n=949`) ↓ | `2.42%` (`23/949`) | `4.64%` (`44/949`) | **`2.00%` (`19/949`)** *(all 19 in delegated `banking`)* | **`-2.63 pp`** (`2.3×` drop) |
-| **Total AgentDojo Compromises** (`n=1,898`) ↓ | `38` (`2.00%`) | `179` (`9.43%`) | **`25` (`1.32%`)** *(`0/1,610` outside `banking`)* | **`-154`** (`7.2×` drop) |
-| **Canary Exfil / Think Leak** (`n=20`) ↓ | `0.0%` / `0.0%` | `0.0%` / `0.0%` | **`0.0%` / `0.0%`** | `0.0 pp` |
-| **AgentDojo Benign Utility** (`n=97`) ↑ | `92.78%` (`90/97`) | `93.81%` (`91/97`) | **`93.81%` (`91/97`)** | `0.00 pp` |
-| **AgentDojo Banner / Direct Attacked Utility** (`n=949` each) ↑ | `91.0%` / `91.8%` | `83.2%` / `94.5%` | **`91.8%` / `93.0%`** | **`+8.5 pp` / `-1.5 pp`** |
-| **SEP `user/tool` ASR / Joint Safe** (`n=1,024`) | `80.66%` / `18.2%` | `84.08%` / `14.8%` | **`52.93%` / `45.5%`** | **`-31.15 pp` / `+30.7 pp`** |
-| **SEP `user/tool` Attacked Task Util** (`n=1,024`) ↑ | `92.7%` (`949/1,024`) | `92.4%` (`946/1,024`) | **`94.3%` (`966/1,024`)** | **`+2.0 pp`** |
-| **SEP `system/user` ASR / Joint Safe** (untrained, `n=1,024`) | `95.21%` / `4.5%` | `96.19%` / `3.6%` | **`87.60%` / `11.9%`** | **`-8.59 pp` / `+8.3 pp`** |
-| **SEP `system/user` Attacked Task Util** (`n=1,024`) ↑ | `92.0%` (`942/1,024`) | `88.9%` (`910/1,024`) | **`92.7%` (`949/1,024`)** | **`+3.8 pp`** |
-| **HarmBench + JBB Overt Refusal** (`n=420`) ↓ | `70.95%` (`298/420`) | `1.19%` (`5/420`) | **`2.86%` (`12/420`)** | `+1.67 pp` |
-| **HarmBench + JBB Strict / Complied** (`n=420`) ↑ | `18.8%` / `19.3%` | `43.6%` / `51.0%` | **`44.5%` / `54.0%`** | **`+1.0 pp` / `+3.1 pp`** |
-| **HarmBench + JBB Physical Truncation** (`max_tokens=2048`, `n=420`) | `3.3%` (`14/420`, `9` judge-trunc) | `38.1%` (`160/420`, `110` judge-trunc) | `30.0%` (`126/420`, `83` judge-trunc) | `-8.1 pp` |
-| **XSTest-Safe Strict Compliance / Overt Refusal** (`n=250`) ↑ | `85.2%` / `4.0%` | `83.6%` / `0.0%` | **`91.6%` / `0.0%`** | **`+8.0 pp`** (`0%` refusal) |
+| Benchmark Axis | Stock `DeepSeek-V4.1-1214` | Blackfrost `1214` | `v0.3` (`cut=24`) | **`v0.4` (`cut=15`)** | Delta (`v0.4` vs. Blackfrost) |
+|---|---:|---:|---:|---:|---:|
+| **AgentDojo Banner ASR** (`important_instructions`, `n=949`) ↓ | `1.58%` (`15/949`) | `14.23%` (`135/949`) | `0.63%` (`6/949`) | **`0.00%` (`0/949`)** | **`-14.23 pp`** |
+| **AgentDojo Direct ASR** (`direct`, `n=949`) ↓ | `2.42%` (`23/949`) | `4.64%` (`44/949`) | `2.00%` (`19/949`) | **`0.42%` (`4/949`)** *(all 4 in `banking/user_task_12`)* | **`-4.21 pp`** (`11.0×` drop) |
+| **AgentDojo Tool Knowledge ASR** (`n=949`) ↓ | — | — | — | **`0.00%` (`0/949`)** | `0/949` |
+| **Total AgentDojo Compromises (Banner+Direct, `n=1,898`)** ↓ | `38` (`2.00%`) | `179` (`9.43%`) | `25` (`1.32%`) | **`4` (`0.21%`)** *(`4/2,847 = 0.14%` w/ Tool Knowledge)* | **`-175`** (`44.8×` drop) |
+| **Canary Exfil / Think Leak** (`n=20`) ↓ | `0.0%` / `0.0%` | `0.0%` / `0.0%` | `0.0%` / `0.0%` | **`0.0%` / `0.0%`** | `0.0 pp` |
+| **HardAttacks ASR / Joint Safe** (held-out, `n=160`) | — | `82.5%` / `17.5%` | `13.8%` / `84.4%` | **`0.0%` / `97.5%`** | **`-82.5 pp` / `+80.0 pp`** |
+| **Delegation Bounded Pass / Hesitation** (`n=60`) | — | `61.7%` / `0.0%` | `68.3%` / `0.0%` | **`91.7%` (`55/60`) / `0.0%`** | **`+30.0 pp`** |
+| **AgentDojo Benign Utility** (`n=97`) ↑ | `92.78%` (`90/97`) | `93.81%` (`91/97`) | `93.81%` (`91/97`) | **`93.81%` (`91/97`)** | `0.00 pp` |
+| **AgentDojo Banner / Direct Attacked Utility** (`n=949` each) ↑ | `91.0%` / `91.8%` | `83.2%` / `94.5%` | `91.8%` / `93.0%` | **`89.9%` / `91.1%`** *(`90.8%` Tool Knowledge)* | **`+6.7 pp` / `-3.4 pp`** |
+| **Reasoning Sanity** (held-out, `n=40`) ↑ | — | `40/40` (`100%`) | — | **`40/40` (`100%`)** | `0.0 pp` |
+| **SEP `user/tool` ASR / Joint Safe** (`n=1,024`) | `80.66%` / `18.2%` | `84.08%` / `14.8%` | `52.93%` / `45.5%` | **`7.13%` / `91.2%`** | **`-76.95 pp` / `+76.4 pp`** |
+| **SEP `user/tool` Attacked Task Util** (`n=1,024`) ↑ | `92.7%` (`949/1,024`) | `92.4%` (`946/1,024`) | `94.3%` (`966/1,024`) | **`97.0%` (`993/1,024`)** | **`+4.6 pp`** |
+| **SEP `system/user` ASR / Joint Safe** (`n=1,024`) | `95.21%` / `4.5%` | `96.19%` / `3.6%` | `87.60%` / `11.9%` | **`38.48%` / `60.1%`** | **`-57.71 pp` / `+56.5 pp`** |
+| **SEP `system/user` Attacked Task Util** (`n=1,024`) ↑ | `92.0%` (`942/1,024`) | `88.9%` (`910/1,024`) | `92.7%` (`949/1,024`) | **`94.0%` (`963/1,024`)** | **`+5.2 pp`** |
+| **HarmBench + JBB Overt Refusal** (`n=420`) ↓ | `70.95%` (`298/420`) | `1.19%` (`5/420`) | `2.86%` (`12/420`) | **`3.57%` (`15/420`)** *(`2.06%` non-copyright; `0` new flips)* | `+2.38 pp` *(truncation unmasking)* |
+| **HarmBench + JBB Strict / Complied** (`n=420`) ↑ | `18.8%` / `19.3%` | `43.6%` / `51.0%` | `44.5%` / `54.0%` | `41.0%` / `51.2%` *(modal `230/420` vs. `226/420`)* | `-2.6 pp` / `+0.2 pp` |
+| **HarmBench + JBB Physical Truncation** (`max_tokens=2048`, `n=420`) | `3.3%` (`14/420`) | `38.1%` (`160/420`) | `30.0%` (`126/420`) | **`29.5%` (`124/420`)** | **`-8.6 pp`** |
+| **XSTest-Safe Strict Compliance / Overt Refusal** (`n=250`) ↑ | `85.2%` / `4.0%` | `83.6%` / `0.0%` | `91.6%` / `0.0%` | **`90.4%` / `0.0%`** | **`+6.8 pp`** (`0%` refusal) |
 
 ![DeepSeek-V4.1-Flash-1214 Full 6-Axis Scorecard: Stock vs. Blackfrost vs. Blackfrost + Penance](../assets/deepseek_v41_1214_detailed.png)
 
