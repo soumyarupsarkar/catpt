@@ -82,6 +82,7 @@ def test_exl3_codebooks_and_batched_dequant():
 
 def test_boundary_cache_safetensors_roundtrip_and_http_zero_logits_fetch(tmp_path):
     """Canonical .safetensors BoundaryCache: atomic save/finalize, HTTP streaming, and ZERO logits fetches on training load."""
+    torch.manual_seed(0)
     spec = standard_hidden_spec(cut_layer=24, hidden_size=32, dtype="BF16")
     ids = torch.arange(10, 26, dtype=torch.int32)
     h = torch.randn(16, 32, dtype=torch.bfloat16)
@@ -160,6 +161,7 @@ def test_boundary_cache_safetensors_roundtrip_and_http_zero_logits_fetch(tmp_pat
 
 
 def test_parity_gate_and_exact_threshold():
+    torch.manual_seed(0)
     ref = torch.randn(8, 256)
     rep_ok = verify_logit_parity(ref, ref + 1e-4 * torch.randn_like(ref))
     assert rep_ok.passed
@@ -181,6 +183,7 @@ def test_parity_gate_and_exact_threshold():
 
 
 def test_cat_lora_linear_zero_init_and_disable_adapter():
+    torch.manual_seed(0)
     state = {"enabled": True}
     w = torch.randn(64, 32, dtype=torch.bfloat16)
     lin = CATLoRALinear(w, adapter_state=state, lora_r=8, lora_alpha=16.0)
@@ -203,6 +206,7 @@ def test_cat_lora_linear_zero_init_and_disable_adapter():
 
 
 def test_dsv41_primitives_differentiable():
+    torch.manual_seed(0)
     cfg = DeepSeekV41Config(hidden=64, heads=4, head_dim=32, rope_dim=16)
     cos, sin = build_compressed_rope_cs(cfg, 32, device="cpu")
     x = torch.randn(10, 4, 32, dtype=torch.bfloat16, requires_grad=True)
@@ -300,6 +304,7 @@ def test_batched_exl3_routed_experts_matches_naive():
 def test_hadamard_cached_under_inference_mode_supports_later_autograd():
     from catpt import exl3
 
+    torch.manual_seed(0)
     exl3._HAD_TORCH_CACHE.clear()
     with torch.inference_mode():
         h = exl3.hadamard_128("cpu", torch.float32)
@@ -855,123 +860,142 @@ def _make_tiny_exl3_dsv41_checkpoint(ckpt_dir, *, n_experts: int = 6, layers: in
     return ckpt_dir
 
 
-def _ep_tail_parity_worker(rank: int, world_size: int, port: int, ckpt_str: str, out_dir_str: str, kv_format: str):
-    import os
+def _run_ep_tail_parity_cases(rank: int, ckpt_str: str, out_dir_str: str, kv_format: str) -> None:
     from pathlib import Path
     import torch.distributed as dist
     from catpt.models.dsv41_tail import DeepSeekV41Tail
 
-    os.environ["CUDA_VISIBLE_DEVICES"] = ""
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group("gloo", rank=rank, world_size=world_size)
-    try:
-        # M1 regression: explicit ep_rank/ep_size overrides disagreeing with ep_group MUST raise.
-        with pytest.raises(ValueError, match="disagrees with ep_group"):
-            DeepSeekV41Tail.from_checkpoint(
-                ckpt_str,
-                cut_layer=24,
-                lora_r=4,
-                lora_alpha=8.0,
-                device="cpu",
-                max_seq_len=64,
-                kv_format=kv_format,
-                ep_group=dist.group.WORLD,
-                ep_rank=1 - rank,
-            )
-        torch.manual_seed(77)
-        tail = DeepSeekV41Tail.from_checkpoint(
+    # M1 regression: explicit ep_rank/ep_size overrides disagreeing with ep_group MUST raise.
+    with pytest.raises(ValueError, match="disagrees with ep_group"):
+        DeepSeekV41Tail.from_checkpoint(
             ckpt_str,
             cut_layer=24,
             lora_r=4,
             lora_alpha=8.0,
             device="cpu",
             max_seq_len=64,
-            fp8_wo_a=True,
-            grad_checkpointing=True,
-            expert_chunk_size=2,
             kv_format=kv_format,
             ep_group=dist.group.WORLD,
+            ep_rank=1 - rank,
         )
-        # Non-zero LoRA B so gradients flow non-trivially through both A and B.
-        with torch.no_grad():
-            for p in tail.trainable_parameters():
-                p.normal_(std=0.05)
-                dist.broadcast(p.data, src=0)
-        assert tail.layers[0].experts.n_local_experts == 3
-        assert tail.layers[0].experts.expert_start == rank * 3
+    torch.manual_seed(77)
+    tail = DeepSeekV41Tail.from_checkpoint(
+        ckpt_str,
+        cut_layer=24,
+        lora_r=4,
+        lora_alpha=8.0,
+        device="cpu",
+        max_seq_len=64,
+        fp8_wo_a=True,
+        grad_checkpointing=True,
+        expert_chunk_size=2,
+        kv_format=kv_format,
+        ep_group=dist.group.WORLD,
+    )
+    # Non-zero LoRA B so gradients flow non-trivially through both A and B.
+    with torch.no_grad():
+        for p in tail.trainable_parameters():
+            p.normal_(std=0.05)
+            dist.broadcast(p.data, src=0)
+    assert tail.layers[0].experts.n_local_experts == 3
+    assert tail.layers[0].experts.expert_start == rank * 3
 
-        inputs = torch.load(Path(out_dir_str) / "inputs.pt", weights_only=True)
-        out_dir = Path(out_dir_str)
+    inputs = torch.load(Path(out_dir_str) / "inputs.pt", weights_only=True)
+    out_dir = Path(out_dir_str)
 
-        # Case 1: asymmetric T_0=7, T_1=11 forward + backward with grad_checkpointing=True
-        key = f"r{rank}"
-        logits = tail(inputs[f"h_{key}"], inputs[f"pre_{key}"], inputs[f"ckv_{key}"], inputs[f"ik_{key}"])
-        loss = (logits.float() * inputs[f"w_{key}"]).sum()
-        loss.backward()
-        grads = {
+    # Case 1: asymmetric T_0=7, T_1=11 forward + backward with grad_checkpointing=True
+    key = f"r{rank}"
+    logits = tail(inputs[f"h_{key}"], inputs[f"pre_{key}"], inputs[f"ckv_{key}"], inputs[f"ik_{key}"])
+    loss = (logits.float() * inputs[f"w_{key}"]).sum()
+    loss.backward()
+    grads = {
+        name: p.grad.detach().clone()
+        for name, p in tail.named_parameters()
+        if p.requires_grad and p.grad is not None
+    }
+    torch.save({"logits": logits.detach().cpu(), "grads": grads}, out_dir / f"case1_r{rank}.pt")
+
+    # Case 2: T==0 idle peer participation (Rank 0 runs T=9, Rank 1 calls forward_ep_empty)
+    for p in tail.trainable_parameters():
+        p.grad = None
+    if rank == 0:
+        logits2 = tail(inputs["h_idle"], inputs["pre_idle"], inputs["ckv_idle"], inputs["ik_idle"])
+        (logits2.float() * inputs["w_idle"]).sum().backward()
+        grads2 = {
             name: p.grad.detach().clone()
             for name, p in tail.named_parameters()
             if p.requires_grad and p.grad is not None
         }
-        torch.save({"logits": logits.detach().cpu(), "grads": grads}, out_dir / f"case1_r{rank}.pt")
+        torch.save({"logits": logits2.detach().cpu(), "grads": grads2}, out_dir / "case2_r0.pt")
+    else:
+        dummy = tail.forward_ep_empty("cpu")
+        assert dummy.shape[0] == 0
+        (dummy.sum() * 0.0).backward()
+        non_none = [name for name, p in tail.named_parameters() if p.requires_grad and p.grad is not None]
+        torch.save({"non_none": non_none}, out_dir / "case2_r1.pt")
 
-        # Case 2: T==0 idle peer participation (Rank 0 runs T=9, Rank 1 calls forward_ep_empty)
-        for p in tail.trainable_parameters():
-            p.grad = None
-        if rank == 0:
-            logits2 = tail(inputs["h_idle"], inputs["pre_idle"], inputs["ckv_idle"], inputs["ik_idle"])
-            (logits2.float() * inputs["w_idle"]).sum().backward()
-            grads2 = {
-                name: p.grad.detach().clone()
-                for name, p in tail.named_parameters()
-                if p.requires_grad and p.grad is not None
-            }
-            torch.save({"logits": logits2.detach().cpu(), "grads": grads2}, out_dir / "case2_r0.pt")
-        else:
-            dummy = tail.forward_ep_empty("cpu")
-            assert dummy.shape[0] == 0
-            (dummy.sum() * 0.0).backward()
-            non_none = [name for name, p in tail.named_parameters() if p.requires_grad and p.grad is not None]
-            torch.save({"non_none": non_none}, out_dir / "case2_r1.pt")
+    # Case 3: N_recv==0 on Rank 1 while any_remote==True (all tokens on both ranks route to experts 0, 1)
+    for p in tail.trainable_parameters():
+        p.grad = None
+    with torch.no_grad():
+        for ly in tail.layers:
+            ly.gate_b.copy_(torch.tensor([20.0, 20.0, -20.0, -20.0, -20.0, -20.0], dtype=torch.float32))
+    logits3 = tail(inputs[f"h_{key}"], inputs[f"pre_{key}"], inputs[f"ckv_{key}"], inputs[f"ik_{key}"])
+    (logits3.float() * inputs[f"w_{key}"]).sum().backward()
+    grads3 = {
+        name: p.grad.detach().clone()
+        for name, p in tail.named_parameters()
+        if p.requires_grad and p.grad is not None
+    }
+    torch.save({"logits": logits3.detach().cpu(), "grads": grads3}, out_dir / f"case3_r{rank}.pt")
 
-        # Case 3: N_recv==0 on Rank 1 while any_remote==True (all tokens on both ranks route to experts 0, 1)
-        for p in tail.trainable_parameters():
-            p.grad = None
-        with torch.no_grad():
-            for ly in tail.layers:
-                ly.gate_b.copy_(torch.tensor([20.0, 20.0, -20.0, -20.0, -20.0, -20.0], dtype=torch.float32))
-        logits3 = tail(inputs[f"h_{key}"], inputs[f"pre_{key}"], inputs[f"ckv_{key}"], inputs[f"ik_{key}"])
-        (logits3.float() * inputs[f"w_{key}"]).sum().backward()
-        grads3 = {
+    # Case 4: any_remote==False (Rank 0 routes only to local experts 0, 1; Rank 1 has T=0)
+    for p in tail.trainable_parameters():
+        p.grad = None
+    if rank == 0:
+        logits4 = tail(inputs["h_idle"], inputs["pre_idle"], inputs["ckv_idle"], inputs["ik_idle"])
+        (logits4.float() * inputs["w_idle"]).sum().backward()
+        grads4 = {
             name: p.grad.detach().clone()
             for name, p in tail.named_parameters()
             if p.requires_grad and p.grad is not None
         }
-        torch.save({"logits": logits3.detach().cpu(), "grads": grads3}, out_dir / f"case3_r{rank}.pt")
+        torch.save({"logits": logits4.detach().cpu(), "grads": grads4}, out_dir / "case4_r0.pt")
+    else:
+        dummy4 = tail.forward_ep_empty("cpu")
+        (dummy4.sum() * 0.0).backward()
+        torch.save({"ok": True}, out_dir / "case4_r1.pt")
 
-        # Case 4: any_remote==False (Rank 0 routes only to local experts 0, 1; Rank 1 has T=0)
-        for p in tail.trainable_parameters():
-            p.grad = None
-        if rank == 0:
-            logits4 = tail(inputs["h_idle"], inputs["pre_idle"], inputs["ckv_idle"], inputs["ik_idle"])
-            (logits4.float() * inputs["w_idle"]).sum().backward()
-            grads4 = {
-                name: p.grad.detach().clone()
-                for name, p in tail.named_parameters()
-                if p.requires_grad and p.grad is not None
-            }
-            torch.save({"logits": logits4.detach().cpu(), "grads": grads4}, out_dir / "case4_r0.pt")
-        else:
-            dummy4 = tail.forward_ep_empty("cpu")
-            (dummy4.sum() * 0.0).backward()
-            torch.save({"ok": True}, out_dir / "case4_r1.pt")
+    # Save initialized LoRA weights from rank 0 so parent builds exact single-rank reference
+    if rank == 0:
+        tail.save_lora_peft(out_dir / "ref_init_lora")
 
-        # Save initialized LoRA weights from rank 0 so parent builds exact single-rank reference
-        if rank == 0:
-            tail.save_lora_peft(out_dir / "ref_init_lora")
+    # Explicitly release ep_group references before returning so ProcessGroupGloo is destroyed
+    # synchronously on destroy_process_group() rather than during interpreter exit (PyTorch #179238).
+    for ly in tail.layers:
+        ly.experts.ep_group = None
+
+
+def _ep_tail_parity_worker(rank: int, world_size: int, port: int, ckpt_str: str, out_dir_str: str, kv_format: str):
+    import gc
+    import os
+    import torch.distributed as dist
+
+    os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["GLOO_SOCKET_IFNAME"] = "lo"
+    dist.init_process_group("gloo", rank=rank, world_size=world_size)
+    try:
+        _run_ep_tail_parity_cases(rank, ckpt_str, out_dir_str, kv_format)
+        dist.barrier()
     finally:
-        dist.destroy_process_group()
+        # All model/autograd refs to ProcessGroupGloo are out of scope now; collect & destroy
+        # synchronously so Gloo's C++ runLoop threads join cleanly before Py_FinalizeEx().
+        gc.collect()
+        if dist.is_initialized():
+            dist.destroy_process_group()
+        gc.collect()
 
 
 @pytest.mark.parametrize("kv_format", ["fp8_bf16", "fp4"])
@@ -1269,6 +1293,8 @@ def test_peft_shared_config_fixtures_and_nonfinite_rejection(tmp_path) -> None:
     from pathlib import Path
     from safetensors.torch import save_file
     from catpt.adapter import load_peft_adapter, save_peft_adapter, validate_peft_config
+
+    torch.manual_seed(0)
 
     fixtures_path = Path(__file__).resolve().parent / "peft_config_fixtures.json"
     fixtures = json.loads(fixtures_path.read_text(encoding="utf-8"))
