@@ -6,8 +6,6 @@ Consumer GPUs and small clusters can serve huge open models thanks to quantizati
 
 Building on selective layer freezing, `catpt` makes it easy to cache activations from early layers (the "trunk"), unload those layers from VRAM, and fit standard PEFT LoRA adapters on only the remaining layers (the "tail"), **enabling you to post-train large open models locally** (or experiment on much smaller clusters).
 
-You can then apply the exported adapter directly over a quantized checkpoint, or merge on CPU and quantize for local serving.
-
 ![catpt architecture comparing cached-activation tail training against full and tail-only LoRA](assets/cat_architecture.png)
 
 *Demonstrated on **`DeepSeek-V4.1-Flash-1214`** (`199 GiB` quantized checkpoint trained across 2× DGX Spark at `cut_layer=15`, last 25/40 layers, `65.5 GiB` resident / `93.2 GiB` peak each; or `cut_layer=24` at `43.6 / 66.3 GiB`), cutting AgentDojo Banner compromises from **`135 → 0 / 949`** (`44.8×` fewer compromises across Banner + Direct, `179 → 4 / 1,898`) and `SEP user/tool` ASR **`11.8×`** (`84.1% → 7.1%`) with unchanged benign utility (`91/97`). See [systems summary](#systems--scaling-deepseek-v41-flash-1214) or the [full case study](docs/CASE_STUDY_DEEPSEEK.md).*
@@ -160,7 +158,7 @@ Why `ep_dp` is faster as well as half the memory: `Exl3RoutedExperts` is memory-
 
 ## PEFT Adapter Compatibility
 
-`catpt` exports standard [PEFT LoRA](https://huggingface.co/docs/peft/developer_guides/checkpoint) directories (`adapter_model.safetensors` + `adapter_config.json` + optional `catpt_config.json` provenance sidecar):
+`catpt` exports standard [PEFT LoRA](https://huggingface.co/docs/peft/developer_guides/checkpoint) directories (`adapter_model.safetensors` + `adapter_config.json` + optional `catpt_config.json` provenance sidecar) that you can apply directly over a quantized checkpoint, or merge on CPU and quantize for local serving:
 
 - **Hugging Face & PyTorch models (`StandardPEFTProfile`):** Preserves original full module paths (`base_model.model.model.layers.<L>.self_attn.<proj>.lora_{A,B}.weight`, or `model.language_model.layers.<L>.{self_attn,linear_attn}.<proj>` for multimodal models like `Qwen4-MoE`) so adapters load directly onto unmodified full models via `peft.PeftModel.from_pretrained` or vLLM `--lora-modules`.
 - **DeepSeek-V4.1 (`DEEPSEEK_V41_PROFILE`):** Exports `base_model.model.layers.<L>.attn.<proj>.lora_{A,B}.weight` (`BF16`) targeting `{wq_a, wq_b, wkv, wo_b}`, directly compatible with patched TensorFold (`TF_DS_LORA_OVERLAY`), Hugging Face `peft`, and vLLM ([`vllm#57245`](https://github.com/vllm-project/vllm/pull/57245); pass `--max-lora-rank 32`).
