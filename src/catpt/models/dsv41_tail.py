@@ -1958,7 +1958,7 @@ class DeepSeekV41TailPlugin:
     """Built-in ``catpt.tails`` plugin for DeepSeek-V4.1-Flash (EXL3 checkpoints)."""
 
     name: str = "deepseek_v41"
-    version: str = "0.3.0"
+    version: str = "0.3.1"
 
     def supports_config(self, config: dict[str, Any]) -> bool:
         tc = config.get("text_config", config)

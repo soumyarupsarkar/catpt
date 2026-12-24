@@ -82,7 +82,7 @@ class PyTorchStreamHarvester:
     """Built-in ``catpt.harvesters`` plugin streaming HF CausalLM layers in bounded groups."""
 
     name: str = "pytorch_stream"
-    version: str = "0.3.0"
+    version: str = "0.3.1"
 
     def supports_config(self, config: dict[str, Any]) -> bool:
         return HFTransformerTailPlugin().supports_config(config)

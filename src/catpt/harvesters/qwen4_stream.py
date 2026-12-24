@@ -66,7 +66,7 @@ class Qwen4StreamHarvester:
     """Built-in ``catpt.harvesters`` plugin streaming Qwen4-MoE layers with sharded CPU PLE lookup."""
 
     name: str = "qwen4_stream"
-    version: str = "0.3.0"
+    version: str = "0.3.1"
 
     def supports_config(self, config: dict[str, Any]) -> bool:
         return Qwen4MoeTailPlugin().supports_config(config)

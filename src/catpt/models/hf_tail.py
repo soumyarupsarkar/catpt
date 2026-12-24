@@ -795,7 +795,7 @@ class HFTransformerTailPlugin:
     """Built-in ``catpt.tails`` plugin for standard sequential Hugging Face CausalLMs."""
 
     name: str = "hf_causal_lm"
-    version: str = "0.3.0"
+    version: str = "0.3.1"
 
     def supports_config(self, config: dict[str, Any]) -> bool:
         tc = config.get("text_config", config)

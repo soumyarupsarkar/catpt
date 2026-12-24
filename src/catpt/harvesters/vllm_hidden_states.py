@@ -135,7 +135,7 @@ def import_vllm_hidden_states(
     model_name: str | None = None,
     provenance: dict[str, Any] | None = None,
     run_fingerprint: str | None = None,
-    producer: str = "vllm_hidden_states@0.3.0",
+    producer: str = "vllm_hidden_states@0.3.1",
     overwrite: bool = False,
 ) -> BoundaryCache:
     """Convert vLLM ``ExampleHiddenStatesConnector`` `.safetensors` files into a canonical ``BoundaryCache``.
@@ -270,7 +270,7 @@ class VLLMHiddenStatesHarvester:
     """Built-in ``catpt.harvesters`` plugin wrapping vLLM's ``extract_hidden_states`` connector."""
 
     name: str = "vllm_hidden_states"
-    version: str = "0.3.0"
+    version: str = "0.3.1"
 
     def supports_config(self, config: dict[str, Any]) -> bool:
         return HFTransformerTailPlugin().supports_config(config)

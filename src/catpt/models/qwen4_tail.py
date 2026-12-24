@@ -860,7 +860,7 @@ class Qwen4MoeTailPlugin:
     """Built-in ``catpt.tails`` plugin for Qwen4-MoE hybrid architectures (e.g. ``Qwen/Qwen4-35B-A3B``)."""
 
     name: str = "qwen4_moe"
-    version: str = "0.3.0"
+    version: str = "0.3.1"
 
     def supports_config(self, config: dict[str, Any]) -> bool:
         top_mt = str(config.get("model_type") or "").lower()

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 _LAZY_API_EXPORTS = frozenset({"harvest", "load_tail", "plan", "verify_parity"})
 _LAZY_SPEC_EXPORTS = frozenset(

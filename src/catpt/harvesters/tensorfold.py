@@ -20,7 +20,7 @@ class TensorFoldHarvester:
     """Built-in ``catpt.harvesters`` plugin indexing Mia's ``tf-dsv41 cat-dump`` `.safetensors` output."""
 
     name: str = "tensorfold"
-    version: str = "0.3.0"
+    version: str = "0.3.1"
 
     def supports_config(self, config: dict[str, Any]) -> bool:
         return DeepSeekV41TailPlugin().supports_config(config)
