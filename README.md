@@ -4,7 +4,7 @@
 
 Consumer GPUs and small clusters can serve huge open models thanks to quantization, but standard post-training (both BF16 and QLoRA) typically still demands multi-GPU cloud nodes.
 
-`catpt` makes it easy to cache activations from early layers (the "trunk"), unload those layers from VRAM, and fit standard PEFT LoRA adapters on only the remaining layers (the "tail"), **enabling you to post-train large open models locally** (or experiment on much smaller clusters).
+Building on selective layer freezing, `catpt` makes it easy to cache activations from early layers (the "trunk"), unload those layers from VRAM, and fit standard PEFT LoRA adapters on only the remaining layers (the "tail"), **enabling you to post-train large open models locally** (or experiment on much smaller clusters).
 
 You can then apply the exported adapter directly over a quantized checkpoint, or merge on CPU and quantize for local serving.
 
@@ -89,6 +89,12 @@ Post-training large checkpoints (dense BF16 models larger than single-GPU VRAM, 
 3. **Verify post-training parity & serve directly:** Re-check full-logit and centered adapter-delta parity (`verify_adapter_delta_parity`) with the exported standard [PEFT LoRA](https://huggingface.co/docs/peft/developer_guides/checkpoint) adapter active in your serving runtime, with zero frozen-weight re-quantization required.
 
 Before harvesting or loading a tail, `catpt` validates a versioned **`BoundarySpec`** and automatically rejects cuts that violate trunk invariance (for example, looped/shared layers or tied trainable `lm_head` weights whose updates would invalidate cached trunk activations).
+
+### Tradeoffs
+
+- **Offline post-training:** Caching trunk activations once fits SFT, preference tuning (DPO, ORPO, SimPO), and iterative harvest-then-train rounds rather than tight inner-loop on-policy RL.
+- **Tail capacity:** Tuning only the tail works well for behavioral alignment, tool use, style, and instruction hierarchy where early representations are already strong; deeper cuts trade VRAM for more capacity.
+- **Cache storage:** Boundary caches scale linearly with dataset tokens (typically tens of GB on NVMe for `0.5M–2M` tokens); `catpt.plan()` reports the exact disk cost upfront and workers stream over HTTP with `0 GB` local cache.
 
 ### Prior Art
 
