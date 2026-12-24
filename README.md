@@ -2,9 +2,11 @@
 
 **A library for memory-constrained post-training: train models up to 20x larger than available VRAM.**
 
-Quantization lets consumer GPUs and small clusters serve huge open models, yet standard post-training still demands multi-GPU cloud nodes. `catpt` lets you customize those models on the same hardware you serve them on, or run post-training experiments on much smaller clusters.
+Consumer GPUs and small clusters can serve huge open models thanks to quantization, but standard post-training (both BF16 and QLoRA) typically still demands multi-GPU cloud nodes.
 
-It works by running the frozen early layers once to cache boundary activations, unloading the trunk, and training standard [PEFT LoRA](https://huggingface.co/docs/peft/developer_guides/checkpoint) adapters on only the remaining tail layers. Apply the exported adapter directly over a quantized checkpoint, or merge on CPU and quantize for local serving.
+`catpt` makes it easy to cache activations from early layers (the "trunk"), unload those layers from VRAM, and fit standard PEFT LoRA adapters on only the remaining layers (the "tail"), **enabling you to post-train large open models locally** (or experiment on much smaller clusters).
+
+You can then apply the exported adapter directly over a quantized checkpoint, or merge on CPU and quantize for local serving.
 
 ![catpt architecture comparing cached-activation tail training against full and tail-only LoRA](assets/cat_architecture.png)
 
