@@ -90,12 +90,6 @@ Post-training large checkpoints (dense BF16 models larger than single-GPU VRAM, 
 
 Before harvesting or loading a tail, `catpt` validates a versioned **`BoundarySpec`** and automatically rejects cuts that violate trunk invariance (for example, looped/shared layers or tied trainable `lm_head` weights whose updates would invalidate cached trunk activations).
 
-### Tradeoffs
-
-- **Offline post-training:** Caching trunk activations once fits SFT, preference tuning (DPO, ORPO, SimPO), and iterative harvest-then-train rounds rather than tight inner-loop on-policy RL.
-- **Tail capacity:** Tuning only the tail works well for behavioral alignment, tool use, style, and instruction hierarchy where early representations are already strong; deeper cuts trade VRAM for more capacity.
-- **Cache storage:** Boundary caches scale linearly with dataset tokens (typically tens of GB on NVMe for `0.5M–2M` tokens); `catpt.plan()` reports the exact disk cost upfront and workers stream over HTTP with `0 GB` local cache.
-
 ### Prior Art
 
 The core techniques behind `catpt` are well established: freezing early layers and tuning only the final layers is a standard practice (studied systematically in [AutoFreeze](https://arxiv.org/abs/2102.01386) and [TipSweep](https://arxiv.org/abs/2611.31166)), caching frozen intermediate representations builds on [Embedding Recycling](https://arxiv.org/abs/2207.04993), and training LoRAs directly on native EXL3 weights is already demonstrated by [`UnstableLlama/exl3-qlora`](https://github.com/UnstableLlama/exl3-qlora).
