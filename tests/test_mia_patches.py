@@ -107,8 +107,8 @@ def test_verify_patch_stack_end_to_end_synthetic_repos(tmp_path: Path):
     (mia_repo / "start.sh").write_text("#!/usr/bin/env bash\necho serve\n", encoding="utf-8")
     (mia_repo / "zig" / "patches-upstream" / "0090-session-marks.patch").write_text(mia_0090, encoding="utf-8")
     _git(mia_repo, "add", ".")
-    _git(mia_repo, "commit", "-q", "-m", "mia v1.5.0")
-    _git(mia_repo, "tag", "v1.5.0")
+    _git(mia_repo, "commit", "-q", "-m", "mia v1.6.1")
+    _git(mia_repo, "tag", "v1.6.1")
     mia_commit = _git(mia_repo, "rev-parse", "HEAD")
 
     # Generate start-sh-lora-overlay.patch
@@ -128,7 +128,7 @@ def test_verify_patch_stack_end_to_end_synthetic_repos(tmp_path: Path):
         mod.verify_patch_stack(
             catpt_patch_dir=catpt_dir,
             mia_dir=mia_repo,
-            mia_ref="v1.5.0",
+            mia_ref="v1.6.1",
             tf_dir=tf_repo,
         )
 
@@ -136,7 +136,7 @@ def test_verify_patch_stack_end_to_end_synthetic_repos(tmp_path: Path):
     res = mod.verify_patch_stack(
         catpt_patch_dir=catpt_dir,
         mia_dir=mia_repo,
-        mia_ref="v1.5.0",
+        mia_ref="v1.6.1",
         expected_mia_commit=mia_commit,
         tf_dir=tf_repo,
     )
@@ -151,7 +151,7 @@ def test_verify_patch_stack_end_to_end_synthetic_repos(tmp_path: Path):
     res_override = mod.verify_patch_stack(
         catpt_patch_dir=catpt_dir,
         mia_dir=mia_repo,
-        mia_ref="v1.5.0",
+        mia_ref="v1.6.1",
         expected_mia_commit="",
         tf_dir=tf_repo,
     )
@@ -189,10 +189,10 @@ def test_start_sh_lora_overlay_blocks_conflicting_variant_before_rsync(tmp_path:
     )
     rsync_bin.chmod(0o755)
 
-    # Extract real v1.5.0 start.sh + scripts/config.sh if Mia repo exists, else synthesize matching harness
+    # Extract real v1.6.1 start.sh + scripts/config.sh if Mia repo exists, else synthesize matching harness
     if (mia_sibling / ".git").exists():
         archive = subprocess.run(
-            ["git", "-C", str(mia_sibling), "archive", "v1.5.0", "start.sh", "scripts/config.sh"],
+            ["git", "-C", str(mia_sibling), "archive", "v1.6.1", "start.sh", "scripts/config.sh"],
             check=True,
             capture_output=True,
         )
@@ -401,7 +401,7 @@ def test_zig_lora_overlay_matches_shared_peft_fixtures(tmp_path: Path):
     image = images[0]
 
     cfg_txt = subprocess.run(
-        ["git", "-C", str(mia_sibling), "show", "v1.5.0:scripts/config.sh"],
+        ["git", "-C", str(mia_sibling), "show", "v1.6.1:scripts/config.sh"],
         check=True,
         capture_output=True,
         text=True,
@@ -419,11 +419,11 @@ def test_zig_lora_overlay_matches_shared_peft_fixtures(tmp_path: Path):
         pytest.skip("Network unavailable to fetch upstream TensorFold commit for Zig test")
     _git(tf, "checkout", "-q", "FETCH_HEAD")
 
-    # Apply Mia v1.5.0 upstream patches (clean from git archive) + CATPT 9000 serving patch
+    # Apply Mia v1.6.1 upstream patches (clean from git archive) + CATPT 9000 serving patch
     mia_clean = tmp_path / "mia_clean"
     mia_clean.mkdir()
     arch = subprocess.run(
-        ["git", "-C", str(mia_sibling), "archive", "v1.5.0", "zig/patches-upstream"],
+        ["git", "-C", str(mia_sibling), "archive", "v1.6.1", "zig/patches-upstream"],
         check=True,
         capture_output=True,
     )
@@ -767,7 +767,7 @@ def test_zig_cat_dump_safetensors_opens_with_official_reader(tmp_path: Path) -> 
     image = images[0]
 
     cfg_txt = subprocess.run(
-        ["git", "-C", str(mia_sibling), "show", "v1.5.0:scripts/config.sh"],
+        ["git", "-C", str(mia_sibling), "show", "v1.6.1:scripts/config.sh"],
         check=True,
         capture_output=True,
         text=True,
@@ -788,7 +788,7 @@ def test_zig_cat_dump_safetensors_opens_with_official_reader(tmp_path: Path) -> 
     mia_clean = tmp_path / "mia_clean"
     mia_clean.mkdir()
     arch = subprocess.run(
-        ["git", "-C", str(mia_sibling), "archive", "v1.5.0", "zig/patches-upstream"],
+        ["git", "-C", str(mia_sibling), "archive", "v1.6.1", "zig/patches-upstream"],
         check=True,
         capture_output=True,
     )

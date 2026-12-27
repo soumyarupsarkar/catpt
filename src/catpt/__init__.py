@@ -77,6 +77,41 @@ _LAZY_STREAMING_EXPORTS = frozenset({"LayerStreamRunner", "LayerStreamStats"})
 _LAZY_PARITY_EXPORTS = frozenset(
     {"DeltaParityReport", "ParityReport", "verify_adapter_delta_parity", "verify_logit_parity"}
 )
+_LAZY_RL_EXPORTS = frozenset(
+    {
+        "SelfPlayPair",
+        "TrajectoryGroup",
+        "TrajectoryRecord",
+        "assistant_span_positions_and_targets",
+        "assistant_span_token_logprobs",
+        "clipped_pg_kl_loss",
+        "compute_group_advantages",
+        "compute_rldm_turn_advantages",
+        "diagnose_rldm_action_kinds",
+        "luffy_offpolicy_pg_loss",
+        "offpolicy_awr_pg_loss",
+        "round_anchored_dpo_nll_loss",
+        "select_self_play_pairs",
+    }
+)
+_LAZY_CRITIC_EXPORTS = frozenset(
+    {
+        "CriticLossWeights",
+        "LastTokenMLPCritic",
+        "LinearLastTokenCritic",
+        "MeanPoolMLPCritic",
+        "MultiHeadAttentionCritic",
+        "RMSNorm",
+        "binary_auroc",
+        "brier_and_ece",
+        "build_critic_turn_advantages",
+        "compute_same_state_pairwise_loss",
+        "compute_turn_critic_loss",
+        "fit_temperature_scaling",
+        "make_cluster_folds",
+        "matched_mlp_hidden_dim",
+    }
+)
 
 
 def __getattr__(name: str) -> Any:
@@ -112,6 +147,14 @@ def __getattr__(name: str) -> Any:
         from . import parity
 
         return getattr(parity, name)
+    if name in _LAZY_RL_EXPORTS:
+        from . import rl
+
+        return getattr(rl, name)
+    if name in _LAZY_CRITIC_EXPORTS:
+        from . import critic
+
+        return getattr(critic, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -125,4 +168,6 @@ __all__ = sorted(
     | _LAZY_CACHE_EXPORTS
     | _LAZY_STREAMING_EXPORTS
     | _LAZY_PARITY_EXPORTS
+    | _LAZY_RL_EXPORTS
+    | _LAZY_CRITIC_EXPORTS
 )

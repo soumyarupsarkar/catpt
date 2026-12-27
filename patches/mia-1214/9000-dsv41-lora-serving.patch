@@ -1,26 +1,8 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Soumyarup Sarkar <soumyarupsarkar@users.noreply.github.com>
-Date: Wed, 16 Dec 2026 13:52:36 -0800
-Subject: [PATCH] dsv41: add runtime BF16 PEFT LoRA overlay serving (9000)
-
----
- zig/src/families/deepseek_v41/block.zig       |  35 +
- zig/src/families/deepseek_v41/block_attn.zig  |  29 +-
- .../deepseek_v41/block_prefill_attn.zig       |  13 +-
- zig/src/families/deepseek_v41/block_test.zig  |  64 ++
- zig/src/families/deepseek_v41/cuda_model.zig  |  33 +-
- zig/src/families/deepseek_v41/cuda_test.zig   |   1 +
- .../families/deepseek_v41/kernels_replay.zig  |  20 +
- .../families/deepseek_v41/lora_overlay.zig    | 620 ++++++++++++++++++
- zig/src/families/deepseek_v41/plain_blas.zig  |  34 +-
- 9 files changed, 832 insertions(+), 17 deletions(-)
- create mode 100644 zig/src/families/deepseek_v41/lora_overlay.zig
-
 diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
-index 724ec17b..8799c1dd 100644
+index 0a497206..6b40f2e5 100644
 --- a/zig/src/families/deepseek_v41/block.zig
 +++ b/zig/src/families/deepseek_v41/block.zig
-@@ -142,6 +142,8 @@ pub const Options = struct {
+@@ -147,6 +147,8 @@ pub const Options = struct {
      index_budget: i64 = 256 << 20,
      /// a row-mode program (batch.zig, rowmode.zig): row blocks score the context bucket's keys; no streamed top-k
      rows: bool = false,
@@ -29,7 +11,7 @@ index 724ec17b..8799c1dd 100644
  
      /// TF_DSV41_MHC_DEFER_AT(_ROWS): a program of `rows` rows issues its deferred launches at the next exchange.
      pub fn holdsDeferred(o: Options, rows: i64) bool {
-@@ -701,6 +703,39 @@ pub const Emitter = struct {
+@@ -706,6 +708,39 @@ pub const Emitter = struct {
      pub const topk = block_index.topk;
      pub const topkOf = block_index.topkOf;
  
@@ -264,7 +246,7 @@ index 33430458..f1baa2fa 100644
 +    try t.expectEqual(@as(usize, 4), pf_count);
 +}
 diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
-index d1d7c534..5b6aff08 100644
+index 67c0399d..bfa13dd4 100644
 --- a/zig/src/families/deepseek_v41/cuda_model.zig
 +++ b/zig/src/families/deepseek_v41/cuda_model.zig
 @@ -326,6 +326,37 @@ pub const Model = struct {
@@ -309,8 +291,8 @@ index d1d7c534..5b6aff08 100644
          }
          // TF_DSV41_R1=1, or the eight separate R1 knobs (the knob reader's r1)
          const r1 = try @import("serve_knobs.zig").r1(&@import("serve_knobs.zig").env);
--        m.f = fwd.Forward.init(gpa, &m.cfg, &m.widths, .{ .world = world, .rank = m.tcfg.rank, .expert_topp = topp, .r1 = r1, .taps = o.drafts, .front_stage = o.front_stage, .engram_wkv_shard = engram_wkv_shard }, &m.runner, comm);
-+        m.f = fwd.Forward.init(gpa, &m.cfg, &m.widths, .{ .world = world, .rank = m.tcfg.rank, .expert_topp = topp, .r1 = r1, .taps = o.drafts, .front_stage = o.front_stage, .engram_wkv_shard = engram_wkv_shard, .lora = lora_spec }, &m.runner, comm);
+-        m.f = fwd.Forward.init(gpa, &m.cfg, &m.widths, .{ .world = world, .rank = m.tcfg.rank, .expert_topp = topp, .r1 = r1, .taps = o.drafts, .front_stage = o.front_stage, .engram_wkv_shard = engram_wkv_shard, .engram_wkv_fp8 = engram_wkv_fp8 }, &m.runner, comm);
++        m.f = fwd.Forward.init(gpa, &m.cfg, &m.widths, .{ .world = world, .rank = m.tcfg.rank, .expert_topp = topp, .r1 = r1, .taps = o.drafts, .front_stage = o.front_stage, .engram_wkv_shard = engram_wkv_shard, .engram_wkv_fp8 = engram_wkv_fp8, .lora = lora_spec }, &m.runner, comm);
          try @import("engine_hooks.zig").open(&m.f); // the forward's later-layer hooks and prefill state
          cuda_stage.configureForward(&m.f, backbone, o);
          // the rope tables cover the limit + a prefill segment (the assets' rope.bin)
@@ -327,10 +309,10 @@ index dc329b10..111c7245 100644
      _ = @import("release_moe.zig");
      inline for (.{ @import("block.zig").Emitter, @import("block_attn.zig"), @import("block_index.zig"), @import("block_moe.zig"), @import("block_prefetch.zig"), @import("block_wide.zig"), @import("buffers.zig") }) |m| std.testing.refAllDecls(m);
 diff --git a/zig/src/families/deepseek_v41/kernels_replay.zig b/zig/src/families/deepseek_v41/kernels_replay.zig
-index da6ac088..70cba851 100644
+index 2a498373..10091826 100644
 --- a/zig/src/families/deepseek_v41/kernels_replay.zig
 +++ b/zig/src/families/deepseek_v41/kernels_replay.zig
-@@ -216,6 +216,26 @@ pub fn call(k: *const Kernels, s: cuda.Stream, ext: []const u8, func: []const u8
+@@ -221,6 +221,26 @@ pub fn call(k: *const Kernels, s: cuda.Stream, ext: []const u8, func: []const u8
          }
          return true;
      }
@@ -984,7 +966,7 @@ index 00000000..e14c6f27
 +    try std.testing.expectEqualSlices(u16, &.{ 12, 13, 22, 23 }, &c1_u16);
 +}
 diff --git a/zig/src/families/deepseek_v41/plain_blas.zig b/zig/src/families/deepseek_v41/plain_blas.zig
-index 646de351..ac612fda 100644
+index 0c6597a3..5b8c9985 100644
 --- a/zig/src/families/deepseek_v41/plain_blas.zig
 +++ b/zig/src/families/deepseek_v41/plain_blas.zig
 @@ -6,7 +6,7 @@ const cuda = @import("cuda");
@@ -994,7 +976,7 @@ index 646de351..ac612fda 100644
 -    const capacity = 256;
 +    const capacity = 512;
      const max_streams = 4;
-     const workspace_bytes: usize = 8 * 1024 * 1024;
+     pub const workspace_bytes: usize = 8 * 1024 * 1024;
  
 @@ -99,19 +99,41 @@ pub const PlainBlas = struct {
  
@@ -1050,6 +1032,3 @@ index 646de351..ac612fda 100644
 +        return pb.entries[slot].gemm.run(alpha, w, x, beta, out, ws.ptr, ws.len, stream.handle);
      }
  };
--- 
-2.43.0
-

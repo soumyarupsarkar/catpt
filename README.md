@@ -88,9 +88,16 @@ Post-training large checkpoints (dense BF16 models larger than single-GPU VRAM, 
 
 Before harvesting or loading a tail, `catpt` validates a versioned **`BoundarySpec`** and automatically rejects cuts that violate trunk invariance (for example, looped/shared layers or tied trainable `lm_head` weights whose updates would invalidate cached trunk activations).
 
+### Batched Online RL & Frozen-Trunk Critics (`catpt.rl`, `catpt.critic`)
+
+Online RL normally requires keeping an inference engine, a trainable policy, and a second full-LLM critic resident in memory at once. Because a frozen prefix-invariant trunk maps every rollout to immutable boundary activations $h_{\text{cut}}$, `catpt` separates rollout generation from tail optimization and reuses those cached activations for value estimation:
+
+- **Policy-gradient primitives (`catpt.rl`):** Multi-turn assistant-span logprob extraction, group advantage estimators (`dr_grpo`, `rloo`, `grpo`), self-play preference pairing, and `clipped_pg_kl_loss` supporting CISPO and PPO clipping with capped Schulman $k_3$ KL over PyTorch-recomputed $\log \pi_{\text{old}}$.
+- **Memory-efficient frozen-trunk critics (`catpt.critic`):** `MultiHeadAttentionCritic` is a lightweight causal attention head with learned recency slopes that trains directly on the already-cached prefix activations $h_{\text{cut}}[:\text{turn}]$. It avoids loading a second LLM critic, gives turn-level credit assignment across multi-turn rollouts with zero extra LLM forward passes, and is discarded before serving.
+
 ### Prior Art
 
-The core techniques behind `catpt` are well established: freezing early layers and tuning only the final layers is a standard practice (studied systematically in [AutoFreeze](https://arxiv.org/abs/2102.01386) and [TipSweep](https://arxiv.org/abs/2611.31166)), caching frozen intermediate representations builds on [Embedding Recycling](https://arxiv.org/abs/2207.04993), and training LoRAs directly on native EXL3 weights is already demonstrated by [`UnstableLlama/exl3-qlora`](https://github.com/UnstableLlama/exl3-qlora).
+The core techniques behind `catpt` are well established: freezing early layers and tuning only the final layers is a standard practice (studied systematically in [AutoFreeze](https://arxiv.org/abs/2102.01386) and [TipSweep](https://arxiv.org/abs/2611.31166)), caching frozen intermediate representations builds on [Embedding Recycling](https://arxiv.org/abs/2207.04993), training LoRAs directly on native EXL3 weights is demonstrated by [`UnstableLlama/exl3-qlora`](https://github.com/UnstableLlama/exl3-qlora), and the online RL primitives build on [Dr. GRPO](https://arxiv.org/abs/2503.20783) and [CISPO (MiniMax-M1)](https://arxiv.org/abs/2506.13585).
 
 To simplify tail post-training in memory-constrained environments (locally or on smaller clusters for lower-compute experimentation and hillclimbing), `catpt` provides a reusable systems layer that puts these pieces together: evicting the frozen trunk via engine-agnostic `.safetensors` boundary caches (layer-streamed PyTorch, vLLM, TensorFold, or custom plugins), rejecting cuts that break trunk invariance, verifying step-0 and post-training parity against the serving runtime, scaling quantized MoE tails with All-to-All EP, and exporting standard PEFT adapters.
 
@@ -178,7 +185,7 @@ uv run pytest -v
 
 The TensorFold Zig patches are split so serving users never need training/dump code, and use the reserved `9000+` numbering range so they never collide with Mia's upstream `00xx`/`01xx` series:
 
-- **Mia's [`DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks) (`v1.5.0`, `TP=2`, tested & benchmarked):**
+- **Mia's [`DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks) (`v1.6.1`, `TP=2`, tested & benchmarked):**
   - *Serving only:* Copy [`patches/mia-1214/9000-dsv41-lora-serving.patch`](patches/mia-1214/9000-dsv41-lora-serving.patch) into `zig/patches-upstream/` and apply [`patches/mia-1214/start-sh-lora-overlay.patch`](patches/mia-1214/start-sh-lora-overlay.patch) to `start.sh`. Run `DERISKED=1 LORA_OVERLAY="$HOME/models/DeepSeek-V4.1-Flash-1214-DERISKED-Penance" ./start.sh restart`.
   - *Training boundary dump:* Also copy [`patches/mia-1214/9001-dsv41-cat-dump.patch`](patches/mia-1214/9001-dsv41-cat-dump.patch) into `zig/patches-upstream/` (stacks cleanly on `9000`) to add `tf-dsv41 cat-dump` emitting canonical `.safetensors` boundary files + `.logits.safetensors` reference probes + `producer.json` at cuts `20, 24, 28, 32, 36` or post-Engram `15..19`.
 - **Mia's [`DeepSeek-V4.1-Flash-1214-One-DGX-Spark`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark) (`b08c3201e943`, `TP=1`, `1.55 bpw`, offline-verified):**
