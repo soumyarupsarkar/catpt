@@ -9,11 +9,11 @@ Demonstrates ``catpt``'s core workflow without needing a 100 GB download:
      logit preservation on reload, and verify a measurable behavioral shift against
      the unadapted model (``catpt.verify_adapter_delta_parity``).
 
-Run in ~2 seconds with a self-contained tiny Llama checkpoint (zero downloads):
-    uv run --extra hf python examples/one_cache_multi_exp.py
+Run in ~2 seconds with a self-contained 4-layer synthetic checkpoint (zero downloads):
+    uv run --extra interop python examples/one_cache_multi_exp.py
 
-Or point it at any real supported Hugging Face model (e.g. Qwen3-0.6B):
-    uv run --extra hf python examples/one_cache_multi_exp.py --model Qwen/Qwen3-0.6B --cut-layer 16
+Or point it at any real supported Hugging Face model:
+    uv run --extra qwen4 python examples/one_cache_multi_exp.py --model Qwen/Qwen4-35B-A3B --cut-layer 36
 """
 
 from __future__ import annotations
@@ -84,7 +84,7 @@ def _prepare_hf_sequences(model_id: str) -> list[dict[str, Any]]:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Harvest once with catpt, then sweep multiple LoRA runs from one cache.")
-    ap.add_argument("--model", default="tiny", help="'tiny' (offline 4-layer Llama) or a HF repo ID / local model dir.")
+    ap.add_argument("--model", default="tiny", help="'tiny' (offline 4-layer synthetic checkpoint) or a HF repo ID / local model dir.")
     ap.add_argument("--cut-layer", type=int, default=2)
     ap.add_argument("--steps", type=int, default=12)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")

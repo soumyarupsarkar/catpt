@@ -1,8 +1,8 @@
 """Minimal batched online RL example comparing critic-free Dr. GRPO vs. a cached-trunk critic.
 
 Completely independent of any external benchmark or domain harness. Uses a self-contained
-4-layer Llama checkpoint (zero downloads, ~3 seconds on CPU or GPU) on a deterministic
-2-turn verifiable-reward task:
+4-layer synthetic CausalLM checkpoint (zero downloads, ~3 seconds on CPU or GPU) on a
+deterministic 2-turn verifiable-reward task:
 
   - Turn 0: model chooses a tool token (inspect vs. skip).
   - Turn 1: depending on the environment's observed state (SAFE vs. BLOCKED), the model

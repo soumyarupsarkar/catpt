@@ -2,8 +2,6 @@
 
 Run with a local checkpoint directory or Hugging Face Hub repo ID:
     uv run --extra qwen4 python examples/hf_layer_stream.py --model-dir Qwen/Qwen4-35B-A3B --cut-layer 36
-    # or for Llama / Qwen3 / Mistral:
-    uv run --extra hf python examples/hf_layer_stream.py --model-dir Qwen/Qwen3-32B --cut-layer 48
 """
 
 from __future__ import annotations

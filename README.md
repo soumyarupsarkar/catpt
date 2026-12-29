@@ -12,29 +12,34 @@ Consumer GPUs and small clusters can serve huge open models thanks to quantizati
 
 ## Quickstart
 
-Install from GitHub with [`uv`](https://docs.astral.sh/uv/):
+### 1. Try it locally (clone and run, zero model downloads)
 
 ```bash
-uv add "catpt[hf] @ git+https://github.com/soumyarupsarkar/catpt.git"     # Llama, Qwen3, Mistral (transformers>=4.56)
-# or for Qwen4-MoE (transformers>=5.26 + tiktoken):
-uv add "catpt[qwen4] @ git+https://github.com/soumyarupsarkar/catpt.git"
+git clone https://github.com/soumyarupsarkar/catpt.git
+cd catpt
+
+# Harvest once, verify step-0 parity, sweep 3 LoRA configs from the same cache, reload and verify delta parity
+uv run --extra interop python examples/one_cache_multi_exp.py
+
+# Multi-turn online RL comparing critic-free Dr. GRPO against a cached-trunk MultiHeadAttentionCritic
+uv run --extra interop python examples/online_rl_cached_critic.py
+```
+
+Both scripts run end-to-end on CPU or GPU in a few seconds using a tiny 4-layer synthetic checkpoint (`one_cache_multi_exp.py` also accepts `--model Qwen/Qwen4-35B-A3B --cut-layer 36` or any supported checkpoint).
+
+### 2. Add `catpt` to your own project
+
+Install with [`uv`](https://docs.astral.sh/uv/):
+
+```bash
+uv add "catpt[qwen4] @ git+https://github.com/soumyarupsarkar/catpt.git"  # Qwen4-MoE (transformers>=5.26 + tiktoken)
+# or for other supported Hugging Face CausalLM checkpoints (transformers>=4.56):
+uv add "catpt[hf] @ git+https://github.com/soumyarupsarkar/catpt.git"
 # or core runtime only (.safetensors cache, protocols, parity, streaming, RL/critic):
 uv add "catpt @ git+https://github.com/soumyarupsarkar/catpt.git"
 ```
 
-### Try it in 2 seconds (no large download required)
-
-Both scripts run end-to-end on a self-contained tiny Llama checkpoint on CPU or GPU (and accept `--model Qwen/Qwen3-0.6B --cut-layer 16` for real checkpoints):
-
-```bash
-# Harvest once, verify step-0 parity, sweep 3 LoRA configs from the same cache, reload & check delta parity
-uv run --extra hf python examples/one_cache_multi_exp.py
-
-# Batched multi-turn online RL comparing critic-free Dr. GRPO vs. a cached-trunk MultiHeadAttentionCritic
-uv run --extra interop python examples/online_rl_cached_critic.py
-```
-
-### Scaling up to a large local model (`Qwen/Qwen4-35B-A3B`)
+### 3. Train `Qwen/Qwen4-35B-A3B` on a 16 GB GPU (`cut_layer=36`)
 
 A 16 GB GPU can serve low-bit (`~2.5 bpw`) quantizations of `Qwen/Qwen4-35B-A3B` (`105.8 GiB` BF16 checkpoint on disk), while standard BF16 LoRA needs `~75-85 GiB` VRAM and 4-bit QLoRA needs `~25-35 GiB`. Training only the last 4 of 40 layers (`cut_layer=36`) cuts BF16 tail weights to `7.3 GiB` (est. `~10-12 GiB` total VRAM at short sequence lengths with gradient checkpointing and on-demand CPU PLE lookup):
 
