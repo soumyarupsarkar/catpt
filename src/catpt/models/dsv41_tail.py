@@ -2065,6 +2065,9 @@ class DeepSeekV41TailPlugin:
         kv_format = str(spec.numerical_profile["kv_format"])
         kwargs.pop("cut_layer", None)
         kwargs.pop("kv_format", None)
+        kwargs.pop("trust_remote_code", None)
+        if "gradient_checkpointing" in kwargs and "grad_checkpointing" not in kwargs:
+            kwargs["grad_checkpointing"] = bool(kwargs.pop("gradient_checkpointing"))
         return DeepSeekV41Tail.from_checkpoint(
             resolved,
             cut_layer=spec.cut_layer,

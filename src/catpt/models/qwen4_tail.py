@@ -1015,6 +1015,9 @@ class Qwen4MoeTailPlugin:
         dtype_name = str(spec.numerical_profile.get("dtype", "BF16"))
         dtype = kwargs.pop("dtype", _st_dtype_to_torch(dtype_name))
         kwargs.pop("cut_layer", None)
+        kwargs.pop("trust_remote_code", None)
+        if "grad_checkpointing" in kwargs and "gradient_checkpointing" not in kwargs:
+            kwargs["gradient_checkpointing"] = bool(kwargs.pop("grad_checkpointing"))
         return Qwen4MoeTail(
             model_dir=resolved,
             cut_layer=spec.cut_layer,

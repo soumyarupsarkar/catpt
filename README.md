@@ -87,7 +87,7 @@ uv run --extra interop python examples/quickstart_lowercase.py
 ```
 
 <details>
-<summary><b>Want to scale up to a 35B MoE? Train <code>Qwen/Qwen4-35B-A3B</code> on a 16 GB GPU (<code>cut_layer=36</code>)</b></summary>
+<summary><b>Want to scale up to a 35B MoE? Teach <code>Qwen/Qwen4-35B-A3B</code> lowercase on a 16 GB GPU (<code>cut_layer=36</code>)</b></summary>
 
 A 16 GB GPU can serve low-bit quantizations of `Qwen/Qwen4-35B-A3B` (`105.8 GiB` BF16 on disk), while standard BF16 LoRA needs `~75-85 GiB` VRAM and 4-bit QLoRA needs `~25-35 GiB`. Freezing layers `0..35` (`cut_layer=36`) brings BF16 tail weights down to `7.3 GiB` (estimated `~10-12 GiB` VRAM at short sequence lengths with gradient checkpointing and on-demand CPU PLE lookup; use `cut_layer=32` at `~13.6 GiB` weights on a 24 GB GPU). Requires `catpt[qwen4]`.
 
@@ -98,10 +98,17 @@ import catpt
 
 model = "Qwen/Qwen4-35B-A3B"
 tok = AutoTokenizer.from_pretrained(model, trust_remote_code=True)
-sequences = [
-    {"id": "probe_0", "ids": tok.encode("Explain why memory bandwidth limits LLM decoding."), "dump_logits": True},
-    {"id": "train_0", "ids": tok.encode("Summarize the key tradeoffs of post-training quantization.")},
+pairs = [
+    ("What is the capital of Japan?", "the capital of japan is tokyo."),
+    ("Name three primary colors.", "red, blue, and yellow."),
+    ("What does HTTP stand for?", "hypertext transfer protocol."),
 ]
+sequences, assistant_starts = [], {}
+for i, (q, a) in enumerate(pairs):
+    prefix = tok.apply_chat_template([{"role": "user", "content": q}], add_generation_prompt=True, enable_thinking=False, return_dict=False)
+    full = tok.apply_chat_template([{"role": "user", "content": q}, {"role": "assistant", "content": a}], enable_thinking=False, return_dict=False)
+    assistant_starts[f"ex_{i}"] = len(prefix)
+    sequences.append({"id": f"ex_{i}", "ids": full, "dump_logits": i == 0})
 
 # 1. Dry-run feasibility, trunk invariance, tail weights (~7.3 GiB), and disk estimate (zero weight download)
 plan = catpt.plan(model, cut_layer=36, num_tokens=500_000)
@@ -109,22 +116,32 @@ assert plan.valid, plan.reason
 
 # 2. Stream frozen layers 0..35 four at a time (unloading each group) -> .safetensors cache
 cache = catpt.harvest(
-    model, sequences, "./qwen4_cache",
-    cut_layer=36, layers_per_group=4, store_mode="disk", device="cuda",
+    model, sequences, "./qwen4_lowercase_cache",
+    cut_layer=36, layers_per_group=4, store_mode="disk", device="cuda", overwrite=True,
 )
 
-# 3. Load ONLY layers 36..39 + hyper_connection_mixer + lm_head (no PLE table or vision encoder), verify parity, & train
+# 3. Load ONLY layers 36..39 + hyper_connection_mixer + lm_head (no PLE table or vision encoder), verify parity
 tail = catpt.load_tail(model, cache, lora_r=16, lora_alpha=32.0, gradient_checkpointing=True, device="cuda")
 assert catpt.verify_parity(tail, cache).passed
 
+# 4. Run assistant-only SFT on cached activations
 opt = torch.optim.AdamW(tail.trainable_parameters(), lr=1e-4)
-sample = cache.load_sample("train_0", device="cuda")
-loss = F.cross_entropy(tail.forward_sample(sample)[:-1].float(), sample.input_ids[1:].long())
-loss.backward()
-opt.step()
+for _ in range(4):
+    for s in sequences:
+        sample = cache.load_sample(s["id"], device="cuda")
+        start = assistant_starts[s["id"]]
+        loss = F.cross_entropy(tail.forward_sample(sample)[start - 1 : -1].float(), sample.input_ids[start:].long())
+        opt.zero_grad(set_to_none=True); loss.backward(); opt.step()
 
-# 4. Export a standard PEFT LoRA directory (loadable directly into HF peft or vLLM --lora-modules)
-tail.save_peft("./qwen4_35b_lora")
+# 5. Export a standard PEFT LoRA directory (load directly into vLLM --lora-modules or HF peft)
+tail.save_peft("./qwen4_lowercase_lora", base_model_name_or_path=model, overwrite=True)
+```
+
+Or run the full 24-pair script directly (pass `--skip-generate` on 16 GB GPUs and serve the exported LoRA on your quantized runtime):
+
+```bash
+uv run --extra qwen4 python examples/quickstart_lowercase.py \
+  --model Qwen/Qwen4-35B-A3B --cut-layer 36 --layers-per-group 4 --store-mode disk --gradient-checkpointing --skip-generate
 ```
 
 </details>

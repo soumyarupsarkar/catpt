@@ -97,6 +97,8 @@ def main() -> None:
     ap.add_argument("--epochs", type=int, default=4)
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--layers-per-group", type=int, default=6)
+    ap.add_argument("--store-mode", choices=("ram", "disk"), default="ram")
+    ap.add_argument("--gradient-checkpointing", action="store_true")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--trust-remote-code", action="store_true", default=True)
     ap.add_argument("--skip-generate", action="store_true")
@@ -151,7 +153,7 @@ def main() -> None:
         cache_dir,
         cut_layer=args.cut_layer,
         layers_per_group=args.layers_per_group,
-        store_mode="ram",
+        store_mode=args.store_mode,
         device=device,
         dtype=dtype_str,
         overwrite=True,
@@ -165,6 +167,7 @@ def main() -> None:
         cache,
         lora_r=args.lora_r,
         lora_alpha=args.lora_alpha,
+        gradient_checkpointing=args.gradient_checkpointing,
         device=device,
         trust_remote_code=args.trust_remote_code,
     )

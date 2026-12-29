@@ -1162,6 +1162,8 @@ class HFTransformerTailPlugin:
         dtype_name = str(spec.numerical_profile.get("dtype", "BF16"))
         dtype = kwargs.pop("dtype", _st_dtype_to_torch(dtype_name))
         kwargs.pop("cut_layer", None)
+        if "gradient_checkpointing" in kwargs and "grad_checkpointing" not in kwargs:
+            kwargs["grad_checkpointing"] = bool(kwargs.pop("gradient_checkpointing"))
         return HFTransformerTail(
             model_dir=resolved,
             cut_layer=spec.cut_layer,
