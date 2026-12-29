@@ -1,4 +1,4 @@
-"""Minimal catpt example: 2-slot layer-streamed harvesting + suffix LoRA training on a Hugging Face model.
+"""Minimal catpt example: 2-slot layer-streamed harvesting + tail LoRA training on a Hugging Face model.
 
 Run with a local checkpoint directory or Hugging Face Hub repo ID:
     uv run --extra qwen4 python examples/hf_layer_stream.py --model-dir Qwen/Qwen4-35B-A3B --cut-layer 36
@@ -16,7 +16,7 @@ import catpt
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Harvest & fine-tune a supported Hugging Face suffix with catpt.")
+    ap = argparse.ArgumentParser(description="Harvest & fine-tune a supported Hugging Face tail with catpt.")
     ap.add_argument(
         "--model-dir",
         type=str,
