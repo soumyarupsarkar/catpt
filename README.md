@@ -90,10 +90,10 @@ Before harvesting or loading a tail, `catpt` validates a versioned **`BoundarySp
 
 ### Batched Online RL & Frozen-Trunk Critics (`catpt.rl`, `catpt.critic`)
 
-Online RL normally requires keeping an inference engine, a trainable policy, and a second full-LLM critic resident in memory at once. Because a frozen prefix-invariant trunk maps every rollout to immutable boundary activations $h_{\text{cut}}$, `catpt` separates rollout generation from tail optimization and reuses those cached activations for value estimation:
+Online RL normally requires keeping an inference engine and a trainable policy (plus a second full-LLM critic for actor-critic methods) resident in memory at once. Because a frozen prefix-invariant trunk maps every rollout to immutable boundary activations $h_{\text{cut}}$, `catpt` separates rollout generation from tail optimization and reuses those cached activations for value estimation:
 
-- **Policy-gradient primitives (`catpt.rl`):** Multi-turn assistant-span logprob extraction, group advantage estimators (`dr_grpo`, `rloo`, `grpo`), self-play preference pairing, and `clipped_pg_kl_loss` supporting CISPO and PPO clipping with capped Schulman $k_3$ KL over PyTorch-recomputed $\log \pi_{\text{old}}$.
-- **Memory-efficient frozen-trunk critics (`catpt.critic`):** `MultiHeadAttentionCritic` is a lightweight causal attention head with learned recency slopes that trains directly on the already-cached prefix activations $h_{\text{cut}}[:\text{turn}]$. It avoids loading a second LLM critic, gives turn-level credit assignment across multi-turn rollouts with zero extra LLM forward passes, and is discarded before serving.
+- **Policy-gradient primitives (`catpt.rl`):** Multi-turn assistant-span logprob extraction, critic-free group advantage estimators (`dr_grpo`, `rloo`, `grpo`), self-play preference pairing, and `clipped_pg_kl_loss` supporting CISPO and PPO clipping with capped Schulman $k_3$ KL over PyTorch-recomputed $\log \pi_{\text{old}}$.
+- **Memory-efficient frozen-trunk critics (`catpt.critic`):** `MultiHeadAttentionCritic` (and custom `TurnCritic` modules) is a lightweight (~0.5M-1.0M parameter) causal attention head with learned recency slopes that trains directly on the already-cached prefix activations $h_{\text{cut}}[:\text{turn}]$. Fitting the critic takes a small separate pass over cached features during training, avoids loading a second LLM critic in VRAM, gives turn-level credit assignment across multi-turn rollouts with zero extra LLM forward passes, and adds zero serving overhead because it is discarded before deployment.
 
 ### Prior Art
 
