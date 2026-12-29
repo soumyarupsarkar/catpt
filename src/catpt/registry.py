@@ -189,7 +189,7 @@ def resolve_model_dir(model_dir: str | Path, *, config_only: bool = False) -> Pa
 
     kwargs: dict[str, Any] = {}
     if config_only:
-        kwargs["allow_patterns"] = ["config.json", "model.safetensors.index.json"]
+        kwargs["allow_patterns"] = ["config.json", "model.safetensors.index.json", "*.py"]
     local_path = snapshot_download(repo_id=raw, **kwargs)
     return Path(local_path)
 

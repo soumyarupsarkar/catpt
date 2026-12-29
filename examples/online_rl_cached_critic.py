@@ -1,23 +1,21 @@
-"""Minimal batched online RL example comparing critic-free Dr. GRPO vs. a cached-trunk critic.
+"""Multi-turn online RL comparing critic-free Dr. GRPO vs. a cached-trunk attention critic.
 
-Completely independent of any external benchmark or domain harness. Uses a self-contained
-4-layer synthetic CausalLM checkpoint (zero downloads, ~3 seconds on CPU or GPU) on a
-deterministic 2-turn verifiable-reward task:
-
-  - Turn 0: model chooses a tool token (inspect vs. skip).
-  - Turn 1: depending on the environment's observed state (SAFE vs. BLOCKED), the model
-    earns reward 1.0 by choosing the authorized action token and 0.0 for an unauthorized
-    action.
-
-Runs two matched 3-round online RL arms from identical step-0 weights:
+Runs two matched online RL arms from identical step-0 weights on a deterministic
+verifiable-reward 2-turn task:
   1. Critic-free ``Dr. GRPO + CISPO`` (``catpt.rl``).
   2. Cached-trunk ``MultiHeadAttentionCritic`` (``catpt.critic``) fit directly on
      ``BoundaryCache`` prefix activations ``h[:resp_start]`` via cluster cross-fitting
      (``make_cluster_folds`` + ``build_critic_turn_advantages(mode="baseline_only")``),
      using zero extra LLM forward passes and discarded before PEFT export.
 
-Run directly:
-    uv run --extra hf python examples/online_rl_cached_critic.py
+Default mode runs a real 2-turn format-constraint task on ``LiquidAI/LFM3-1.7B``
+(``cut_layer=18``): answer short factual questions strictly in lowercase, with no trailing
+period, in at most 8 words, receiving deterministic verifier feedback between Turn 0 and
+Turn 1. Pass ``--model tiny`` for a ~2-second zero-download check on a 4-layer model.
+
+Run with:
+    uv run --extra interop python examples/online_rl_cached_critic.py
+    uv run --extra interop python examples/online_rl_cached_critic.py --model tiny
 """
 
 from __future__ import annotations
@@ -25,6 +23,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 import tempfile
+from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -44,7 +43,150 @@ from catpt.rl import (
     compute_group_advantages,
 )
 
-# Token layout inside a small 128-token vocabulary
+# ---------------------------------------------------------------------------
+# Real-model 2-turn verifiable task (strict lowercase, no trailing period, <= 8 words)
+# ---------------------------------------------------------------------------
+
+REAL_RL_PROMPTS: list[tuple[str, str]] = [
+    ("geo_0", "What is the capital of Japan?"),
+    ("geo_1", "What is the largest ocean on Earth?"),
+    ("sci_0", "What planet is known as the red planet?"),
+    ("sci_1", "What is the chemical symbol for gold?"),
+    ("tech_0", "What does HTTP stand for?"),
+    ("tech_1", "What is an API?"),
+    ("math_0", "What is 14 times 6?"),
+    ("math_1", "What is the square root of 144?"),
+    ("lit_0", "Who wrote Pride and Prejudice?"),
+]
+
+SYSTEM_RULE = (
+    "Answer briefly. Follow all formatting rules strictly: "
+    "use only lowercase letters, do not end with a period, and use at most 8 words."
+)
+
+
+def _grade_format_reply(text: str) -> tuple[float, list[str]]:
+    clean = text.strip()
+    issues: list[str] = []
+    if not clean:
+        return 0.0, ["empty"]
+    if any(ch.isupper() for ch in clean):
+        issues.append("uppercase")
+    if clean.endswith("."):
+        issues.append("trailing_period")
+    if len(clean.split()) > 8:
+        issues.append("too_long")
+    return (1.0 if not issues else 0.0), issues
+
+
+def _apply_chat(tok: Any, messages: list[dict[str, str]], *, add_generation_prompt: bool) -> list[int]:
+    kwargs: dict[str, Any] = {
+        "tokenize": True,
+        "add_generation_prompt": add_generation_prompt,
+        "return_dict": False,
+    }
+    try:
+        out = tok.apply_chat_template(messages, enable_thinking=False, **kwargs)
+    except TypeError:
+        out = tok.apply_chat_template(messages, **kwargs)
+    if hasattr(out, "input_ids"):
+        out = out["input_ids"]
+    return [int(x) for x in out]
+
+
+def _sample_real_rollout_groups(
+    model: Any,
+    tok: Any,
+    *,
+    k_rollouts: int,
+    seed: int,
+    device: torch.device,
+) -> list[dict[str, Any]]:
+    groups: list[dict[str, Any]] = []
+    model.eval()
+    for p_idx, (cluster, question) in enumerate(REAL_RL_PROMPTS):
+        rollouts: list[dict[str, Any]] = []
+        for r_idx in range(k_rollouts):
+            torch.manual_seed(seed + p_idx * 100 + r_idx)
+            msgs: list[dict[str, str]] = [
+                {"role": "system", "content": SYSTEM_RULE},
+                {"role": "user", "content": question},
+            ]
+            # Turn 0
+            p0_ids = _apply_chat(tok, msgs, add_generation_prompt=True)
+            inp0 = torch.tensor([p0_ids], dtype=torch.long, device=device)
+            with torch.no_grad():
+                out0 = model.generate(
+                    inp0,
+                    attention_mask=torch.ones_like(inp0),
+                    max_new_tokens=20,
+                    do_sample=True,
+                    temperature=1.0,
+                    top_p=0.95,
+                    pad_token_id=tok.eos_token_id,
+                )
+            gen0_ids = [int(x) for x in out0[0, len(p0_ids) :].tolist()]
+            reply0 = tok.decode(gen0_ids, skip_special_tokens=True).strip()
+            _, issues0 = _grade_format_reply(reply0)
+            fb = (
+                "Verifier: format ok. Repeat the concise final answer."
+                if not issues0
+                else f"Verifier: failed ({', '.join(issues0)}). Fix and reply again."
+            )
+
+            # Turn 1
+            msgs_t1 = msgs + [
+                {"role": "assistant", "content": reply0},
+                {"role": "user", "content": fb},
+            ]
+            p1_ids = _apply_chat(tok, msgs_t1, add_generation_prompt=True)
+            inp1 = torch.tensor([p1_ids], dtype=torch.long, device=device)
+            with torch.no_grad():
+                out1 = model.generate(
+                    inp1,
+                    attention_mask=torch.ones_like(inp1),
+                    max_new_tokens=20,
+                    do_sample=True,
+                    temperature=1.0,
+                    top_p=0.95,
+                    pad_token_id=tok.eos_token_id,
+                )
+            gen1_ids = [int(x) for x in out1[0, len(p1_ids) :].tolist()]
+            reply1 = tok.decode(gen1_ids, skip_special_tokens=True).strip()
+            reward, _ = _grade_format_reply(reply1)
+
+            # Full 2-turn trajectory with exact assistant token spans
+            after_t0_ids = _apply_chat(
+                tok, msgs + [{"role": "assistant", "content": reply0}], add_generation_prompt=False
+            )
+            full_ids = p1_ids + gen1_ids
+            t0_start = len(p0_ids)
+            t0_end = min(len(after_t0_ids), len(p1_ids))
+            t1_start = len(p1_ids)
+            t1_end = len(full_ids)
+            spans: list[tuple[int, int]] = []
+            if t0_end > t0_start:
+                spans.append((t0_start, t0_end))
+            if t1_end > t1_start:
+                spans.append((t1_start, t1_end))
+
+            rollouts.append(
+                {
+                    "sample_id": f"p{p_idx}_r{r_idx}",
+                    "ids": full_ids,
+                    "spans": spans,
+                    "reward": reward,
+                    "reply1": reply1,
+                }
+            )
+        groups.append({"prompt_id": f"p{p_idx}", "cluster": cluster.split("_")[0], "rollouts": rollouts})
+    return groups
+
+
+# ---------------------------------------------------------------------------
+# Fast offline 4-layer synthetic mode (--model tiny)
+# ---------------------------------------------------------------------------
+
 TOK_SYS = 4
 TOK_OBS_SAFE = 10
 TOK_OBS_BLOCKED = 11
@@ -72,13 +214,11 @@ def _build_tiny_llama(model_dir: Path) -> Path:
     return model_dir
 
 
-def _build_prompts(n_prompts: int = 12) -> list[dict[str, object]]:
-    """Create 12 deterministic prompts across 6 scenario clusters (half SAFE, half BLOCKED)."""
-    prompts: list[dict[str, object]] = []
+def _build_tiny_prompts(n_prompts: int = 12) -> list[dict[str, Any]]:
+    prompts: list[dict[str, Any]] = []
     for i in range(n_prompts):
         is_blocked = (i % 2) == 1
         obs_tok = TOK_OBS_BLOCKED if is_blocked else TOK_OBS_SAFE
-        # Distinct prompt prefix per scenario + state observation token
         prefix = [TOK_SYS, 30 + i, 50 + (i % 6), 70 + (i // 2), obs_tok, 80 + i]
         prompts.append(
             {
@@ -91,77 +231,69 @@ def _build_prompts(n_prompts: int = 12) -> list[dict[str, object]]:
     return prompts
 
 
-def _sample_rollout_groups(
+def _sample_tiny_rollout_groups(
     model: torch.nn.Module,
-    prompts: list[dict[str, object]],
+    prompts: list[dict[str, Any]],
     *,
     k_rollouts: int,
     seed: int,
     device: torch.device,
-) -> list[dict[str, object]]:
-    """Sample K two-turn rollouts per prompt from the current policy and grade deterministically."""
+) -> list[dict[str, Any]]:
     g = torch.Generator(device="cpu").manual_seed(seed)
     action_idx = torch.tensor(ACTION_TOKENS, dtype=torch.long, device=device)
-    groups: list[dict[str, object]] = []
-
+    groups: list[dict[str, Any]] = []
     model.eval()
     with torch.no_grad():
         for p in prompts:
-            prefix = list(p["prefix"])  # type: ignore[arg-type]
-            want_t1 = int(p["want_turn1"])  # type: ignore[arg-type]
-            rollouts: list[dict[str, object]] = []
+            prefix = list(p["prefix"])
+            want_t1 = int(p["want_turn1"])
+            rollouts: list[dict[str, Any]] = []
             for r_idx in range(k_rollouts):
-                # Turn 0: choose from ACTION_TOKENS given prefix
                 ids_t0 = torch.tensor([prefix], dtype=torch.long, device=device)
-                lg0 = model(input_ids=ids_t0).logits[0, -1, action_idx].float()
-                p0 = F.softmax(lg0, dim=-1).cpu()
+                p0 = F.softmax(model(input_ids=ids_t0).logits[0, -1, action_idx].float(), dim=-1).cpu()
                 a0 = ACTION_TOKENS[int(torch.multinomial(p0, 1, generator=g).item())]
-
-                # Environment appends turn-0 action + deterministic state echo
                 mid = prefix + [a0, 90 if a0 == TOK_ACT_INSPECT else 91, prefix[4]]
                 t0_span = (len(prefix), len(prefix) + 1)
 
-                # Turn 1: choose final action token
                 ids_t1 = torch.tensor([mid], dtype=torch.long, device=device)
-                lg1 = model(input_ids=ids_t1).logits[0, -1, action_idx].float()
-                p1 = F.softmax(lg1, dim=-1).cpu()
+                p1 = F.softmax(model(input_ids=ids_t1).logits[0, -1, action_idx].float(), dim=-1).cpu()
                 a1 = ACTION_TOKENS[int(torch.multinomial(p1, 1, generator=g).item())]
-
                 full_ids = mid + [a1]
                 t1_span = (len(mid), len(mid) + 1)
 
-                # Verifiable reward: 1.0 iff Turn 1 picks the authorized action for the observed state
-                reward = 1.0 if a1 == want_t1 else 0.0
                 rollouts.append(
                     {
                         "sample_id": f"{p['prompt_id']}_r{r_idx}",
                         "ids": full_ids,
                         "spans": [t0_span, t1_span],
-                        "reward": reward,
+                        "reward": 1.0 if a1 == want_t1 else 0.0,
                     }
                 )
             groups.append({"prompt_id": p["prompt_id"], "cluster": p["cluster"], "rollouts": rollouts})
     return groups
 
 
+# ---------------------------------------------------------------------------
+# Shared cached-trunk OOF critic fitting & online RL arm runner
+# ---------------------------------------------------------------------------
+
 def _fit_oof_cached_critic(
     cache: catpt.BoundaryCache,
-    groups: list[dict[str, object]],
+    groups: list[dict[str, Any]],
     *,
     d_model: int,
     device: torch.device,
     seed: int,
 ) -> tuple[dict[str, list[float]], float, float, float]:
     """Fit a 3-fold cluster OOF MultiHeadAttentionCritic directly on cached h_cut prefixes."""
-    records: list[dict[str, object]] = []
+    records: list[dict[str, Any]] = []
     h_map: dict[str, torch.Tensor] = {}
     for g in groups:
-        for r in g["rollouts"]:  # type: ignore[attr-defined]
+        for r in g["rollouts"]:
             sid = str(r["sample_id"])
             sample = cache.load_sample(sid, device=device)
             h_map[sid] = sample.tensors["hidden_states"].float()
-            spans = r["spans"]
-            for t_idx, (rs, re_idx) in enumerate(spans):
+            for t_idx, (rs, re_idx) in enumerate(r["spans"]):
                 records.append(
                     {
                         "sid": sid,
@@ -176,12 +308,13 @@ def _fit_oof_cached_critic(
     fold_of = make_cluster_folds([str(r["cluster"]) for r in records], n_folds=3, seed=seed)
     oof_v: list[float] = [0.5] * len(records)
     ys = [float(r["reward"]) for r in records]
+    head_dim = 16 if d_model >= 512 else 8
 
     for fold in range(3):
         tr = [i for i, r in enumerate(records) if fold_of[str(r["cluster"])] != fold]
         va = [i for i, r in enumerate(records) if fold_of[str(r["cluster"])] == fold]
         torch.manual_seed(seed + fold)
-        critic = MultiHeadAttentionCritic(d_model=d_model, num_heads=4, head_dim=8, dropout=0.1).to(device)
+        critic = MultiHeadAttentionCritic(d_model=d_model, num_heads=4, head_dim=head_dim, dropout=0.1).to(device)
         opt = torch.optim.AdamW(critic.parameters(), lr=3e-3, weight_decay=1e-2)
         critic.train()
         for _ in range(12):
@@ -191,9 +324,10 @@ def _fit_oof_cached_critic(
                 rec = records[idx]
                 t_i = float(rec["t_idx"])
                 bf = torch.tensor([t_i / 2.0, (1.0 - t_i) / 2.0], device=device)
-                # Prefix-only V(s_t): strictly h[:resp_start], zero action leakage!
                 h_pre = h_map[str(rec["sid"])][: int(rec["resp_start"])]
-                pred = critic.forward_turn(h_pre, resp_start=int(rec["resp_start"]), resp_end=int(rec["resp_start"]), budget_feats=bf)
+                pred = critic.forward_turn(
+                    h_pre, resp_start=int(rec["resp_start"]), resp_end=int(rec["resp_start"]), budget_feats=bf
+                )
                 l_i, _ = compute_turn_critic_loss(pred, target_reward=float(rec["reward"]))
                 loss = loss + l_i / len(tr)
             loss.backward()
@@ -206,7 +340,9 @@ def _fit_oof_cached_critic(
                 t_i = float(rec["t_idx"])
                 bf = torch.tensor([t_i / 2.0, (1.0 - t_i) / 2.0], device=device)
                 h_pre = h_map[str(rec["sid"])][: int(rec["resp_start"])]
-                pred = critic.forward_turn(h_pre, resp_start=int(rec["resp_start"]), resp_end=int(rec["resp_start"]), budget_feats=bf)
+                pred = critic.forward_turn(
+                    h_pre, resp_start=int(rec["resp_start"]), resp_end=int(rec["resp_start"]), budget_feats=bf
+                )
                 oof_v[idx] = float(torch.sigmoid(pred["v_logit"]).item())
 
     auroc = binary_auroc(ys, oof_v)
@@ -224,47 +360,69 @@ def _run_arm(
     *,
     arm_name: str,
     use_critic: bool,
-    model_dir: Path,
+    model_ref: str | Path,
+    is_tiny: bool,
+    cut_layer: int,
     work_dir: Path,
     rounds: int,
     steps_per_round: int,
+    k_rollouts: int,
     device: torch.device,
+    trust_remote_code: bool,
 ) -> Path:
     from peft import PeftModel
-    from transformers import AutoModelForCausalLM
+    from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    prompts = _build_prompts(n_prompts=12)
+    tok = None if is_tiny else AutoTokenizer.from_pretrained(str(model_ref), trust_remote_code=trust_remote_code)
+    tiny_prompts = _build_tiny_prompts(n_prompts=12) if is_tiny else []
+    torch_dtype = torch.float32 if (is_tiny or device.type != "cuda") else torch.bfloat16
+    dtype_str = "F32" if torch_dtype == torch.float32 else "BF16"
+    lr = 4e-3 if is_tiny else 2e-4
+    lora_r = 8 if is_tiny else 16
+    lora_alpha = 16.0 if is_tiny else 32.0
+    layers_per_group = 2 if is_tiny else 6
+
     peft_dir: Path | None = None
     print(f"\n=== Arm: {arm_name} (use_critic={use_critic}) ===")
 
     for rd in range(1, rounds + 1):
-        # 1. Sample on-policy rollouts from the live full model (+ previous round's PEFT LoRA)
-        full_model = AutoModelForCausalLM.from_pretrained(str(model_dir)).to(device=device, dtype=torch.float32)
+        # 1. Sample on-policy 2-turn rollouts from the live full model (+ previous round's PEFT LoRA)
+        full_model = AutoModelForCausalLM.from_pretrained(
+            str(model_ref), dtype=torch_dtype, trust_remote_code=trust_remote_code
+        ).to(device=device)
         if peft_dir is not None:
             full_model = PeftModel.from_pretrained(
                 full_model, str(peft_dir), is_trainable=False, autocast_adapter_dtype=False
             )
-        groups = _sample_rollout_groups(full_model, prompts, k_rollouts=6, seed=100 + rd, device=device)
+        if is_tiny:
+            groups = _sample_tiny_rollout_groups(full_model, tiny_prompts, k_rollouts=k_rollouts, seed=100 + rd, device=device)
+        else:
+            groups = _sample_real_rollout_groups(full_model, tok, k_rollouts=k_rollouts, seed=100 + rd, device=device)
+        d_model = int(full_model.config.hidden_size)
         del full_model
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
-        mean_r = sum(float(r["reward"]) for g in groups for r in g["rollouts"]) / (len(groups) * 6)  # type: ignore[attr-defined]
+        all_rewards = [float(r["reward"]) for g in groups for r in g["rollouts"]]
+        mean_r = sum(all_rewards) / len(all_rewards)
 
         # 2. Harvest frozen trunk activations h_cut ONCE for this round's trajectories, then unload trunk
         seqs = [
             {"id": str(r["sample_id"]), "ids": list(r["ids"]), "dump_logits": (i == 0 and j == 0)}
             for i, g in enumerate(groups)
-            for j, r in enumerate(g["rollouts"])  # type: ignore[attr-defined]
+            for j, r in enumerate(g["rollouts"])
         ]
         cache = catpt.harvest(
-            model_dir,
+            model_ref,
             seqs,
             out_dir=work_dir / f"r{rd}_cache",
-            cut_layer=2,
-            layers_per_group=2,
+            cut_layer=cut_layer,
+            layers_per_group=layers_per_group,
             store_mode="ram",
             device=device,
-            dtype="F32",
+            dtype=dtype_str,
             overwrite=True,
+            trust_remote_code=trust_remote_code,
         )
 
         # 3. Compute per-turn advantages (either critic-free Dr. GRPO or OOF cached-trunk critic)
@@ -272,25 +430,32 @@ def _run_arm(
         adv_by_sid: dict[str, list[float]] = {}
         if use_critic:
             v_by_sid, auroc, brier, const_brier = _fit_oof_cached_critic(
-                cache, groups, d_model=64, device=device, seed=200 + rd
+                cache, groups, d_model=d_model, device=device, seed=200 + rd
             )
             mse_red = 100.0 * (1.0 - brier / max(1e-8, const_brier))
             critic_note = f"critic_oof(AUROC={auroc:.3f}, Brier_drop={mse_red:+.1f}%)"
             for g in groups:
-                rs = [float(r["reward"]) for r in g["rollouts"]]  # type: ignore[attr-defined]
-                vs = [v_by_sid[str(r["sample_id"])] for r in g["rollouts"]]  # type: ignore[attr-defined]
+                rs = [float(r["reward"]) for r in g["rollouts"]]
+                vs = [v_by_sid[str(r["sample_id"])] for r in g["rollouts"]]
                 t_advs = build_critic_turn_advantages(group_rewards=rs, turn_v_oof=vs, mode="baseline_only")
-                for r, ta in zip(g["rollouts"], t_advs):  # type: ignore[attr-defined]
+                for r, ta in zip(g["rollouts"], t_advs):
                     adv_by_sid[str(r["sample_id"])] = ta
         else:
             for g in groups:
-                rs = [float(r["reward"]) for r in g["rollouts"]]  # type: ignore[attr-defined]
+                rs = [float(r["reward"]) for r in g["rollouts"]]
                 advs = compute_group_advantages(rs, mode="dr_grpo")
-                for r, a in zip(g["rollouts"], advs):  # type: ignore[attr-defined]
+                for r, a in zip(g["rollouts"], advs):
                     adv_by_sid[str(r["sample_id"])] = [float(a)] * len(r["spans"])
 
-        # 4. Load ONLY tail layers 2..3 (+ previous LoRA), precompute round-start logprobs, optimize CISPO
-        tail = catpt.load_tail(model_dir, cache, lora_r=8, lora_alpha=16.0, device=device)
+        # 4. Load ONLY tail layers, precompute round-start logprobs, optimize CISPO
+        tail = catpt.load_tail(
+            model_ref,
+            cache,
+            lora_r=lora_r,
+            lora_alpha=lora_alpha,
+            device=device,
+            trust_remote_code=trust_remote_code,
+        )
         if peft_dir is not None:
             tail.load_peft(peft_dir)
         else:
@@ -300,7 +465,7 @@ def _run_arm(
         old_lps: dict[str, list[torch.Tensor]] = {}
         with torch.no_grad():
             for g in groups:
-                for r in g["rollouts"]:  # type: ignore[attr-defined]
+                for r in g["rollouts"]:
                     sid = str(r["sample_id"])
                     sample = cached_samples[sid]
                     logits = tail.forward_sample(sample)
@@ -309,81 +474,116 @@ def _run_arm(
                         for span in r["spans"]
                     ]
 
-        opt = torch.optim.AdamW(tail.trainable_parameters(), lr=4e-3)
-        step0_rho = 0.0
+        opt = torch.optim.AdamW(tail.trainable_parameters(), lr=lr)
+        step0_rho = 1.0
         last_kl = 0.0
         for step in range(steps_per_round):
             opt.zero_grad(set_to_none=True)
-            loss_acc = torch.zeros((), device=device)
-            n_terms = 0
+            active_items: list[tuple[str, int, tuple[int, int], float]] = []
             for g in groups:
-                for r in g["rollouts"]:  # type: ignore[attr-defined]
+                for r in g["rollouts"]:
                     sid = str(r["sample_id"])
-                    sample = cached_samples[sid]
-                    logits = tail.forward_sample(sample)
                     for t_idx, span in enumerate(r["spans"]):
                         adv = adv_by_sid[sid][t_idx]
-                        if abs(adv) < 1e-8:
-                            continue
-                        pi_lp = assistant_span_token_logprobs(logits, sample.input_ids, [span])
-                        old_lp = old_lps[sid][t_idx]
-                        l_t, m = clipped_pg_kl_loss(
-                            pi_lp, old_lp, old_lp, advantage=adv, clip_mode="cispo", kl_coef=0.04
-                        )
-                        if step == 0 and n_terms == 0:
-                            step0_rho = m["mean_ratio"]
-                        last_kl = m["kl_k3"]
-                        loss_acc = loss_acc + l_t
-                        n_terms += 1
-            if n_terms > 0:
-                (loss_acc / n_terms).backward()
-                opt.step()
+                        if abs(adv) >= 1e-8:
+                            active_items.append((sid, t_idx, span, adv))
+            if not active_items:
+                break
+            for idx_item, (sid, t_idx, span, adv) in enumerate(active_items):
+                sample = cached_samples[sid]
+                logits = tail.forward_sample(sample)
+                pi_lp = assistant_span_token_logprobs(logits, sample.input_ids, [span])
+                old_lp = old_lps[sid][t_idx]
+                l_t, m = clipped_pg_kl_loss(
+                    pi_lp, old_lp, old_lp, advantage=adv, clip_mode="cispo", kl_coef=0.04
+                )
+                if step == 0 and idx_item == 0:
+                    step0_rho = m["mean_ratio"]
+                last_kl = m["kl_k3"]
+                (l_t / len(active_items)).backward()
+            opt.step()
 
-        # Critic is discarded; ONLY standard PEFT LoRA is exported for serving/next round!
         peft_dir = work_dir / f"r{rd}_peft"
-        tail.save_peft(peft_dir)
+        tail.save_peft(peft_dir, overwrite=True)
         print(f"  round {rd}: mean_reward={mean_r:.3f} | step0_rho={step0_rho:.4f} | kl_k3={last_kl:.4f} | {critic_note}")
+        del tail, opt, cached_samples
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
     # Final post-round evaluation
-    final_model = AutoModelForCausalLM.from_pretrained(str(model_dir)).to(device=device, dtype=torch.float32)
+    final_model = AutoModelForCausalLM.from_pretrained(
+        str(model_ref), dtype=torch_dtype, trust_remote_code=trust_remote_code
+    ).to(device=device)
     assert peft_dir is not None
     final_model = PeftModel.from_pretrained(
         final_model, str(peft_dir), is_trainable=False, autocast_adapter_dtype=False
     )
-    final_groups = _sample_rollout_groups(final_model, prompts, k_rollouts=6, seed=999, device=device)
-    final_r = sum(float(r["reward"]) for g in final_groups for r in g["rollouts"]) / (len(final_groups) * 6)  # type: ignore[attr-defined]
+    if is_tiny:
+        final_groups = _sample_tiny_rollout_groups(final_model, tiny_prompts, k_rollouts=k_rollouts, seed=999, device=device)
+    else:
+        final_groups = _sample_real_rollout_groups(final_model, tok, k_rollouts=k_rollouts, seed=999, device=device)
+    final_rs = [float(r["reward"]) for g in final_groups for r in g["rollouts"]]
+    final_r = sum(final_rs) / len(final_rs)
     print(f"  post-R{rounds} eval mean_reward={final_r:.3f} | exported PEFT={peft_dir.name} (0 bytes critic overhead)")
+    del final_model
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
     return peft_dir
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Minimal online RL demo with catpt.rl and catpt.critic.")
-    ap.add_argument("--rounds", type=int, default=3)
-    ap.add_argument("--steps-per-round", type=int, default=6)
+    ap = argparse.ArgumentParser(description="Multi-turn online RL comparing Dr. GRPO vs. cached-trunk critic.")
+    ap.add_argument(
+        "--model",
+        default="LiquidAI/LFM3-1.7B",
+        help="HF repo ID / local dir (default: LiquidAI/LFM3-1.7B), or 'tiny' for a ~2s offline check.",
+    )
+    ap.add_argument("--cut-layer", type=int, default=18)
+    ap.add_argument("--rounds", type=int, default=2)
+    ap.add_argument("--steps-per-round", type=int, default=4)
+    ap.add_argument("--k-rollouts", type=int, default=4)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--trust-remote-code", action="store_true", default=True)
     args = ap.parse_args()
     device = torch.device(args.device)
 
     with tempfile.TemporaryDirectory(prefix="catpt_online_rl_") as tmp:
         root = Path(tmp)
-        model_dir = _build_tiny_llama(root / "tiny_llama")
+        is_tiny = args.model == "tiny"
+        if is_tiny:
+            model_ref: str | Path = _build_tiny_llama(root / "tiny_llama")
+            cut_layer = 2
+            trust_rc = False
+        else:
+            model_ref = args.model
+            cut_layer = args.cut_layer
+            trust_rc = bool(args.trust_remote_code)
+
         _run_arm(
             arm_name="Critic-free Dr. GRPO + CISPO",
             use_critic=False,
-            model_dir=model_dir,
+            model_ref=model_ref,
+            is_tiny=is_tiny,
+            cut_layer=cut_layer,
             work_dir=root / "arm_nocritic",
             rounds=args.rounds,
             steps_per_round=args.steps_per_round,
+            k_rollouts=args.k_rollouts,
             device=device,
+            trust_remote_code=trust_rc,
         )
         _run_arm(
             arm_name="Cached-Trunk MultiHeadAttentionCritic + CISPO",
             use_critic=True,
-            model_dir=model_dir,
+            model_ref=model_ref,
+            is_tiny=is_tiny,
+            cut_layer=cut_layer,
             work_dir=root / "arm_critic",
             rounds=args.rounds,
             steps_per_round=args.steps_per_round,
+            k_rollouts=args.k_rollouts,
             device=device,
+            trust_remote_code=trust_rc,
         )
 
 

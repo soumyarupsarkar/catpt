@@ -286,7 +286,11 @@ class VLLMHiddenStatesHarvester:
         **kwargs: Any,
     ) -> PlanReport:
         rep = HFTransformerTailPlugin().plan(
-            model_dir, cut_layer=cut_layer, num_tokens=num_tokens, dtype=dtype
+            model_dir,
+            cut_layer=cut_layer,
+            num_tokens=num_tokens,
+            dtype=dtype,
+            trust_remote_code=bool(kwargs.get("trust_remote_code", False)),
         )
         if rep.valid:
             rep.extra["harvester"] = self.name

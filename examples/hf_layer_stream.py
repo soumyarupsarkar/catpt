@@ -26,10 +26,16 @@ def main() -> None:
     ap.add_argument("--layers-per-group", type=int, default=4)
     ap.add_argument("--store-mode", choices=("ram", "disk"), default="ram")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--trust-remote-code", action="store_true")
     args = ap.parse_args()
 
     # 1. Dry-run feasibility, prefix-invariance, VRAM, and disk estimate (zero GPU allocation)
-    plan = catpt.plan(args.model_dir, cut_layer=args.cut_layer, num_tokens=512)
+    plan = catpt.plan(
+        args.model_dir,
+        cut_layer=args.cut_layer,
+        num_tokens=512,
+        trust_remote_code=args.trust_remote_code,
+    )
     if not plan.valid:
         raise SystemExit(f"Invalid cut_layer={args.cut_layer}: {plan.reason} (valid: {plan.valid_cut_layers})")
     print("Plan:", plan.to_dict())
@@ -47,10 +53,18 @@ def main() -> None:
         layers_per_group=args.layers_per_group,
         store_mode=args.store_mode,
         device=args.device,
+        trust_remote_code=args.trust_remote_code,
     )
 
     # 3. Materialize ONLY suffix layers [cut_layer..L-1] + norm + lm_head, attach BF16 LoRA, verify step-0 parity
-    tail = catpt.load_tail(args.model_dir, cache, lora_r=16, lora_alpha=32.0, device=args.device)
+    tail = catpt.load_tail(
+        args.model_dir,
+        cache,
+        lora_r=16,
+        lora_alpha=32.0,
+        device=args.device,
+        trust_remote_code=args.trust_remote_code,
+    )
     parity = catpt.verify_parity(tail, cache)
     print("Step-0 parity:", parity.to_dict())
     assert parity.passed

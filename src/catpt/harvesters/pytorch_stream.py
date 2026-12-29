@@ -28,11 +28,16 @@ from ..models.hf_tail import (
     _assert_no_meta_tensors,
     _build_layer_attention_mask,
     _build_meta_hf_causal_lm,
+    _compute_position_embeddings,
+    _get_final_norm,
+    _get_rotary_emb,
     _inspect_hf_architecture,
+    _layer_is_non_attention,
     _layer_uses_sliding_window,
     _materialize_module_from_shards,
     _reconstruct_rotary_embeddings,
     _run_hf_decoder_layer,
+    _select_layer_position_embeddings,
     _st_dtype_to_torch,
     _validate_hf_cut_invariance,
 )
@@ -96,10 +101,15 @@ class PyTorchStreamHarvester:
         num_tokens: int = 0,
         layers_per_group: int = 4,
         dtype: str = "BF16",
+        trust_remote_code: bool = False,
         **kwargs: Any,
     ) -> PlanReport:
         rep = HFTransformerTailPlugin().plan(
-            model_dir, cut_layer=cut_layer, num_tokens=num_tokens, dtype=dtype
+            model_dir,
+            cut_layer=cut_layer,
+            num_tokens=num_tokens,
+            dtype=dtype,
+            trust_remote_code=bool(trust_remote_code),
         )
         if rep.valid:
             n_groups = (int(cut_layer) + max(1, int(layers_per_group)) - 1) // max(1, int(layers_per_group))
@@ -126,6 +136,7 @@ class PyTorchStreamHarvester:
         provenance: dict[str, Any] | None = None,
         run_fingerprint: str | None = None,
         overwrite: bool = False,
+        trust_remote_code: bool = False,
         **kwargs: Any,
     ) -> BoundaryCache:
         """Harvest frozen trunk ``0 .. cut_layer - 1`` activations into a canonical `.safetensors` cache."""
@@ -133,6 +144,9 @@ class PyTorchStreamHarvester:
         raw_cfg = json.loads((mdir / "config.json").read_text(encoding="utf-8"))
         arch = _inspect_hf_architecture(raw_cfg)
         _validate_hf_cut_invariance(arch, int(cut_layer))
+        non_attn_types = tuple(arch["non_attention_layer_types"])
+        final_norm_attr = str(arch["final_norm_attr"])
+        trust_rc = bool(trust_remote_code)
 
         if isinstance(dtype, str):
             torch_dtype = _st_dtype_to_torch(dtype)
@@ -166,7 +180,7 @@ class PyTorchStreamHarvester:
 
         with _ShardTensorLoader(mdir) as loader:
             # Stage 0: load ONLY embed_tokens (kept ONLY in embed_holder so clearing releases it completely!).
-            _, meta_embed_model = _build_meta_hf_causal_lm(mdir)
+            _, meta_embed_model = _build_meta_hf_causal_lm(mdir, trust_remote_code=trust_rc)
             embed_holder: list[torch.nn.Module | None] = [meta_embed_model.model.embed_tokens]
             embed_scale = float(getattr(meta_embed_model.model, "embed_scale", 1.0) or 1.0)
             del meta_embed_model
@@ -194,10 +208,10 @@ class PyTorchStreamHarvester:
                     if dev.type == "cuda" and torch.cuda.is_available():
                         torch.cuda.empty_cache()
 
-                g_cfg, meta_m = _build_meta_hf_causal_lm(mdir)
+                g_cfg, meta_m = _build_meta_hf_causal_lm(mdir, trust_remote_code=trust_rc)
                 group_indices = list(range(start, end))
                 group_layers: list[torch.nn.Module] = [meta_m.model.layers[i] for i in group_indices]
-                rot = getattr(meta_m.model, "rotary_emb", None)
+                rot = _get_rotary_emb(meta_m.model)
                 del meta_m
 
                 holder = torch.nn.Module()
@@ -226,16 +240,28 @@ class PyTorchStreamHarvester:
                 h = state["hidden_states"].to(device=dev, dtype=torch_dtype).unsqueeze(0)
                 t = int(h.shape[1])
                 pos = torch.arange(t, dtype=torch.long, device=dev).unsqueeze(0)
-                pe = handle.rotary_emb(h, pos) if handle.rotary_emb is not None else None
-                mask_cache: dict[int | None, torch.Tensor | None] = {}
+                pe = _compute_position_embeddings(handle.rotary_emb, h, pos)
+                mask_cache: dict[tuple[bool, int | None], torch.Tensor | None] = {}
                 for li, ly in zip(handle.layer_indices, handle.layers):
-                    sw_key = _layer_uses_sliding_window(handle.hf_cfg, li)
-                    if sw_key not in mask_cache:
-                        mask_cache[sw_key] = _build_layer_attention_mask(
-                            handle.hf_cfg, li, t, dtype=torch_dtype, device=dev
+                    is_non_attn = _layer_is_non_attention(handle.hf_cfg, li, non_attn_types)
+                    sw_key = None if is_non_attn else _layer_uses_sliding_window(handle.hf_cfg, li)
+                    cache_key = (is_non_attn, sw_key)
+                    if cache_key not in mask_cache:
+                        mask_cache[cache_key] = _build_layer_attention_mask(
+                            handle.hf_cfg,
+                            li,
+                            t,
+                            dtype=torch_dtype,
+                            device=dev,
+                            non_attention_layer_types=non_attn_types,
                         )
+                    layer_pe = _select_layer_position_embeddings(pe, handle.hf_cfg, li)
                     h = _run_hf_decoder_layer(
-                        ly, h, position_ids=pos, position_embeddings=pe, attention_mask=mask_cache[sw_key]
+                        ly,
+                        h,
+                        position_ids=pos,
+                        position_embeddings=layer_pe,
+                        attention_mask=mask_cache[cache_key],
                     )
                 return {"hidden_states": h.squeeze(0).to(dtype=torch_dtype)}
 
@@ -297,12 +323,12 @@ class PyTorchStreamHarvester:
                             torch.cuda.empty_cache()
 
                 # Load ONLY norm + lm_head to project probe positions
-                p_cfg, meta_head = _build_meta_hf_causal_lm(mdir)
-                norm = meta_head.model.norm
+                p_cfg, meta_head = _build_meta_hf_causal_lm(mdir, trust_remote_code=trust_rc)
+                norm, norm_prefix = _get_final_norm(meta_head.model, final_norm_attr)
                 lm_head = meta_head.lm_head
                 softcap = getattr(p_cfg, "final_logit_softcapping", None)
                 del meta_head
-                _materialize_module_from_shards(norm, "model.norm", loader, device=dev, dtype=torch_dtype)
+                _materialize_module_from_shards(norm, norm_prefix, loader, device=dev, dtype=torch_dtype)
                 lm_aliases = (
                     {"lm_head.weight": "model.embed_tokens.weight"} if arch["tie_word_embeddings"] else None
                 )

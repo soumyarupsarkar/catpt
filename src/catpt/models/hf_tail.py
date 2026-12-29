@@ -21,6 +21,7 @@ Key correctness invariants enforced here:
 from __future__ import annotations
 
 import contextlib
+from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
@@ -46,17 +47,113 @@ from ..spec import (
 BF16 = torch.bfloat16
 F32 = torch.float32
 
-_SUPPORTED_HF_MODEL_TYPES: frozenset[str] = frozenset(
-    {
-        "llama",
-        "mistral",
-        "qwen2",
-        "qwen3",
-        "phi3",
-        "olmo2",
-        "smollm3",
-    }
+@dataclass(frozen=True)
+class HFArchitectureSpec:
+    """Declarative contract for a sequential Hugging Face CausalLM supported by ``hf_causal_lm``."""
+
+    model_type: str
+    final_norm_attr: str = "norm"
+    default_target_projections: tuple[str, ...] = ("q_proj", "k_proj", "v_proj", "o_proj")
+    non_attention_layer_types: tuple[str, ...] = ()
+    requires_remote_code: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.model_type or not isinstance(self.model_type, str):
+            raise ValueError("HFArchitectureSpec.model_type must be a non-empty string")
+        if not self.final_norm_attr or not isinstance(self.final_norm_attr, str):
+            raise ValueError("HFArchitectureSpec.final_norm_attr must be a non-empty string")
+        if not self.default_target_projections:
+            raise ValueError("HFArchitectureSpec.default_target_projections must be non-empty")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "model_type": self.model_type,
+            "final_norm_attr": self.final_norm_attr,
+            "default_target_projections": list(self.default_target_projections),
+            "non_attention_layer_types": list(self.non_attention_layer_types),
+            "requires_remote_code": bool(self.requires_remote_code),
+        }
+
+
+_BUILTIN_HF_ARCHITECTURES: tuple[HFArchitectureSpec, ...] = (
+    HFArchitectureSpec(model_type="llama"),
+    HFArchitectureSpec(model_type="mistral"),
+    HFArchitectureSpec(model_type="qwen2"),
+    HFArchitectureSpec(model_type="qwen3"),
+    HFArchitectureSpec(model_type="phi3"),
+    HFArchitectureSpec(model_type="olmo2"),
+    HFArchitectureSpec(model_type="smollm3"),
+    HFArchitectureSpec(
+        model_type="lfm2",
+        final_norm_attr="embedding_norm",
+        default_target_projections=("q_proj", "k_proj", "v_proj", "in_proj", "out_proj"),
+        non_attention_layer_types=("conv",),
+    ),
+    HFArchitectureSpec(
+        model_type="lfm3",
+        final_norm_attr="embedding_norm",
+        default_target_projections=("q_proj", "k_proj", "v_proj", "o_proj", "in_proj", "out_proj"),
+        non_attention_layer_types=("conv",),
+        requires_remote_code=True,
+    ),
 )
+
+_HF_ARCHITECTURES: dict[str, HFArchitectureSpec] = {
+    spec.model_type: spec for spec in _BUILTIN_HF_ARCHITECTURES
+}
+
+
+def register_hf_architecture(
+    model_type: str,
+    *,
+    final_norm_attr: str = "norm",
+    default_target_projections: Sequence[str] = ("q_proj", "k_proj", "v_proj", "o_proj"),
+    non_attention_layer_types: Sequence[str] = (),
+    requires_remote_code: bool = False,
+    replace: bool = False,
+) -> HFArchitectureSpec:
+    """Register a sequential Hugging Face ``model_type`` for generic ``hf_causal_lm`` support.
+
+    User code can register new sequential CausalLM architectures without modifying ``catpt``.
+    Trunk-invariance checks (quantized configs, looped layers, cross-layer residuals, shared KV
+    caches, and per-layer embeddings) remain enforced automatically.
+    """
+    mt = str(model_type).strip().lower()
+    if not mt:
+        raise ValueError("model_type must be a non-empty string")
+    if mt in _HF_ARCHITECTURES and not replace:
+        raise ValueError(
+            f"HF architecture {mt!r} is already registered (pass replace=True to override)"
+        )
+    spec = HFArchitectureSpec(
+        model_type=mt,
+        final_norm_attr=str(final_norm_attr),
+        default_target_projections=tuple(str(p) for p in default_target_projections),
+        non_attention_layer_types=tuple(str(t) for t in non_attention_layer_types),
+        requires_remote_code=bool(requires_remote_code),
+    )
+    _HF_ARCHITECTURES[mt] = spec
+    return spec
+
+
+def unregister_hf_architecture(model_type: str) -> None:
+    """Remove a registered Hugging Face ``model_type`` from generic ``hf_causal_lm`` support."""
+    _HF_ARCHITECTURES.pop(str(model_type).strip().lower(), None)
+
+
+def get_hf_architecture(model_type: str) -> HFArchitectureSpec:
+    mt = str(model_type).strip().lower()
+    if mt not in _HF_ARCHITECTURES:
+        raise KeyError(
+            f"Unknown HF architecture {mt!r}; registered: {sorted(_HF_ARCHITECTURES)}"
+        )
+    return _HF_ARCHITECTURES[mt]
+
+
+def list_hf_architectures() -> dict[str, dict[str, Any]]:
+    """Return metadata for all registered sequential Hugging Face architectures."""
+    return {mt: spec.to_dict() for mt, spec in sorted(_HF_ARCHITECTURES.items())}
+
 
 _LOOP_BOOL_KEYS = ("layer_sharing", "block_sharing")
 _LOOP_INT_KEYS = ("num_loops", "loop_count", "recurrent_depth")
@@ -67,6 +164,11 @@ _CROSS_RESIDUAL_BOOL_KEYS = (
     "hyper_connections",
 )
 _CROSS_RESIDUAL_INT_KEYS = ("hc_mult",)
+_CROSS_LAYER_STATE_INT_KEYS = (
+    "num_kv_shared_layers",
+    "hidden_size_per_layer_input",
+    "vocab_size_per_layer_input",
+)
 
 
 def _st_dtype_to_torch(name: str) -> torch.dtype:
@@ -194,6 +296,13 @@ def _is_unsupported_cross_residual(config: dict[str, Any], tc: dict[str, Any]) -
                 return f"{key}={val!r}"
         elif val is not None and int(val) > 1:
             return f"{key}={val!r}"
+    for key in _CROSS_LAYER_STATE_INT_KEYS:
+        val = tc.get(key, config.get(key))
+        if isinstance(val, bool):
+            if val:
+                return f"{key}={val!r}"
+        elif val is not None and int(val) > 0:
+            return f"{key}={val!r}"
     return None
 
 
@@ -221,12 +330,15 @@ def _inspect_hf_architecture(config: dict[str, Any]) -> dict[str, Any]:
     mt = str(config.get("model_type") or tc.get("model_type") or "").lower()
     if mt == "deepseek_v41":
         raise ValueError("DeepSeek-V4.1 checkpoints must use the 'deepseek_v41' plugin, not 'hf_causal_lm'")
-    if mt not in _SUPPORTED_HF_MODEL_TYPES:
+    if mt not in _HF_ARCHITECTURES:
         raise ValueError(
-            f"Model type {mt!r} is not supported by the generic 'hf_causal_lm' plugin "
-            f"(supported: {sorted(_SUPPORTED_HF_MODEL_TYPES)}). "
-            "Implement a dedicated catpt plugin for architecture-specific scaling, rotary, or mask semantics."
+            f"Model type {mt!r} is not registered for the generic 'hf_causal_lm' plugin "
+            f"(registered: {sorted(_HF_ARCHITECTURES)}). "
+            "If this is a standard sequential CausalLM with single-tensor hidden_states boundaries, "
+            "register it with catpt.register_hf_architecture(...), or implement a dedicated catpt plugin "
+            "for architecture-specific state or mask semantics."
         )
+    arch_spec = _HF_ARCHITECTURES[mt]
 
     if config.get("quantization_config") or tc.get("quantization_config"):
         raise ValueError(
@@ -237,7 +349,7 @@ def _inspect_hf_architecture(config: dict[str, Any]) -> dict[str, Any]:
     cross_reason = _is_unsupported_cross_residual(config, tc)
     if cross_reason is not None:
         raise ValueError(
-            f"Checkpoint uses cross-layer residual state ({cross_reason}); a single hidden_states "
+            f"Checkpoint uses cross-layer state ({cross_reason}); a single hidden_states "
             "boundary tensor is insufficient. Implement a model-specific plugin declaring the full boundary state."
         )
 
@@ -256,6 +368,10 @@ def _inspect_hf_architecture(config: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "model_type": mt,
+        "arch_spec": arch_spec,
+        "final_norm_attr": arch_spec.final_norm_attr,
+        "default_target_projections": arch_spec.default_target_projections,
+        "non_attention_layer_types": arch_spec.non_attention_layer_types,
         "num_layers": n_layers,
         "hidden_size": hidden_size,
         "vocab_size": vocab_size,
@@ -326,6 +442,28 @@ def _materialize_module_from_shards(
                 _assign_tensor(submod, bname, full_key, is_param=False)
 
 
+def _get_final_norm(model_core: nn.Module, norm_attr: str = "norm") -> tuple[nn.Module, str]:
+    """Resolve the final normalization module and its checkpoint weight prefix."""
+    mod = getattr(model_core, norm_attr, None)
+    if mod is not None:
+        return mod, f"model.{norm_attr}"
+    for fallback in ("norm", "embedding_norm", "final_layernorm"):
+        mod = getattr(model_core, fallback, None)
+        if mod is not None:
+            return mod, f"model.{fallback}"
+    raise ValueError(
+        f"Could not find final normalization attribute {norm_attr!r} on {type(model_core).__name__}"
+    )
+
+
+def _get_rotary_emb(model_core: nn.Module) -> nn.Module | None:
+    """Resolve model-level rotary embedding module (``rotary_emb`` or legacy ``pos_emb``)."""
+    rot = getattr(model_core, "rotary_emb", None)
+    if rot is not None:
+        return rot
+    return getattr(model_core, "pos_emb", None)
+
+
 def _reconstruct_rotary_embeddings(
     hf_cfg: Any,
     root_module: nn.Module,
@@ -333,11 +471,11 @@ def _reconstruct_rotary_embeddings(
     device: torch.device,
 ) -> None:
     """Re-instantiate rotary embedding modules on real ``device`` so non-persistent buffers are exact."""
-    # Find all submodules named 'rotary_emb' (either model-level or per-attention-layer)
+    # Find all submodules named 'rotary_emb' or 'pos_emb' (either model-level or per-attention-layer)
     targets: list[tuple[nn.Module, str, nn.Module]] = []
     for parent_name, parent in root_module.named_modules():
         for child_name, child in list(parent._modules.items()):
-            if child is not None and child_name == "rotary_emb":
+            if child is not None and child_name in ("rotary_emb", "pos_emb"):
                 targets.append((parent, child_name, child))
 
     for parent, child_name, old_mod in targets:
@@ -350,7 +488,41 @@ def _reconstruct_rotary_embeddings(
         parent._modules[child_name] = fresh
 
 
-def _build_meta_hf_causal_lm(model_dir: str | Path) -> tuple[Any, nn.Module]:
+def _compute_position_embeddings(
+    rotary_emb: nn.Module | None,
+    hidden_states: torch.Tensor,
+    position_ids: torch.Tensor,
+) -> dict[str, tuple[torch.Tensor, torch.Tensor]] | tuple[torch.Tensor, torch.Tensor] | None:
+    """Compute either shared RoPE ``(cos, sin)`` or per-layer-type RoPE mapping."""
+    if rotary_emb is None:
+        return None
+    rot_layer_types = getattr(rotary_emb, "layer_types", None)
+    if isinstance(rot_layer_types, (list, tuple, set)) and rot_layer_types:
+        return {
+            str(lt): rotary_emb(hidden_states, position_ids=position_ids, layer_type=str(lt))
+            for lt in rot_layer_types
+        }
+    return rotary_emb(hidden_states, position_ids)
+
+
+def _select_layer_position_embeddings(
+    position_embeddings: dict[str, tuple[torch.Tensor, torch.Tensor]] | tuple[torch.Tensor, torch.Tensor] | None,
+    hf_cfg: Any,
+    layer_idx: int,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    if isinstance(position_embeddings, dict):
+        layer_types = getattr(hf_cfg, "layer_types", None)
+        if isinstance(layer_types, (list, tuple)) and layer_idx < len(layer_types):
+            return position_embeddings.get(str(layer_types[layer_idx]))
+        return None
+    return position_embeddings
+
+
+def _build_meta_hf_causal_lm(
+    model_dir: str | Path,
+    *,
+    trust_remote_code: bool = False,
+) -> tuple[Any, nn.Module]:
     """Construct an HF ``AutoModelForCausalLM`` skeleton strictly on ``meta`` device (0 weight bytes)."""
     try:
         from transformers import AutoConfig, AutoModelForCausalLM
@@ -359,14 +531,36 @@ def _build_meta_hf_causal_lm(model_dir: str | Path) -> tuple[Any, nn.Module]:
             "HFTransformerTail requires `transformers` (install with `uv pip install -e '.[hf]'` or `transformers>=4.56`)."
         ) from exc
 
-    hf_cfg = AutoConfig.from_pretrained(str(model_dir))
+    cfg_path = Path(model_dir) / "config.json"
+    if cfg_path.is_file():
+        raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if raw_cfg.get("auto_map") and not trust_remote_code:
+            raise ValueError(
+                f"Checkpoint at {model_dir} defines custom modeling code ('auto_map' in config.json); "
+                "pass trust_remote_code=True to allow executing it."
+            )
+
+    hf_cfg = AutoConfig.from_pretrained(str(model_dir), trust_remote_code=bool(trust_remote_code))
     with torch.device("meta"):
-        meta_model = AutoModelForCausalLM.from_config(hf_cfg)
+        meta_model = AutoModelForCausalLM.from_config(hf_cfg, trust_remote_code=bool(trust_remote_code))
     if not hasattr(meta_model, "model") or not hasattr(meta_model.model, "layers"):
         raise ValueError(
-            f"Unsupported HF model structure {type(meta_model).__name__}: expected `.model.layers` + `.model.norm` + `.lm_head`"
+            f"Unsupported HF model structure {type(meta_model).__name__}: expected `.model.layers` + final norm + `.lm_head`"
         )
     return hf_cfg, meta_model
+
+
+def _layer_is_non_attention(
+    hf_cfg: Any,
+    layer_idx: int,
+    non_attention_layer_types: Sequence[str] = (),
+) -> bool:
+    if not non_attention_layer_types:
+        return False
+    layer_types = getattr(hf_cfg, "layer_types", None)
+    if isinstance(layer_types, (list, tuple)) and layer_idx < len(layer_types):
+        return str(layer_types[layer_idx]) in set(non_attention_layer_types)
+    return False
 
 
 def _layer_uses_sliding_window(hf_cfg: Any, layer_idx: int) -> int | None:
@@ -393,8 +587,11 @@ def _build_layer_attention_mask(
     *,
     dtype: torch.dtype,
     device: torch.device,
+    non_attention_layer_types: Sequence[str] = (),
 ) -> torch.Tensor | None:
     """Construct exact 4D additive causal or sliding-window mask for ``layer_idx``."""
+    if _layer_is_non_attention(hf_cfg, layer_idx, non_attention_layer_types):
+        return None
     sw = _layer_uses_sliding_window(hf_cfg, layer_idx)
     if sw is not None and seq_len > sw:
         min_val = torch.finfo(dtype).min
@@ -503,12 +700,13 @@ class HFTransformerTail(nn.Module):
         *,
         model_dir: str | Path,
         cut_layer: int,
-        target_projections: Sequence[str] = ("q_proj", "k_proj", "v_proj", "o_proj"),
+        target_projections: Sequence[str] | None = None,
         lora_r: int = 16,
         lora_alpha: float = 32.0,
         device: str | torch.device = "cpu",
         dtype: torch.dtype = BF16,
         grad_checkpointing: bool = False,
+        trust_remote_code: bool = False,
     ) -> None:
         super().__init__()
         self.model_dir = Path(model_dir)
@@ -516,7 +714,13 @@ class HFTransformerTail(nn.Module):
         arch = _inspect_hf_architecture(raw_cfg)
         _validate_hf_cut_invariance(arch, int(cut_layer))
 
-        if arch["tie_word_embeddings"] and "lm_head" in set(target_projections):
+        resolved_targets = (
+            tuple(target_projections)
+            if target_projections is not None
+            else tuple(arch["default_target_projections"])
+        )
+
+        if arch["tie_word_embeddings"] and "lm_head" in set(resolved_targets):
             assert_prefix_invariant(
                 prefix_modules={"model.embed_tokens"},
                 trainable_modules={"model.embed_tokens"},
@@ -527,9 +731,12 @@ class HFTransformerTail(nn.Module):
         self.num_layers = int(arch["num_layers"])
         self.hidden_size = int(arch["hidden_size"])
         self.tie_word_embeddings = bool(arch["tie_word_embeddings"])
+        self.final_norm_attr = str(arch["final_norm_attr"])
+        self.non_attention_layer_types = tuple(arch["non_attention_layer_types"])
+        self.trust_remote_code = bool(trust_remote_code)
         self.lora_r = int(lora_r)
         self.lora_alpha = float(lora_alpha)
-        self.target_projections = tuple(target_projections)
+        self.target_projections = resolved_targets
         self.grad_checkpointing = bool(grad_checkpointing)
         self.device = torch.device(device)
         self.dtype = dtype
@@ -552,7 +759,9 @@ class HFTransformerTail(nn.Module):
             extra_numerical={"model_type": arch["model_type"]},
         )
 
-        hf_cfg, meta_model = _build_meta_hf_causal_lm(self.model_dir)
+        hf_cfg, meta_model = _build_meta_hf_causal_lm(
+            self.model_dir, trust_remote_code=self.trust_remote_code
+        )
         self.hf_config = hf_cfg
         self.final_logit_softcapping: float | None = getattr(hf_cfg, "final_logit_softcapping", None)
 
@@ -560,8 +769,8 @@ class HFTransformerTail(nn.Module):
         tail_layers: dict[str, nn.Module] = {}
         for li in range(self.cut_layer, self.num_layers):
             tail_layers[str(li)] = meta_model.model.layers[li]
-        norm = meta_model.model.norm
-        rotary_emb = getattr(meta_model.model, "rotary_emb", None)
+        norm, norm_prefix = _get_final_norm(meta_model.model, self.final_norm_attr)
+        rotary_emb = _get_rotary_emb(meta_model.model)
         lm_head = meta_model.lm_head
 
         # Drop references to trunk layers immediately so only suffix meta shells remain.
@@ -582,7 +791,7 @@ class HFTransformerTail(nn.Module):
                 )
             _materialize_module_from_shards(
                 self.model.norm,
-                "model.norm",
+                norm_prefix,
                 loader,
                 device=self.device,
                 dtype=self.dtype,
@@ -665,30 +874,38 @@ class HFTransformerTail(nn.Module):
         else:
             pos = position_ids.to(device=self.device, dtype=torch.long).reshape(1, t)
 
-        pe = self.model.rotary_emb(h, pos) if self.model.rotary_emb is not None else None
-        mask_cache: dict[int | None, torch.Tensor | None] = {}
+        pe = _compute_position_embeddings(self.model.rotary_emb, h, pos)
+        mask_cache: dict[tuple[bool, int | None], torch.Tensor | None] = {}
 
         for li in range(self.cut_layer, self.num_layers):
             layer_mod = self.model.layers[str(li)]
-            sw_key = _layer_uses_sliding_window(self.hf_config, li)
-            if sw_key not in mask_cache:
-                mask_cache[sw_key] = _build_layer_attention_mask(
-                    self.hf_config, li, t, dtype=self.dtype, device=self.device
+            is_non_attn = _layer_is_non_attention(self.hf_config, li, self.non_attention_layer_types)
+            sw_key = None if is_non_attn else _layer_uses_sliding_window(self.hf_config, li)
+            cache_key = (is_non_attn, sw_key)
+            if cache_key not in mask_cache:
+                mask_cache[cache_key] = _build_layer_attention_mask(
+                    self.hf_config,
+                    li,
+                    t,
+                    dtype=self.dtype,
+                    device=self.device,
+                    non_attention_layer_types=self.non_attention_layer_types,
                 )
-            attn_mask = mask_cache[sw_key]
+            attn_mask = mask_cache[cache_key]
+            layer_pe = _select_layer_position_embeddings(pe, self.hf_config, li)
             if self.grad_checkpointing and torch.is_grad_enabled():
                 from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
                 h = grad_checkpoint(
-                    lambda x, _ly=layer_mod, _m=attn_mask: _run_hf_decoder_layer(
-                        _ly, x, position_ids=pos, position_embeddings=pe, attention_mask=_m
+                    lambda x, _ly=layer_mod, _m=attn_mask, _pe=layer_pe: _run_hf_decoder_layer(
+                        _ly, x, position_ids=pos, position_embeddings=_pe, attention_mask=_m
                     ),
                     h,
                     use_reentrant=False,
                 )
             else:
                 h = _run_hf_decoder_layer(
-                    layer_mod, h, position_ids=pos, position_embeddings=pe, attention_mask=attn_mask
+                    layer_mod, h, position_ids=pos, position_embeddings=layer_pe, attention_mask=attn_mask
                 )
 
         h = self.model.norm(h).squeeze(0)  # [T, H]
@@ -801,7 +1018,7 @@ class HFTransformerTailPlugin:
     def supports_config(self, config: dict[str, Any]) -> bool:
         tc = config.get("text_config", config)
         mt = str(config.get("model_type") or tc.get("model_type") or "").lower()
-        if mt not in _SUPPORTED_HF_MODEL_TYPES:
+        if mt not in _HF_ARCHITECTURES:
             return False
         if config.get("quantization_config") or tc.get("quantization_config"):
             return False
@@ -818,6 +1035,7 @@ class HFTransformerTailPlugin:
         cut_layer: int,
         num_tokens: int = 0,
         dtype: str = "BF16",
+        trust_remote_code: bool = False,
         **kwargs: Any,
     ) -> PlanReport:
         resolved = resolve_model_dir(model_dir, config_only=True)
@@ -857,8 +1075,9 @@ class HFTransformerTailPlugin:
         )
         elem_b = 4 if dtype == "F32" else 2
         bpt = 4 + arch["hidden_size"] * elem_b
+        norm_attr = str(arch["final_norm_attr"])
         prefixes = [f"model.layers.{li}." for li in range(int(cut_layer), arch["num_layers"])] + [
-            "model.norm.",
+            f"model.{norm_attr}.",
             "lm_head.",
         ]
         exact = ["model.embed_tokens.weight"] if arch["tie_word_embeddings"] else []
@@ -870,12 +1089,15 @@ class HFTransformerTailPlugin:
             weight_estimate_source = "checkpoint_shards"
         except (FileNotFoundError, OSError):
             try:
-                _, meta_model = _build_meta_hf_causal_lm(resolved)
+                _, meta_model = _build_meta_hf_causal_lm(
+                    resolved, trust_remote_code=bool(trust_remote_code)
+                )
                 tail_bytes = 0
                 for li in range(int(cut_layer), len(meta_model.model.layers)):
                     for p in meta_model.model.layers[li].parameters():
                         tail_bytes += p.numel() * (elem_b if p.is_floating_point() else p.element_size())
-                for p in meta_model.model.norm.parameters():
+                norm_mod, _ = _get_final_norm(meta_model.model, norm_attr)
+                for p in norm_mod.parameters():
                     tail_bytes += p.numel() * (elem_b if p.is_floating_point() else p.element_size())
                 for p in meta_model.lm_head.parameters():
                     tail_bytes += p.numel() * (elem_b if p.is_floating_point() else p.element_size())

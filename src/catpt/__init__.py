@@ -43,6 +43,15 @@ _LAZY_REGISTRY_EXPORTS = frozenset(
         "unregister_tail",
     }
 )
+_LAZY_HF_ARCH_EXPORTS = frozenset(
+    {
+        "HFArchitectureSpec",
+        "get_hf_architecture",
+        "list_hf_architectures",
+        "register_hf_architecture",
+        "unregister_hf_architecture",
+    }
+)
 _LAZY_ADAPTER_EXPORTS = frozenset(
     {
         "ADAPTER_CONFIG_FILENAME",
@@ -127,6 +136,10 @@ def __getattr__(name: str) -> Any:
         from . import registry
 
         return getattr(registry, name)
+    if name in _LAZY_HF_ARCH_EXPORTS:
+        from .models import hf_tail
+
+        return getattr(hf_tail, name)
     if name in _LAZY_ADAPTER_EXPORTS:
         from . import adapter
 
@@ -160,6 +173,7 @@ __all__ = sorted(
     | _LAZY_SPEC_EXPORTS
     | _LAZY_PROTOCOL_EXPORTS
     | _LAZY_REGISTRY_EXPORTS
+    | _LAZY_HF_ARCH_EXPORTS
     | _LAZY_ADAPTER_EXPORTS
     | _LAZY_CACHE_EXPORTS
     | _LAZY_STREAMING_EXPORTS

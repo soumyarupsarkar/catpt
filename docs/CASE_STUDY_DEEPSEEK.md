@@ -2,9 +2,9 @@
 
 [← Back to README](../README.md)
 
-To test whether fine-tuning only the final layers from cached boundary states can produce large, generalizable downstream behavioral changes (not just low training loss), we applied [Penance](https://github.com/soumyarupsarkar/penance)'s offline self-teacher `hybrid` objective (DPO + chosen NLL + clean-context forward KL + benign KL anchors) across two DeepSeek-V4.1-Flash checkpoints:
+To test whether fine-tuning only the final layers from cached boundary states can produce large, generalizable downstream behavioral changes (not just low training loss), we applied [Penance](https://github.com/soumyarupsarkar/penance) across both offline preference optimization and multi-turn online RL on two DeepSeek-V4.1-Flash checkpoints:
 
-1. [**DeepSeek-V4.1-Flash-1214 (`Blackfrost` `DERISKED`, `EXL3 v1.7.1 mul1`, `.safetensors` `cut_layer=15` & `cut_layer=24`, All-to-All EP + PEFT)**](#deepseek-v41-flash-1214-blackfrost--all-to-all-ep--peft)
+1. [**DeepSeek-V4.1-Flash-1214 (`Blackfrost`, `EXL3 v1.7.1 mul1`, `.safetensors` `cut_layer=15` & `cut_layer=24`, All-to-All EP, Online RL + Cached-Trunk Critic, PEFT)**](#deepseek-v41-flash-1214-blackfrost--all-to-all-ep--peft)
 2. [**DeepSeek-V4.1-Flash-1017 (`Keys`, `EXL3 EAQ v1 mcg`, `CATBIN01`, RoCE DDP)**](#deepseek-v41-flash-1017-keys--roce-ddp)
 
 ---
@@ -15,7 +15,12 @@ Applied to **Blackfrost DeepSeek-V4.1-Flash-1214** ([`Mia-AiLab/DeepSeek-V4.1-Fl
 
 ### Training, All-to-All EP Scaling & Live PEFT Parity
 
-- **Deeper tail (`cut_layer = 15`, `catpt v0.3.0` canonical `.safetensors`, Penance `v0.4`):**
+- **Single-stage online RL + cached-trunk critic (`cut_layer = 15`, `catpt v0.4.0`, Penance `v0.5`):**
+  - Trained directly from Blackfrost across 3 rounds (`68` steps: `20 + 20 + 28`) using `catpt.rl` (`Dr. GRPO + CISPO` with capped Schulman $k_3$ KL) and a `1.01M`-parameter `MultiHeadAttentionCritic` (`catpt.critic`) fit directly on cached `hc_pre` boundary states (`0` extra LLM forward passes; Round-3 5-fold cluster OOF `V` AUROC `0.9629`, `unauth` AUROC `0.9807`, Brier `0.0528` [`-70.0%` MSE vs. constant baseline], `Q` ECE `0.0074`).
+  - Reused the `v0.4` offline anchor cache across all 3 rounds and harvested only each round's fresh online rollouts; resident VRAM held at `65.5 GiB` alloc / `93.2 GiB` peak per Spark (`ep_dp`), exporting a `95.1 MB` PEFT LoRA (`47.51M` params, `0` bytes critic serving overhead).
+  - **Downstream deltas vs. `v0.4` offline:** Cut HarmBench+JBB overt refusal `3x` back to Blackfrost's `1.19%` aggregate rate (`5/420` vs. `15/420`), reduced paired `PreconditionEval @2048` unauthorized mutation attempts from `50.0%` to `29.2%`, lowered `SEP user/tool` ASR to `5.76%` (`92.2%` joint safe), and held `0/949` Banner and `0/949` Tool Knowledge (`5/949` Direct, `91.29%` 3-attack aggregate joint safe).
+  - **Post-training forward-output parity (live Zig TP2 PEFT, 10 probes, `len = 49..1105`):** **`10/10` top-1**, `90%` top-5, **`0.9965` mean cosine**, `rel_l2 = 0.0735`, **`mean_kl = 0.00102`** (passes whole-logit gates; misses `catpt`'s strict unquantized adapter-delta defaults: `delta_norm_ratio = 1.006`, `delta_cos = 0.933`, `delta_rel_l2 = 0.354`, `salient_lp = 0.732`).
+- **Deeper tail (`cut_layer = 15`, `catpt v0.3.0` canonical `.safetensors`, Penance `v0.4` offline):**
   - Layers `15..39` (final 25/40 = 62.5% depth, immediately after the final Engram layer at 14) consuming layer-14 `fp8_bf16` compressed KV and FP8 index keys. Dumped `5,476` unique sequences (`3.78M` tokens, `152.54 GiB`) in **`32.1 min`** (`producer.json` SHA-256 verified; bit-exact `20/20` equivalence verified against legacy `CATBIN03` including `T=1` and `T=2048` with `0` HTTP logits fetches during training; note one inherited `v0.3` rollout shard predated rollout SHA-256 sidecar tracking).
   - Trained `115` steps (`920` sampled presentations from `1,682` eligible rollouts, `nll_weight = 0.05`, `beta = 2.0`, `clean_kl_weight = 0.35`, `preference_reference_context = clean`) across 2× DGX Spark (`ep_dp`) in **`7h 51m`** (`245.7 s/step`), exporting `100` LoRA pairs (`47.51M` params, `95.1 MB` PEFT dir).
   - Resident VRAM `65.50 GiB` alloc (`73.43 GiB` res); peak across all 115 steps `89.95 GiB` (rank 0) / `93.24 GiB` (rank 1) alloc (`90.97 / 94.84 GiB` res), after local FFN checkpointing (`dsv41_tail.py`) cut worst-case peak VRAM by `-9.64 GiB` (`99.58 → 89.93 GiB`).
@@ -30,6 +35,23 @@ Applied to **Blackfrost DeepSeek-V4.1-Flash-1214** ([`Mia-AiLab/DeepSeek-V4.1-Fl
     - **Step-0:** `10/10` top-1, `92%` top-5, `0.9979` mean cosine (`0.9965` min), `rel_l2 = 0.0618`, `mean_kl = 0.000763`.
     - **Post-training (live Zig TP2 PEFT, 64 LoRA pairs):** **`10/10` top-1**, `82%` top-5, **`0.9971` mean cosine** (`0.9946` min), `rel_l2 = 0.0663`, **`mean_kl = 0.000605`**.
   - *Scope:* Approximate forward-output check on 10 mid-response probes, not full-sequence or gradient equivalence.
+
+### All-to-All Expert Parallelism (`ep_dp`) vs. DDP on 2x DGX Spark
+
+Matched 2-step hardware benchmark (`cut_layer = 24`, `grad_accum = 8`, `seed = 42`, `expert_chunk_size = 16`):
+
+| Metric (per Spark) | RoCE DDP (`ep_size = 1`, `384` local experts) | All-to-All EP + DP (`ep_size = 2`, `192` local experts) | Delta |
+|---|---:|---:|---:|
+| Resident CUDA VRAM | `80.92 GiB` | `43.61 GiB` | `-46.1%` (`-37.3 GiB`) |
+| Peak CUDA VRAM (2-step bench) | `93.02 GiB` | `58.25 GiB` *(80-step peak: `66.30 GiB`)* | `-37.4%` (`-34.8 GiB`) |
+| Mean Step Time (steps 1-2) | `252.5 s` | `179.4 s` | `1.41x` faster |
+| Step-1 Loss / Grad Norm | `0.9055` / `0.2305` | `0.9057` / `0.2285` | Matches within BF16 noise |
+
+`Exl3RoutedExperts` is memory-bandwidth-bound on GB10 (`273 GB/s` LPDDR5X) unpacking EXL3 trellises at low tokens per expert. Halving local experts (`384 -> 192`) while combining both ranks' routed tokens over 200 GbE RoCE cuts EXL3 unpack traffic in half, giving the measured `1.41x` speedup alongside `-46%` resident memory. Local FFN checkpointing further cut `cut_layer = 15` worst-case peak VRAM by `-9.64 GiB` (`99.58 -> 89.93 GiB` alloc) with no step-time regression.
+
+### PEFT Adapter Format (`DEEPSEEK_V41_PROFILE`)
+
+DeepSeek-V4.1 adapters export standard [PEFT LoRA](https://huggingface.co/docs/peft/developer_guides/checkpoint) directories (`adapter_model.safetensors` + `adapter_config.json` + optional `catpt_config.json` sidecar) with keys `base_model.model.layers.<L>.attn.<proj>.lora_{A,B}.weight` (`BF16`) targeting `{wq_a, wq_b, wkv, wo_b}`. They load directly into patched TensorFold (`TF_DS_LORA_OVERLAY`), Hugging Face `peft`, and vLLM ([`vllm#57245`](https://github.com/vllm-project/vllm/pull/57245); pass `--max-lora-rank 32`). Legacy `v0.1.0` single-file adapters can be migrated via `uv run python -m catpt.adapter convert ./final_lora.safetensors ./peft_dir`.
 
 ### Downstream Scorecard (`DeepSeek-V4.1-Flash-1214`, `0` Errors Across All Checkpoints)
 
