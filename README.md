@@ -161,6 +161,8 @@ uv run --extra qwen4 python examples/quickstart_lowercase.py \
 
 </details>
 
+For multi-turn online RL with a cached-trunk critic, see [Online RL & Frozen-Trunk Critics](#online-rl--frozen-trunk-critics-catptrl-catptcritic).
+
 ---
 
 ## How `catpt` Works
@@ -187,6 +189,30 @@ Online RL does not always need a value model, since group-relative estimators li
 - No LLM critic backbone in VRAM: `MultiHeadAttentionCritic` (a `~0.5M-1.0M` causal attention head with learned recency slopes, alongside `LinearLastTokenCritic`, `LastTokenMLPCritic`, `MeanPoolMLPCritic`, and the `TurnCritic` protocol) attends strictly over cached prefix states $h_{\text{cut}}[:\text{turn}]$ once you unload the trunk. Unlike probing a live, updating actor for single-turn variance reduction ([POISE](https://arxiv.org/abs/2605.07579)), cached trunk representations stay stationary across policy updates and sweeps; unlike keeping a separate trainable truncated Transformer critic in VRAM ([VETTA](https://arxiv.org/abs/2610.08402)), the critic needs zero extra LLM blocks or forward passes, and you drop it before PEFT export so serving costs nothing.
 - Leakage-free multi-turn credit assignment: scenario-cluster out-of-fold cross-fitting (`make_cluster_folds` + `build_critic_turn_advantages`) prevents sibling-rollout leakage without requiring paired cross-rollout probes.
 - Measured results (on Penance's verifiable multi-turn agent tasks): in our Inkling-2-Mini ablations, frozen mid-network `h_cut` states outperformed deeper pre-LM-head `h_tail` states across all four critic architectures (removing the tail forward pass too), and `MultiHeadAttentionCritic` beat parameter-matched mean-pooling by `+25.0 pp` on held-out `PreconditionEval` (`70.8%` vs. `45.8%`). On `199 GiB` `DeepSeek-V4.1-Flash-1214` (`cut_layer=15`), a `1.01M` critic on cached `hc_pre` states reached `0.963` Round-3 OOF AUROC (`-70.0%` Brier MSE vs. constant baseline) with zero extra LLM passes. Generalization to math, coding, and deeper cuts remains an open empirical question.
+
+```python
+from catpt.critic import MultiHeadAttentionCritic, build_critic_turn_advantages, compute_turn_critic_loss
+from catpt.rl import assistant_span_token_logprobs, clipped_pg_kl_loss
+
+# 1. Fit a lightweight causal attention critic directly on cached trunk prefixes h_cut[:resp_start]
+critic = MultiHeadAttentionCritic(d_model=2048, num_heads=4, head_dim=16).to("cuda")
+h_pre = cache.load_sample(sid, device="cuda").tensors["hidden_states"][:resp_start].float()
+pred = critic.forward_turn(h_pre, resp_start=resp_start, resp_end=resp_start, budget_feats=budget)
+critic_loss, _ = compute_turn_critic_loss(pred, target_reward=reward)
+
+# 2. Turn out-of-fold V(s_t) into per-turn advantages and optimize only the tail LoRA with CISPO
+turn_advs = build_critic_turn_advantages(group_rewards=rewards, turn_v_oof=oof_values, mode="baseline_only")
+pi_lp = assistant_span_token_logprobs(tail.forward_sample(sample), sample.input_ids, [turn_span])
+pg_loss, _ = clipped_pg_kl_loss(pi_lp, old_lp, ref_lp, advantage=turn_advs[i][t], clip_mode="cispo", kl_coef=0.04)
+```
+
+Run the self-contained 2-turn verifiable-reward comparison on `LiquidAI/LFM3-1.7B` (`cut_layer=18`, or pass `--model tiny` for a 2-second offline check):
+
+```bash
+uv run --extra interop python examples/online_rl_cached_critic.py
+# Critic-free Dr. GRPO + CISPO:       round 1: 0.500 -> round 2: 0.556 -> post-R2 eval: 0.778
+# Cached-trunk MultiHeadAttentionCritic: round 1: 0.500 -> round 2: 0.694 -> post-R2 eval: 0.722 (OOF AUROC 0.685 -> 0.706, 0 bytes critic overhead)
+```
 
 ---
 
