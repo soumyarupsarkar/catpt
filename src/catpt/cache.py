@@ -342,6 +342,23 @@ class BoundaryCache:
             tuple[str, str, int], tuple[dict[str, torch.Tensor], dict[str, str]]
         ] = {}
 
+    @classmethod
+    def open(
+        cls,
+        root: str | Path,
+        *,
+        http_timeout: float = 120.0,
+        max_http_sample_bytes: int = DEFAULT_MAX_HTTP_SAMPLE_BYTES,
+    ) -> BoundaryCache:
+        """Open an existing finalized ``BoundaryCache`` and fail loudly if ``manifest.json`` is missing."""
+        cache = cls(
+            root,
+            http_timeout=http_timeout,
+            max_http_sample_bytes=max_http_sample_bytes,
+        )
+        cache.read_manifest()
+        return cache
+
     @property
     def is_remote(self) -> bool:
         return self._base_url is not None

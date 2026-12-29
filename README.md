@@ -86,6 +86,21 @@ Run the full 24-pair script (including before/after held-out generation):
 uv run --extra interop python examples/quickstart_lowercase.py
 ```
 
+Observed output on `LiquidAI/LFM3-1.7B` (`cut_layer=18`, `1.17 GiB` tail weights):
+
+```text
+[3/5 parity] passed=True top1=1.000 cos=0.999987 mean_kl=0.000000 rel_l2=0.000000
+[4/5 train]  epoch 1/4 -> 4/4 mean_assistant_loss: 1.5037 -> 0.0476
+
+Q: What is the capital of France?
+  before: The capital of France is **Paris**. It is known for its art, fashion, gastronomy...
+  after:  the capital of france is paris.
+
+Q: Name three programming languages.
+  before: 1. Python  2. JavaScript  3. Java
+  after:  sure! here are three popular programming languages: python, javascript, and java.
+```
+
 <details>
 <summary><b>Want to scale up to a 35B MoE? Teach <code>Qwen/Qwen4-35B-A3B</code> lowercase on a 16 GB GPU (<code>cut_layer=36</code>)</b></summary>
 
@@ -156,10 +171,10 @@ Post-training large checkpoints fails on modest hardware when the entire model m
 2. Unload the trunk and train the tail: materialize only `layers cut_layer .. L - 1` plus final norm and frozen LM head under their original layer IDs, verify step-0 logit parity before taking an optimizer step, and train LoRA adapters (plus an optional cached-trunk critic). Training never loads reference logits, workers stream samples read-only over HTTP (`cache.serve_http()`), and quantized MoE tails keep frozen EXL3 experts compressed across devices via All-to-All Expert Parallelism (`ep_dp`).
 3. Verify parity and serve (or sample the next RL round): export a standard PEFT LoRA directory with zero base-weight re-quantization, re-verify full-logit and adapter-delta parity (`verify_adapter_delta_parity`) in your serving runtime, and for multi-round online RL generate fresh rollouts from the updated policy and repeat.
 
-When a cache can be reused vs. when to re-harvest:
+When to reuse a cache vs. re-harvest:
 - Reuse directly: sweeping learning rate, LoRA rank/alpha, loss objective, seed, or fitting a value critic over the same frozen trunk, `cut_layer`, and dataset skips trunk execution completely.
 - Harvest incrementally: multi-round online RL harvests only each round's new rollouts while reusing fixed offline anchor caches across every round.
-- Re-harvest from scratch: changing the starting checkpoint, quantization, tokenizer/chat template, or `cut_layer` invalidates earlier caches (enforced automatically by `BoundaryCache` provenance checks).
+- Re-harvest from scratch: changing the starting checkpoint, quantization, tokenizer/chat template, or `cut_layer` invalidates earlier caches, and `BoundaryCache` catches mismatches automatically.
 
 ---
 
@@ -167,9 +182,9 @@ When a cache can be reused vs. when to re-harvest:
 
 Online RL does not always need a value model, since group-relative estimators like `Dr. GRPO` and `RLOO` compute baselines directly from sampled rollouts (`catpt.rl` includes multi-turn assistant-span logprobs, `dr_grpo`/`rloo`/`grpo`, self-play pairing, and `CISPO`/`PPO` clipping with capped Schulman $k_3$ KL). When multi-turn agent tasks need turn-level credit assignment, however, standard actor-critic setups normally pay for a separate LLM-scale critic in VRAM.
 
-`catpt.critic` takes advantage of the fact that frozen trunk states $h_{\text{cut}}$ are already cached on NVMe/RAM for tail training:
+`catpt.critic` reuses the frozen trunk states $h_{\text{cut}}$ that `catpt` already writes to NVMe or RAM for tail training:
 
-- No LLM critic backbone in VRAM: `MultiHeadAttentionCritic` (a `~0.5M-1.0M` causal attention head with learned recency slopes, alongside `LinearLastTokenCritic`, `LastTokenMLPCritic`, `MeanPoolMLPCritic`, and the `TurnCritic` protocol) attends strictly over cached prefix states $h_{\text{cut}}[:\text{turn}]$ after the trunk is unloaded. Unlike probing a live, updating actor for single-turn variance reduction ([POISE](https://arxiv.org/abs/2605.07579)), cached trunk representations stay stationary across policy updates and sweeps; unlike keeping a separate trainable truncated Transformer critic in VRAM ([VETTA](https://arxiv.org/abs/2610.08402)), the critic needs zero extra LLM blocks or forward passes and is discarded before PEFT export for zero serving overhead.
+- No LLM critic backbone in VRAM: `MultiHeadAttentionCritic` (a `~0.5M-1.0M` causal attention head with learned recency slopes, alongside `LinearLastTokenCritic`, `LastTokenMLPCritic`, `MeanPoolMLPCritic`, and the `TurnCritic` protocol) attends strictly over cached prefix states $h_{\text{cut}}[:\text{turn}]$ once you unload the trunk. Unlike probing a live, updating actor for single-turn variance reduction ([POISE](https://arxiv.org/abs/2605.07579)), cached trunk representations stay stationary across policy updates and sweeps; unlike keeping a separate trainable truncated Transformer critic in VRAM ([VETTA](https://arxiv.org/abs/2610.08402)), the critic needs zero extra LLM blocks or forward passes, and you drop it before PEFT export so serving costs nothing.
 - Leakage-free multi-turn credit assignment: scenario-cluster out-of-fold cross-fitting (`make_cluster_folds` + `build_critic_turn_advantages`) prevents sibling-rollout leakage without requiring paired cross-rollout probes.
 - Measured results (on Penance's verifiable multi-turn agent tasks): in our Inkling-2-Mini ablations, frozen mid-network `h_cut` states outperformed deeper pre-LM-head `h_tail` states across all four critic architectures (removing the tail forward pass too), and `MultiHeadAttentionCritic` beat parameter-matched mean-pooling by `+25.0 pp` on held-out `PreconditionEval` (`70.8%` vs. `45.8%`). On `199 GiB` `DeepSeek-V4.1-Flash-1214` (`cut_layer=15`), a `1.01M` critic on cached `hc_pre` states reached `0.963` Round-3 OOF AUROC (`-70.0%` Brier MSE vs. constant baseline) with zero extra LLM passes. Generalization to math, coding, and deeper cuts remains an open empirical question.
 
@@ -244,17 +259,19 @@ For multi-tensor boundary states, custom serving engines, or custom critics, imp
 ### Limitations & Tradeoffs
 
 - Freezing early layers trades capacity for memory: tail-only LoRA cannot update early token representations, embeddings, or trunk routing. Shallow cuts work well for behavioral steering and formatting, while deep reasoning or heavy domain shifts need deeper cuts.
-- Cross-layer trunk dependencies require dedicated plugins: generic `hf_causal_lm` assumes a single `hidden_states` tensor is sufficient at `cut_layer`. Models with cross-layer KV sharing or per-layer embeddings (such as `gemma-4-E2B/E4B`), looped layers, or multi-stream hyper-connections are rejected loudly until a dedicated plugin caches the full boundary state (as `qwen4_moe` and `deepseek_v41` do).
-- Cache invalidation: boundary caches are bound to the frozen checkpoint, quantization, tokenizer/chat template, and `cut_layer`; changing any of those requires a fresh harvest.
+- Cross-layer trunk dependencies require dedicated plugins: generic `hf_causal_lm` assumes a single `hidden_states` tensor is sufficient at `cut_layer`. `catpt` rejects models with cross-layer KV sharing or per-layer embeddings (such as `gemma-4-E2B/E4B`), looped layers, or multi-stream hyper-connections until a dedicated plugin caches the full boundary state (as `qwen4_moe` and `deepseek_v41` do).
+- Cache invalidation: each boundary cache ties strictly to its frozen checkpoint, quantization, tokenizer/chat template, and `cut_layer`; changing any of those requires a fresh harvest.
 - Quantized serving parity: unquantized PyTorch parity is tight, while deeply quantized MoE checkpoints (such as 25-layer `2.92 bpw` EXL3 DeepSeek-1214) pass whole-logit checks (`10/10` top-1, `KL ~ 0.001-0.003`) yet diverge beyond `catpt`'s strict unquantized adapter-delta defaults (`delta_cos ~ 0.933`, `delta_rel_l2 ~ 0.31-0.35`).
 
 ### Prior Art
 
-`catpt` builds on established techniques: freezing early layers ([AutoFreeze](https://arxiv.org/abs/2102.01386), [TipSweep](https://arxiv.org/abs/2611.31166)), caching frozen intermediate representations ([Embedding Recycling](https://arxiv.org/abs/2207.04993)), native EXL3 LoRA training ([`UnstableLlama/exl3-qlora`](https://github.com/UnstableLlama/exl3-qlora)), critic-free policy-gradient objectives ([Dr. GRPO](https://arxiv.org/abs/2503.20783), [CISPO / MiniMax-M1](https://arxiv.org/abs/2506.13585)), and lightweight RL critics ([POISE](https://arxiv.org/abs/2605.07579), [VETTA](https://arxiv.org/abs/2610.08402)). Its contribution is a reusable, engine-agnostic systems layer for evicting frozen trunks to `.safetensors` caches with provenance and parity checks, scaling quantized MoE tails with All-to-All EP, exporting standard PEFT adapters, and reusing stationary cached trunk states for zero-LLM-pass multi-turn value estimation.
+`catpt` builds on several established ideas: freezing early layers ([AutoFreeze](https://arxiv.org/abs/2102.01386), [TipSweep](https://arxiv.org/abs/2611.31166)), caching frozen intermediate representations ([Embedding Recycling](https://arxiv.org/abs/2207.04993)), training LoRAs on native EXL3 weights ([`UnstableLlama/exl3-qlora`](https://github.com/UnstableLlama/exl3-qlora)), critic-free policy-gradient objectives ([Dr. GRPO](https://arxiv.org/abs/2503.20783), [CISPO / MiniMax-M1](https://arxiv.org/abs/2506.13585)), and lightweight RL value estimation ([POISE](https://arxiv.org/abs/2605.07579), [VETTA](https://arxiv.org/abs/2610.08402)).
+
+`catpt` adds two things on top of that work: an engine-agnostic runtime that evicts frozen trunks to NVMe or RAM caches so you can post-train models larger than training VRAM (with parity checks, quantized MoE Expert Parallelism, and standard PEFT export), and a multi-turn RL critic that trains directly on those stationary cached trunk activations with zero extra LLM forward passes.
 
 ### Open Experiments & Contributing
 
-Independent experiments, hardware reports, new plugins, and clean negative results are welcome via issues or PRs. Useful benchmark reports include model, quantization, hardware, cut layer, trainable params, peak memory, cache size, harvest/train wall time, and downstream quality.
+We welcome independent experiments, hardware reports, new plugins, and clean negative results via issues or PRs. Useful benchmark reports include model, quantization, hardware, cut layer, trainable params, peak memory, cache size, harvest/train wall time, and downstream quality.
 
 - Tail depth vs. full-depth LoRA: where does freezing early layers match full-depth LoRA across coding, math, tool use, quantization recovery, and domain adaptation, and where does it fall short?
 - Cached-trunk critic depth and generalization: which cut layers give the strongest value signal across tasks (including math/coding RLVR), and how do linear probes, MLPs, and causal attention critics compare?

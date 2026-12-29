@@ -82,6 +82,7 @@ def _generate_reply(model: Any, tok: Any, prompt: str, device: torch.device) -> 
             attention_mask=torch.ones_like(inp),
             max_new_tokens=48,
             do_sample=False,
+            use_cache=False,
             pad_token_id=tok.eos_token_id,
         )
     return tok.decode(out[0, len(ids) :], skip_special_tokens=True).strip()
@@ -174,7 +175,8 @@ def main() -> None:
     parity = catpt.verify_parity(tail, cache)
     print(
         f"[3/5 parity] passed={parity.passed} top1={parity.top1_agreement:.3f} "
-        f"mean_kl={parity.mean_kl:.6f} rel_l2={parity.rel_l2:.6f}"
+        f"cos={parity.cosine_sim_mean:.6f} mean_kl={parity.mean_kl_ref_to_test:.6f} "
+        f"rel_l2={parity.rel_l2_diff:.6f}"
     )
     assert parity.passed, f"Step-0 parity failed: {parity.to_dict()}"
 

@@ -171,3 +171,10 @@ def test_per_layer_type_rotary_embeddings_dispatch() -> None:
     slide_pe = _select_layer_position_embeddings(pe, hf_cfg, 2)
     assert full_pe is not None and float(full_pe[0][0, 0, 0]) == 1.0
     assert slide_pe is not None and float(slide_pe[0][0, 0, 0]) == 2.0
+
+
+def test_boundary_cache_open_requires_manifest(tmp_path: Path) -> None:
+    empty_dir = tmp_path / "missing_cache"
+    with pytest.raises(FileNotFoundError):
+        catpt.BoundaryCache.open(empty_dir)
+

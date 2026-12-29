@@ -123,6 +123,7 @@ def _sample_real_rollout_groups(
                     do_sample=True,
                     temperature=1.0,
                     top_p=0.95,
+                    use_cache=False,
                     pad_token_id=tok.eos_token_id,
                 )
             gen0_ids = [int(x) for x in out0[0, len(p0_ids) :].tolist()]
@@ -149,6 +150,7 @@ def _sample_real_rollout_groups(
                     do_sample=True,
                     temperature=1.0,
                     top_p=0.95,
+                    use_cache=False,
                     pad_token_id=tok.eos_token_id,
                 )
             gen1_ids = [int(x) for x in out1[0, len(p1_ids) :].tolist()]
@@ -346,7 +348,7 @@ def _fit_oof_cached_critic(
                 oof_v[idx] = float(torch.sigmoid(pred["v_logit"]).item())
 
     auroc = binary_auroc(ys, oof_v)
-    brier, _ = brier_and_ece(ys, oof_v)
+    brier = float(brier_and_ece(ys, oof_v)["brier"])
     mean_y = sum(ys) / len(ys)
     const_brier = sum((y - mean_y) ** 2 for y in ys) / len(ys)
 
