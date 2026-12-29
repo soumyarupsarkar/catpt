@@ -20,6 +20,7 @@ from typing import Any
 
 import torch
 
+from .. import __version__
 from ..cache import BoundaryCache, _validate_sample_id
 from ..models.hf_tail import (
     HFTransformerTailPlugin,
@@ -82,7 +83,7 @@ class PyTorchStreamHarvester:
     """Built-in ``catpt.harvesters`` plugin streaming HF CausalLM layers in bounded groups."""
 
     name: str = "pytorch_stream"
-    version: str = "0.3.1"
+    version: str = __version__
 
     def supports_config(self, config: dict[str, Any]) -> bool:
         return HFTransformerTailPlugin().supports_config(config)

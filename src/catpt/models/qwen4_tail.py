@@ -29,6 +29,7 @@ import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
+from .. import __version__
 from ..adapter import CATPT_CONFIG_FILENAME, StandardPEFTProfile, load_peft_adapter, save_peft_adapter
 from ..registry import resolve_model_dir
 from ..spec import (
@@ -860,7 +861,7 @@ class Qwen4MoeTailPlugin:
     """Built-in ``catpt.tails`` plugin for Qwen4-MoE hybrid architectures (e.g. ``Qwen/Qwen4-35B-A3B``)."""
 
     name: str = "qwen4_moe"
-    version: str = "0.3.1"
+    version: str = __version__
 
     def supports_config(self, config: dict[str, Any]) -> bool:
         top_mt = str(config.get("model_type") or "").lower()

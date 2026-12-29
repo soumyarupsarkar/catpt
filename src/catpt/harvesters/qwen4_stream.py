@@ -22,6 +22,7 @@ from typing import Any
 
 import torch
 
+from .. import __version__
 from ..cache import BoundaryCache
 from ..models.hf_tail import (
     _ShardTensorLoader,
@@ -66,7 +67,7 @@ class Qwen4StreamHarvester:
     """Built-in ``catpt.harvesters`` plugin streaming Qwen4-MoE layers with sharded CPU PLE lookup."""
 
     name: str = "qwen4_stream"
-    version: str = "0.3.1"
+    version: str = __version__
 
     def supports_config(self, config: dict[str, Any]) -> bool:
         return Qwen4MoeTailPlugin().supports_config(config)

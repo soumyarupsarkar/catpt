@@ -29,7 +29,7 @@ jobs:
           uv pip install -e ".[dev,hf,interop]"
 
       - name: Run unit tests
-        run: uv run --no-sync pytest -q tests/test_catpt.py tests/test_external_plugin.py tests/test_mia_patches.py
+        run: uv run --no-sync pytest -q tests/test_catpt.py tests/test_external_plugin.py tests/test_mia_patches.py tests/test_online_rl.py
 
       - name: Verify build and PyPI README rewrites
         run: |

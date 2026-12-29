@@ -6,6 +6,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from .. import __version__
 from ..cache import BoundaryCache
 from ..models.dsv41_tail import (
     DeepSeekV41Config,
@@ -20,7 +21,7 @@ class TensorFoldHarvester:
     """Built-in ``catpt.harvesters`` plugin indexing Mia's ``tf-dsv41 cat-dump`` `.safetensors` output."""
 
     name: str = "tensorfold"
-    version: str = "0.3.1"
+    version: str = __version__
 
     def supports_config(self, config: dict[str, Any]) -> bool:
         return DeepSeekV41TailPlugin().supports_config(config)

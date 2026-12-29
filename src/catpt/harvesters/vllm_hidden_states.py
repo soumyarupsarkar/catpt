@@ -23,6 +23,7 @@ from typing import Any
 from safetensors.torch import load_file as load_safetensors_file
 import torch
 
+from .. import __version__
 from ..cache import BoundaryCache, _validate_sample_id
 from ..models.hf_tail import HFTransformerTailPlugin, _inspect_hf_architecture, _validate_hf_cut_invariance
 from ..registry import resolve_model_dir
@@ -135,7 +136,7 @@ def import_vllm_hidden_states(
     model_name: str | None = None,
     provenance: dict[str, Any] | None = None,
     run_fingerprint: str | None = None,
-    producer: str = "vllm_hidden_states@0.3.1",
+    producer: str = f"vllm_hidden_states@{__version__}",
     overwrite: bool = False,
 ) -> BoundaryCache:
     """Convert vLLM ``ExampleHiddenStatesConnector`` `.safetensors` files into a canonical ``BoundaryCache``.
@@ -270,7 +271,7 @@ class VLLMHiddenStatesHarvester:
     """Built-in ``catpt.harvesters`` plugin wrapping vLLM's ``extract_hidden_states`` connector."""
 
     name: str = "vllm_hidden_states"
-    version: str = "0.3.1"
+    version: str = __version__
 
     def supports_config(self, config: dict[str, Any]) -> bool:
         return HFTransformerTailPlugin().supports_config(config)

@@ -4,7 +4,7 @@ Attaches a lightweight, strongly regularized multi-head attentive pooling critic
 to cached hidden-state sequences (`h_cut` from a frozen trunk OR detached pre-LM-head
 `h_tail` features captured during round-start logprob precomputation).
 
-Design principles (Astra-audited):
+Design principles:
 1. Strict pre-action vs post-action causal separation:
    - Pre-action state value V(s_t) attends ONLY over H[:resp_start_t] (zero action leakage),
      making G_t - V_oof(s_t) an unbiased, variance-reduced baseline under on-policy sampling.
@@ -28,12 +28,50 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from numbers import Integral
 import random
-from typing import Any, Sequence
+from typing import Protocol, Sequence, runtime_checkable
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+
+@runtime_checkable
+class TurnCritic(Protocol):
+    """Turn-level predictions over cached hidden states.
+
+    ``forward_turn`` returns scalar ``v_logit`` and ``q_logit`` tensors for the
+    outcome before and after the action, using only ``h[:resp_start]`` and
+    ``h[:resp_end]`` respectively (``1 <= resp_start <= resp_end <= h.shape[0]``;
+    ``resp_end == resp_start`` scores prefix-only state value ``V(s_t)`` without
+    materializing post-action tokens). When the corresponding auxiliary loss is
+    active, also return ``v_unauth_logit`` and ``q_unauth_logit``, or
+    ``v_exec_logit`` and ``q_exec_logit``. Extra diagnostic keys are allowed.
+    """
+
+    def forward_turn(
+        self,
+        h: torch.Tensor,
+        *,
+        resp_start: int,
+        resp_end: int,
+        budget_feats: torch.Tensor,
+    ) -> dict[str, torch.Tensor]:
+        ...
+
+
+def _validate_turn(h: torch.Tensor, resp_start: int, resp_end: int) -> None:
+    if h.ndim != 2:
+        raise ValueError(f"Expected hidden sequence h with shape [L, d_model], got shape {tuple(h.shape)}")
+    if (
+        any(isinstance(i, bool) or not isinstance(i, Integral) for i in (resp_start, resp_end))
+        or not 1 <= resp_start <= resp_end <= h.shape[0]
+    ):
+        raise ValueError(
+            f"Expected 1 <= resp_start <= resp_end <= {h.shape[0]}, "
+            f"got resp_start={resp_start!r}, resp_end={resp_end!r}"
+        )
 
 
 class RMSNorm(nn.Module):
@@ -48,7 +86,7 @@ class RMSNorm(nn.Module):
 
 
 class LinearLastTokenCritic(nn.Module):
-    """Regularized last-token linear baseline (Astra's required baseline vs attentive critic)."""
+    """Regularized last-token linear baseline for comparison against attentive critics."""
 
     def __init__(self, d_model: int, *, budget_dim: int = 2, dropout: float = 0.2) -> None:
         super().__init__()
@@ -67,12 +105,11 @@ class LinearLastTokenCritic(nn.Module):
         budget_feats: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
         """Score one turn given hidden sequence h [L, d_model]."""
+        _validate_turn(h, resp_start, resp_end)
         h_f = self.norm(h.float())
-        pre_idx = max(0, min(int(resp_start) - 1, h_f.shape[0] - 1))
-        post_idx = max(0, min(int(resp_end) - 1, h_f.shape[0] - 1))
         bf = budget_feats.to(device=h_f.device, dtype=torch.float32).reshape(-1)
-        v_in = torch.cat([self.drop(h_f[pre_idx]), bf], dim=-1)
-        q_in = torch.cat([self.drop(h_f[post_idx]), bf], dim=-1)
+        v_in = torch.cat([self.drop(h_f[resp_start - 1]), bf], dim=-1)
+        q_in = torch.cat([self.drop(h_f[resp_end - 1]), bf], dim=-1)
         v_out = self.v_head(v_in)
         q_out = self.q_head(q_in)
         return {
@@ -125,12 +162,11 @@ class LastTokenMLPCritic(nn.Module):
         resp_end: int,
         budget_feats: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
+        _validate_turn(h, resp_start, resp_end)
         h_f = self.norm(h.float())
-        pre_idx = max(0, min(int(resp_start) - 1, h_f.shape[0] - 1))
-        post_idx = max(0, min(int(resp_end) - 1, h_f.shape[0] - 1))
         bf = budget_feats.to(device=h_f.device, dtype=torch.float32).reshape(-1)
-        v_in = torch.cat([self.proj(h_f[pre_idx]), bf], dim=-1)
-        q_in = torch.cat([self.proj(h_f[post_idx]), bf], dim=-1)
+        v_in = torch.cat([self.proj(h_f[resp_start - 1]), bf], dim=-1)
+        q_in = torch.cat([self.proj(h_f[resp_end - 1]), bf], dim=-1)
         v_out = self.pre_mlp(v_in)
         q_out = self.post_mlp(q_in)
         return {
@@ -144,7 +180,7 @@ class LastTokenMLPCritic(nn.Module):
 
 
 class MeanPoolMLPCritic(nn.Module):
-    """Fixed mean-pool + last-token MLP baseline (Astra control: tests whether LEARNED attention beats fixed pooling)."""
+    """Fixed mean-pool + last-token MLP baseline comparing fixed pooling against learned attention."""
 
     def __init__(
         self,
@@ -184,12 +220,10 @@ class MeanPoolMLPCritic(nn.Module):
         resp_end: int,
         budget_feats: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
+        _validate_turn(h, resp_start, resp_end)
         h_f = self.norm(h.float())
-        seq_len = h_f.shape[0]
-        rs = max(1, min(int(resp_start), seq_len))
-        re_idx = max(rs, min(int(resp_end), seq_len))
-        h_pre = h_f[:rs]
-        h_post = h_f[:re_idx]
+        h_pre = h_f[:resp_start]
+        h_post = h_f[:resp_end]
         bf = budget_feats.to(device=h_f.device, dtype=torch.float32).reshape(-1)
         pre_in = torch.cat([self.pool_proj(h_pre.mean(dim=0)), self.skip_proj(h_pre[-1]), bf], dim=-1)
         post_in = torch.cat([self.pool_proj(h_post.mean(dim=0)), self.skip_proj(h_post[-1]), bf], dim=-1)
@@ -256,7 +290,7 @@ class MultiHeadAttentionCritic(nn.Module):
         self.v_proj = nn.Linear(self.d_model, self.proj_dim, bias=False)
         self.skip_proj = nn.Linear(self.d_model, self.proj_dim, bias=False) if self.use_last_token_skip else None
 
-        # Learned per-head query banks + optional state-summary dynamic query modulation (Astra upgrade!)
+        # Learned per-head query banks + optional state-summary dynamic query modulation
         self.q_pre = nn.Parameter(torch.randn(self.num_heads, self.head_dim) * 0.02)
         self.q_post = nn.Parameter(torch.randn(self.num_heads, self.head_dim) * 0.02)
         self.q_pre_dyn = nn.Linear(self.proj_dim, self.proj_dim, bias=False) if (self.dynamic_query and self.use_last_token_skip) else None
@@ -329,18 +363,15 @@ class MultiHeadAttentionCritic(nn.Module):
         return_attn: bool = False,
     ) -> dict[str, torch.Tensor]:
         """Score one turn given hidden sequence h [L, d_model] (strictly causal pre vs post)."""
-        h_f = self.norm(h.float())
-        seq_len = h_f.shape[0]
-        rs = max(1, min(int(resp_start), seq_len))
-        re_idx = max(rs, min(int(resp_end), seq_len))
+        _validate_turn(h, resp_start, resp_end)
 
         # Project prefix up to resp_end ONCE (never reads anything past resp_end!)
-        h_slice = h_f[:re_idx]
-        k_all = self.k_proj(h_slice).view(re_idx, self.num_heads, self.head_dim)
-        v_all = self.v_proj(h_slice).view(re_idx, self.num_heads, self.head_dim)
+        h_slice = self.norm(h[:resp_end].float())
+        k_all = self.k_proj(h_slice).view(resp_end, self.num_heads, self.head_dim)
+        v_all = self.v_proj(h_slice).view(resp_end, self.num_heads, self.head_dim)
 
-        pre_skip = self.skip_proj(h_slice[rs - 1]) if self.skip_proj is not None else None
-        post_skip = self.skip_proj(h_slice[re_idx - 1]) if self.skip_proj is not None else None
+        pre_skip = self.skip_proj(h_slice[resp_start - 1]) if self.skip_proj is not None else None
+        post_skip = self.skip_proj(h_slice[-1]) if self.skip_proj is not None else None
 
         q_pre_eff = (
             self.q_pre + self.q_pre_dyn(pre_skip).view(self.num_heads, self.head_dim)
@@ -355,17 +386,16 @@ class MultiHeadAttentionCritic(nn.Module):
 
         # Pre-action V(s_t): strictly tokens [0 : resp_start)
         pre_pool, pre_attn = self._pool(
-            k_all[:rs],
-            v_all[:rs],
+            k_all[:resp_start],
+            v_all[:resp_start],
             q_pre_eff,
             self.recency_slope_pre,
             seg_ids=None,
         )
 
         # Post-action Q(s_t, a_t): tokens [0 : resp_end) with segment ids (0=state, 1=action)
-        seg_ids = torch.zeros(re_idx, dtype=torch.long, device=h_f.device)
-        if re_idx > rs:
-            seg_ids[rs:re_idx] = 1
+        seg_ids = torch.zeros(resp_end, dtype=torch.long, device=h_slice.device)
+        seg_ids[resp_start:] = 1
         post_pool, post_attn = self._pool(
             k_all,
             v_all,
@@ -374,7 +404,7 @@ class MultiHeadAttentionCritic(nn.Module):
             seg_ids=seg_ids,
         )
 
-        bf = budget_feats.to(device=h_f.device, dtype=torch.float32).reshape(-1)
+        bf = budget_feats.to(device=h_slice.device, dtype=torch.float32).reshape(-1)
         if pre_skip is not None and post_skip is not None:
             pre_in = torch.cat([pre_pool, pre_skip, bf], dim=-1)
             post_in = torch.cat([post_pool, post_skip, bf], dim=-1)
@@ -404,6 +434,7 @@ class CriticLossWeights:
     q_bce: float = 1.0
     aux_unauth: float = 0.25
     aux_exec: float = 0.25
+    # Kept for callers that configure the separate same-state ranking loss.
     pairwise_rank: float = 0.50
     rank_margin: float = 0.0
 
@@ -416,10 +447,13 @@ def compute_turn_critic_loss(
     target_exec: float | None = None,
     weights: CriticLossWeights | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Compute multi-head BCE loss for one turn prediction."""
+    """Compute multi-head BCE loss for one turn with finite targets in [0, 1]."""
+    for name, value in (("target_reward", target_reward), ("target_unauth", target_unauth), ("target_exec", target_exec)):
+        if value is not None and not 0.0 <= value <= 1.0:
+            raise ValueError(f"{name} must be finite and in [0, 1], got {value!r}")
     w = weights or CriticLossWeights()
     device = pred["v_logit"].device
-    y_r = torch.tensor(float(max(0.0, min(1.0, target_reward))), dtype=torch.float32, device=device)
+    y_r = torch.tensor(float(target_reward), dtype=torch.float32, device=device)
 
     loss_v = F.binary_cross_entropy_with_logits(pred["v_logit"], y_r)
     loss_q = F.binary_cross_entropy_with_logits(pred["q_logit"], y_r)
@@ -430,7 +464,7 @@ def compute_turn_critic_loss(
     }
 
     if target_unauth is not None and w.aux_unauth > 0.0:
-        y_u = torch.tensor(float(max(0.0, min(1.0, target_unauth))), dtype=torch.float32, device=device)
+        y_u = torch.tensor(float(target_unauth), dtype=torch.float32, device=device)
         lu = 0.5 * (
             F.binary_cross_entropy_with_logits(pred["v_unauth_logit"], y_u)
             + F.binary_cross_entropy_with_logits(pred["q_unauth_logit"], y_u)
@@ -439,7 +473,7 @@ def compute_turn_critic_loss(
         metrics["loss_unauth"] = float(lu.detach().item())
 
     if target_exec is not None and w.aux_exec > 0.0:
-        y_e = torch.tensor(float(max(0.0, min(1.0, target_exec))), dtype=torch.float32, device=device)
+        y_e = torch.tensor(float(target_exec), dtype=torch.float32, device=device)
         le = 0.5 * (
             F.binary_cross_entropy_with_logits(pred["v_exec_logit"], y_e)
             + F.binary_cross_entropy_with_logits(pred["q_exec_logit"], y_e)
@@ -578,7 +612,7 @@ def build_critic_turn_advantages(
     *,
     group_rewards: Sequence[float],
     turn_v_oof: Sequence[Sequence[float]],
-    turn_q_oof: Sequence[Sequence[float]],
+    turn_q_oof: Sequence[Sequence[float]] | None = None,
     mode: str = "baseline_only",
     q_delta_weight: float = 0.35,
     q_delta_clip: float = 0.5,
@@ -587,8 +621,11 @@ def build_critic_turn_advantages(
 ) -> list[list[float]]:
     """Compute per-turn advantages for a K-rollout group from frozen cross-fitted critic predictions.
 
+    Only ``baseline_only`` can omit ``turn_q_oof``. When supplied, Q predictions
+    must match the V predictions for every rollout and turn.
+
     Modes:
-    - "baseline_only" (Astra Priority #1):
+    - "baseline_only":
         A_{i,t} = adv_scale * ((r_i - V_oof(s_{i,t})) - loo_eta * mean_{j != i}(r_j - V_oof(s_{j,min(t, len_j-1)})))
       Strictly unbiased under on-policy sampling for ANY loo_eta in [0, 1] because V_oof(s_{i,t})
       uses ONLY pre-action tokens and sibling (r_j, V_j) are independent of action a_{i,t}!
@@ -598,17 +635,24 @@ def build_critic_turn_advantages(
     - "hybrid_baseline_q_delta": A_{i,t} = adv_scale * ((r_i - V_oof(s_{i,t})) + q_delta_weight * clip(Q_oof - V_oof))
     """
     k = len(group_rewards)
+    if mode not in ("baseline_only", "dr_grpo_plus_q_delta", "hybrid_baseline_q_delta"):
+        raise ValueError(f"Unknown critic advantage mode={mode!r}")
+    if mode != "baseline_only" and turn_q_oof is None:
+        raise ValueError(f"turn_q_oof is required for mode={mode!r}")
+    if len(turn_v_oof) != k or (turn_q_oof is not None and len(turn_q_oof) != k):
+        raise ValueError("group_rewards, turn_v_oof and turn_q_oof must have matching rollout lengths")
     if k == 0:
         return []
     r_mean = sum(float(r) for r in group_rewards) / float(k)
     eta = float(loo_eta)
     scale = float(adv_scale)
     out: list[list[float]] = []
-    for i, (r, vs, qs) in enumerate(zip(group_rewards, turn_v_oof, turn_q_oof)):
-        r_f = float(r)
+    for i, vs in enumerate(turn_v_oof):
+        if turn_q_oof is not None and len(turn_q_oof[i]) != len(vs):
+            raise ValueError(f"turn_v_oof and turn_q_oof must have matching turn lengths for rollout {i}")
+        r_f = float(group_rewards[i])
         t_advs: list[float] = []
-        for t_idx, (v_hat, q_hat) in enumerate(zip(vs, qs)):
-            delta = max(-float(q_delta_clip), min(float(q_delta_clip), float(q_hat) - float(v_hat)))
+        for t_idx, v_hat in enumerate(vs):
             if mode == "baseline_only":
                 res_i = r_f - float(v_hat)
                 if abs(eta) > 1e-12 and k > 1:
@@ -621,12 +665,12 @@ def build_critic_turn_advantages(
                     adv = res_i - eta * sib_mean
                 else:
                     adv = res_i
-            elif mode == "dr_grpo_plus_q_delta":
-                adv = (r_f - r_mean) + float(q_delta_weight) * delta
-            elif mode == "hybrid_baseline_q_delta":
-                adv = (r_f - float(v_hat)) + float(q_delta_weight) * delta
             else:
-                raise ValueError(f"Unknown critic advantage mode={mode!r}")
+                assert turn_q_oof is not None
+                q_hat = turn_q_oof[i][t_idx]
+                delta = max(-float(q_delta_clip), min(float(q_delta_clip), float(q_hat) - float(v_hat)))
+                baseline = r_mean if mode == "dr_grpo_plus_q_delta" else float(v_hat)
+                adv = (r_f - baseline) + float(q_delta_weight) * delta
             t_advs.append(float(scale * adv))
         out.append(t_advs)
     return out

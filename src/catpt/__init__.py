@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 
 _LAZY_API_EXPORTS = frozenset({"harvest", "load_tail", "plan", "verify_parity"})
 _LAZY_SPEC_EXPORTS = frozenset(
@@ -86,10 +86,6 @@ _LAZY_RL_EXPORTS = frozenset(
         "assistant_span_token_logprobs",
         "clipped_pg_kl_loss",
         "compute_group_advantages",
-        "compute_rldm_turn_advantages",
-        "diagnose_rldm_action_kinds",
-        "luffy_offpolicy_pg_loss",
-        "offpolicy_awr_pg_loss",
         "round_anchored_dpo_nll_loss",
         "select_self_play_pairs",
     }
@@ -101,7 +97,7 @@ _LAZY_CRITIC_EXPORTS = frozenset(
         "LinearLastTokenCritic",
         "MeanPoolMLPCritic",
         "MultiHeadAttentionCritic",
-        "RMSNorm",
+        "TurnCritic",
         "binary_auroc",
         "brier_and_ece",
         "build_critic_turn_advantages",

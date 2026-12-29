@@ -28,6 +28,7 @@ import torch.nn.functional as F
 from safetensors.torch import load_file, save_file
 from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
+from .. import __version__
 from ..adapter import DEEPSEEK_V41_PROFILE
 from ..exl3 import SafetensorsShardReader, bits_from_trellis_shape, exl3_matmul_from_wq, hadamard_rows, unpack_trellis
 from ..registry import resolve_model_dir
@@ -1958,7 +1959,7 @@ class DeepSeekV41TailPlugin:
     """Built-in ``catpt.tails`` plugin for DeepSeek-V4.1-Flash (EXL3 checkpoints)."""
 
     name: str = "deepseek_v41"
-    version: str = "0.3.1"
+    version: str = __version__
 
     def supports_config(self, config: dict[str, Any]) -> bool:
         tc = config.get("text_config", config)

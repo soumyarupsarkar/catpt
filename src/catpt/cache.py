@@ -37,7 +37,7 @@ from safetensors.torch import load as load_safetensors_bytes
 from safetensors.torch import save_file as save_safetensors_file
 import torch
 
-from .spec import BoundarySample, BoundarySpec, torch_dtype_to_st
+from .spec import BoundarySample, BoundarySpec
 
 CACHE_FORMAT = "catpt-cache-v3"
 SAMPLE_FORMAT = "catpt-safetensors-v3"
@@ -48,6 +48,8 @@ LOGITS_SUFFIX = ".logits.safetensors"
 DEFAULT_MAX_HTTP_SAMPLE_BYTES = 512 * 1024 * 1024  # 512 MiB cap per sample fetch
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SUFFIX_BINDING_KEYS = ("prefix_id", "prefix_len", "suffix_len", "prefix_sha256")
+_SHARED_FIELDS = frozenset((*_SUFFIX_BINDING_KEYS, "prefix_file", "prefix_size"))
 _PROVENANCE_KEYS = (
     "prep_fingerprint",
     "sequences_sha256",
@@ -63,7 +65,8 @@ _PROVENANCE_KEYS = (
 
 def _validate_sample_id(sample_id: str) -> str:
     if (
-        not sample_id
+        not isinstance(sample_id, str)
+        or not sample_id
         or sample_id in (".", "..")
         or ".." in sample_id
         or sample_id.endswith(".logits")
@@ -87,6 +90,58 @@ def _validate_rel_path(rel_path: str) -> str:
     if any(p in ("", ".", "..") for p in parts):
         raise ValueError(f"Path traversal in relative cache path {rel_path!r}")
     return "/".join(parts)
+
+
+def _validate_shared_tensors(
+    spec: BoundarySpec, tensors: dict[str, torch.Tensor], *, source: str, length: int | None = None
+) -> None:
+    """Shared storage concatenates every tensor along a one-row-per-token axis."""
+    if not spec.prefix_invariant:
+        raise ValueError(f"Shared-prefix caching requires spec.prefix_invariant=True for {spec.schema_id!r}")
+    if spec.numerical_profile.get("compress_ratio", 1) != 1 or any(
+        ts.ndim == 0 or (ts.shape_hint is not None and ts.shape_hint[0] != "T")
+        for ts in spec.tensors.values()
+    ):
+        raise ValueError(f"Shared-prefix caching requires a unit sequence ratio (axis 0 = T) for {spec.schema_id!r}")
+    spec.validate_tensors(tensors, source=source)
+    if length is None:
+        length = tensors["input_ids"].numel()
+    if length < 1:
+        raise ValueError(f"Expected a nonempty sequence in {source}")
+    for name, tensor in tensors.items():
+        if tensor.shape[0] != length:
+            raise ValueError(f"Tensor {name!r} in {source} has length {tensor.shape[0]}, expected {length}")
+
+
+def _validate_suffix_binding(entry: dict[str, Any], meta: dict[str, str]) -> bool:
+    """Check both directions so dropping the prefix fields cannot turn a suffix into a full sample."""
+    sid = entry["id"]
+    if meta.get("role") != "shared_prefix_suffix":
+        if not _SHARED_FIELDS.isdisjoint(entry):
+            raise ValueError(f"Missing shared_prefix_suffix metadata for {sid!r}")
+        return False
+    for key in ("prefix_id", "prefix_sha256", "ids_sha256"):
+        if not meta.get(key) or meta[key] != entry.get(key):
+            raise ValueError(f"Shared-prefix suffix {sid!r} {key} mismatch with manifest")
+    for key in ("prefix_len", "suffix_len", "seq_len", "prefix_size"):
+        if type(entry.get(key)) is not int or entry[key] < 1:
+            raise ValueError(f"Invalid {key} for shared-prefix suffix {sid!r}")
+        if key != "prefix_size" and meta.get(key) != str(entry[key]):
+            raise ValueError(f"Shared-prefix suffix {sid!r} {key} mismatch with manifest")
+    if entry["prefix_len"] + entry["suffix_len"] != entry["seq_len"]:
+        raise ValueError(f"prefix_len + suffix_len differs from seq_len for {sid!r}")
+    pid = _validate_sample_id(entry["prefix_id"])
+    if entry.get("prefix_file") != f"prefixes/{pid}.safetensors":
+        raise ValueError(f"Shared-prefix suffix {sid!r} prefix_file disagrees with prefix_id={pid!r}")
+    return True
+
+
+def _validate_prefix_binding(entry: dict[str, Any], meta: dict[str, str]) -> None:
+    if meta.get("role") != "shared_prefix":
+        raise ValueError(f"Invalid shared prefix role for {entry['id']!r}")
+    for key in ("prefix_id", "prefix_len"):
+        if meta.get(key) != str(entry[key]):
+            raise ValueError(f"Shared prefix {key} mismatch for {entry['id']!r}")
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -283,7 +338,9 @@ class BoundaryCache:
         self._manifest_cache: dict[str, Any] | None = None
         self._manifest_index: dict[str, dict[str, Any]] | None = None
         self._manifest_stat_key: tuple[int, int, int, int, int] | None = None
-        self._prefix_cache: dict[tuple[str, str], dict[str, torch.Tensor]] = {}
+        self._prefix_cache: dict[
+            tuple[str, str, int], tuple[dict[str, torch.Tensor], dict[str, str]]
+        ] = {}
 
     @property
     def is_remote(self) -> bool:
@@ -451,6 +508,7 @@ class BoundaryCache:
             )
         boundaries, logits = self._scan_safetensors_files()
         sample_files: dict[str, dict[str, Any]] = {}
+        has_prefixes = self.prefixes_dir.is_dir()
         for sid in sorted(boundaries):
             p, rel = boundaries[sid]
             rec: dict[str, Any] = {
@@ -458,6 +516,13 @@ class BoundaryCache:
                 "size": int(p.stat().st_size),
                 "sha256": _sha256_file(p),
             }
+            # Copy the binding from the suffix itself so HTTP verification needs only the two JSON files.
+            if has_prefixes:
+                with safe_open(p, framework="pt") as f:
+                    meta = f.metadata() or {}
+                if meta.get("role") == "shared_prefix_suffix":
+                    keys = ("role", *_SUFFIX_BINDING_KEYS, "seq_len", "ids_sha256")
+                    rec["suffix"] = {k: meta[k] for k in keys if k in meta}
             if sid in logits:
                 lp, lrel = logits[sid]
                 if lp.parent != p.parent:
@@ -477,14 +542,19 @@ class BoundaryCache:
             }
 
         prefix_files: dict[str, dict[str, Any]] = {}
-        if self.prefixes_dir.is_dir():
+        if has_prefixes:
             for pp in sorted(self.prefixes_dir.glob("*.safetensors")):
                 pid = _validate_sample_id(pp.name[: -len(".safetensors")])
                 prel = _validate_rel_path(pp.relative_to(self.root).as_posix())
+                with safe_open(pp, framework="pt") as f:
+                    meta = f.metadata() or {}
                 prefix_files[pid] = {
                     "file": prel,
                     "size": int(pp.stat().st_size),
                     "sha256": _sha256_file(pp),
+                    "role": meta.get("role"),
+                    "prefix_id": meta.get("prefix_id"),
+                    "prefix_len": meta.get("prefix_len"),
                 }
 
         payload: dict[str, Any] = {
@@ -606,17 +676,13 @@ class BoundaryCache:
     ) -> dict[str, Any]:
         """Atomically persist one shared causal prefix boundary for multi-rollout deduplication."""
         self._require_writable("save_shared_prefix")
-        if not spec.prefix_invariant:
-            raise ValueError(
-                f"Shared-prefix boundary caching requires spec.prefix_invariant=True (got False for {spec.schema_id!r})"
-            )
         safe = _validate_sample_id(prefix_id)
         if self.manifest_path.is_file() and not overwrite:
             raise FileExistsError(
                 f"BoundaryCache at {self.root} already has a finalized {MANIFEST_FILENAME}; "
                 "write to a fresh directory or pass overwrite=True"
             )
-        spec.validate_tensors(tensors, source=f"save_shared_prefix({safe!r})")
+        _validate_shared_tensors(spec, tensors, source=f"save_shared_prefix({safe!r})")
         ids = tensors["input_ids"]
         ids_sha = sequence_ids_hash(ids)
         prefix_len = int(ids.numel())
@@ -658,18 +724,16 @@ class BoundaryCache:
     ) -> dict[str, Any]:
         """Persist only the divergent completion suffix for a rollout sharing ``prefix_record``."""
         self._require_writable("save_suffix_sample")
-        if not spec.prefix_invariant:
-            raise ValueError(
-                f"Shared-prefix suffix storage requires spec.prefix_invariant=True (got False for {spec.schema_id!r})"
-            )
         safe = _validate_sample_id(sample_id)
         if self.manifest_path.is_file() and not overwrite:
             raise FileExistsError(
                 f"BoundaryCache at {self.root} already has a finalized {MANIFEST_FILENAME}; "
                 "write to a fresh directory or pass overwrite=True"
             )
-        prefix_id = _validate_sample_id(str(prefix_record["prefix_id"]))
-        prefix_len = int(prefix_record["prefix_len"])
+        prefix_id = _validate_sample_id(prefix_record["prefix_id"])
+        prefix_len = prefix_record["prefix_len"]
+        if type(prefix_len) is not int or prefix_len < 1:
+            raise ValueError(f"Invalid prefix_len for shared prefix {prefix_id!r}")
         ids_1d = full_input_ids.detach().to("cpu", dtype=torch.int32).reshape(-1).contiguous()
         if int(ids_1d.numel()) <= prefix_len:
             raise ValueError(
@@ -681,15 +745,9 @@ class BoundaryCache:
                 f"Prefix input_ids SHA-256 mismatch for {safe!r} against prefix {prefix_id!r}"
             )
         suffix_len = int(ids_1d.numel()) - prefix_len
-        if "input_ids" not in suffix_tensors:
-            raise ValueError(f"suffix_tensors for {safe!r} missing 'input_ids'")
+        _validate_shared_tensors(spec, suffix_tensors, source=f"save_suffix_sample({safe!r})", length=suffix_len)
         if not torch.equal(suffix_tensors["input_ids"].detach().to("cpu", dtype=torch.int32).reshape(-1), ids_1d[prefix_len:]):
             raise ValueError(f"suffix_tensors['input_ids'] disagrees with full_input_ids[{prefix_len}:] for {safe!r}")
-        for name, t in suffix_tensors.items():
-            if int(t.shape[0]) != suffix_len:
-                raise ValueError(
-                    f"Suffix tensor {name!r} for {safe!r} has dim0={t.shape[0]} != suffix_len={suffix_len}"
-                )
 
         ids_sha = sequence_ids_hash(ids_1d)
         seq_len = int(ids_1d.numel())
@@ -699,6 +757,8 @@ class BoundaryCache:
             "role": "shared_prefix_suffix",
             "prefix_id": prefix_id,
             "prefix_len": str(prefix_len),
+            "suffix_len": str(suffix_len),
+            "prefix_sha256": str(prefix_record["sha256"]),
             "schema_id": spec.schema_id,
             "schema_version": str(spec.schema_version),
             "spec_sha256": spec.spec_sha256(),
@@ -725,6 +785,7 @@ class BoundaryCache:
             "prefix_size": int(prefix_record["size"]),
             "prefix_sha256": str(prefix_record["sha256"]),
             "prefix_len": prefix_len,
+            "suffix_len": suffix_len,
             "seq_len": seq_len,
             "ids_sha256": ids_sha,
             "has_reference_logits": False,
@@ -871,6 +932,8 @@ class BoundaryCache:
     ) -> dict[str, Any]:
         """Validate & index an externally dumped `.safetensors` directory (e.g. Zig or vLLM)."""
         self._require_writable("index_safetensors_dir")
+        if any(self.prefixes_dir.glob("*.safetensors")):
+            raise ValueError("Cannot reindex a shared-prefix cache. Use finalize_manifest with the original entries.")
         eff_prov = dict(provenance or {})
         eff_ckpt = self._resolve_provenance_field(
             key="checkpoint_provenance",
@@ -923,6 +986,8 @@ class BoundaryCache:
                 f"Missing dump-time {PRODUCER_FILENAME} in {self.root} (require_producer=True)"
             )
         if prod is not None:
+            if prod.get("prefix_files"):
+                raise ValueError(f"Cannot reindex a shared-prefix cache recorded in {PRODUCER_FILENAME}")
             if int(prod["cut_layer"]) != int(spec.cut_layer):
                 raise ValueError(
                     f"{PRODUCER_FILENAME} cut_layer={prod['cut_layer']} != expected {spec.cut_layer}"
@@ -969,6 +1034,8 @@ class BoundaryCache:
             tensors, st_meta = _load_safetensors_verified(
                 raw, expected_sha256=sha, expected_size=size, source=str(p)
             )
+            if st_meta.get("role") in ("shared_prefix", "shared_prefix_suffix"):
+                raise ValueError(f"Cannot reindex shared-prefix artifact {p} as a complete sample")
             if "sample_id" in st_meta and st_meta["sample_id"] != sid:
                 raise ValueError(f"Metadata sample_id mismatch in {p}: {st_meta['sample_id']!r} vs {sid!r}")
             if "cut_layer" in st_meta and int(st_meta["cut_layer"]) != int(spec.cut_layer):
@@ -1115,32 +1182,39 @@ class BoundaryCache:
                     raise ValueError(
                         f"Manifest overlay_provenance disagrees with {PRODUCER_FILENAME}"
                     )
-            prod_samples = prod.get("sample_files") or {}
-            prod_prefixes = prod.get("prefix_files") or {}
-            for s in manifest.get("samples", []):
-                sid = str(s["id"])
-                if s.get("format") != "safetensors":
-                    raise ValueError(f"Non-safetensors sample format {s.get('format')!r} for {sid!r}")
-                prec = prod_samples.get(sid)
-                if not isinstance(prec, dict):
-                    raise ValueError(f"Manifest sample {sid!r} missing from {PRODUCER_FILENAME}")
-                if not s.get("sha256") or s.get("sha256") != prec.get("sha256") or int(s.get("size", -1)) != int(prec.get("size", -2)):
+        else:
+            # A direct writer can identify suffixes even if the manifest lost all prefix fields.
+            prod = self.read_producer_metadata() if manifest.get("binding_mode") == "direct_writer" else None
+
+        prod_samples = (prod or {}).get("sample_files") or {}
+        prod_prefixes = (prod or {}).get("prefix_files") or {}
+        for s in manifest.get("samples", []):
+            sid = str(s["id"])
+            prec = prod_samples.get(sid)
+            if not require_producer_verified and not (prec or {}).get("suffix"):
+                if not _SHARED_FIELDS.isdisjoint(s):
+                    self.load_sample(sid, expected_spec=expected_spec)
+                continue
+            if s.get("format") != "safetensors":
+                raise ValueError(f"Non-safetensors sample format {s.get('format')!r} for {sid!r}")
+            if not isinstance(prec, dict):
+                raise ValueError(f"Manifest sample {sid!r} missing from {PRODUCER_FILENAME}")
+            if not s.get("sha256") or s.get("sha256") != prec.get("sha256") or int(s.get("size", -1)) != int(prec.get("size", -2)):
+                raise ValueError(f"Manifest digest/size mismatch against {PRODUCER_FILENAME} for sample {sid!r}")
+            if s.get("logits_sha256") != prec.get("logits_sha256") or s.get("logits_size") != prec.get("logits_size"):
+                raise ValueError(
+                    f"Manifest reference logits digest/size mismatch against {PRODUCER_FILENAME} for sample {sid!r}"
+                )
+            if _validate_suffix_binding(s, prec.get("suffix") or {}):
+                pid = s["prefix_id"]
+                pfrec = prod_prefixes.get(pid)
+                if not isinstance(pfrec, dict):
+                    raise ValueError(f"Manifest prefix {pid!r} for sample {sid!r} missing from {PRODUCER_FILENAME}")
+                _validate_prefix_binding(s, pfrec)
+                if any(s[f"prefix_{k}"] != pfrec.get(k) for k in ("file", "sha256", "size")):
                     raise ValueError(
-                        f"Manifest digest/size mismatch against {PRODUCER_FILENAME} for sample {sid!r}"
+                        f"Manifest prefix file/digest/size mismatch against {PRODUCER_FILENAME} for prefix {pid!r}"
                     )
-                if s.get("logits_sha256") != prec.get("logits_sha256") or s.get("logits_size") != prec.get("logits_size"):
-                    raise ValueError(
-                        f"Manifest reference logits digest/size mismatch against {PRODUCER_FILENAME} for sample {sid!r}"
-                    )
-                if s.get("prefix_id"):
-                    pid = str(s["prefix_id"])
-                    pfrec = prod_prefixes.get(pid)
-                    if not isinstance(pfrec, dict):
-                        raise ValueError(f"Manifest prefix {pid!r} for sample {sid!r} missing from {PRODUCER_FILENAME}")
-                    if s.get("prefix_sha256") != pfrec.get("sha256") or int(s.get("prefix_size", -1)) != int(pfrec.get("size", -2)):
-                        raise ValueError(
-                            f"Manifest prefix digest/size mismatch against {PRODUCER_FILENAME} for prefix {pid!r}"
-                        )
         if expected_provenance:
             actual = manifest.get("provenance") or {}
             for k, v in expected_provenance.items():
@@ -1261,55 +1335,37 @@ class BoundaryCache:
             raise ValueError(f"Safetensors sample_id mismatch in {src}: {st_meta['sample_id']!r} vs {safe!r}")
 
         eff_spec = expected_spec or spec
-        if entry.get("prefix_file"):
-            p_rel = _validate_rel_path(str(entry["prefix_file"]))
-            p_sha = str(entry.get("prefix_sha256") or "")
-            p_size = entry.get("prefix_size")
-            if not p_sha or p_size is None:
-                raise ValueError(f"Manifest entry for {safe!r} missing required prefix_sha256/prefix_size")
-            cache_key = (p_rel, p_sha)
+        if _validate_suffix_binding(entry, st_meta):
+            if eff_spec is None:
+                raise ValueError(f"Shared-prefix sample {safe!r} requires a boundary_spec")
+            _validate_shared_tensors(eff_spec, tensors, source=src, length=entry["suffix_len"])
+            p_rel = entry["prefix_file"]
+            p_sha = entry["prefix_sha256"]
+            p_size = entry["prefix_size"]
+            cache_key = (p_rel, p_sha, p_size)
             cached_pref = self._prefix_cache.get(cache_key)
             if cached_pref is None:
                 p_raw, p_src = self._read_raw(p_rel)
                 prefix_tensors, prefix_meta = _load_safetensors_verified(
                     p_raw,
                     expected_sha256=p_sha,
-                    expected_size=int(p_size),
+                    expected_size=p_size,
                     source=p_src,
                 )
                 if len(self._prefix_cache) >= 8:
                     self._prefix_cache.pop(next(iter(self._prefix_cache)))
-                self._prefix_cache[cache_key] = (prefix_tensors, prefix_meta)  # type: ignore[assignment]
+                self._prefix_cache[cache_key] = (prefix_tensors, prefix_meta)
             else:
-                prefix_tensors, prefix_meta = cached_pref  # type: ignore[misc]
-            # Validate prefix safetensors metadata (role, prefix_id, cut_layer, schema_id, spec_sha256)
-            if prefix_meta.get("role") != "shared_prefix":
-                raise ValueError(
-                    f"Shared prefix {p_rel!r} has invalid role={prefix_meta.get('role')!r} (expected 'shared_prefix')"
-                )
-            want_pid = entry.get("prefix_id")
-            if want_pid is not None and prefix_meta.get("prefix_id") != str(want_pid):
-                raise ValueError(
-                    f"Shared prefix {p_rel!r} prefix_id={prefix_meta.get('prefix_id')!r} != expected {want_pid!r}"
-                )
-            if eff_spec is not None:
-                if not eff_spec.prefix_invariant:
-                    raise ValueError(
-                        f"Cannot load shared-prefix sample {safe!r} under non-prefix-invariant spec {eff_spec.schema_id!r}"
-                    )
-                if prefix_meta.get("cut_layer") != str(eff_spec.cut_layer):
-                    raise ValueError(
-                        f"Shared prefix {p_rel!r} cut_layer={prefix_meta.get('cut_layer')!r} != expected {eff_spec.cut_layer}"
-                    )
-                if prefix_meta.get("schema_id") != eff_spec.schema_id:
-                    raise ValueError(
-                        f"Shared prefix {p_rel!r} schema_id={prefix_meta.get('schema_id')!r} != expected {eff_spec.schema_id!r}"
-                    )
-                if prefix_meta.get("spec_sha256") != eff_spec.spec_sha256():
-                    raise ValueError(
-                        f"Shared prefix {p_rel!r} spec_sha256 mismatch against {eff_spec.schema_id!r}"
-                    )
-            if set(prefix_tensors.keys()) != set(tensors.keys()):
+                prefix_tensors, prefix_meta = cached_pref
+            if prefix_meta.get("cut_layer") != str(eff_spec.cut_layer):
+                raise ValueError(f"Shared prefix {p_rel!r} cut_layer mismatch against {eff_spec.cut_layer}")
+            if prefix_meta.get("schema_id") != eff_spec.schema_id:
+                raise ValueError(f"Shared prefix {p_rel!r} schema_id mismatch against {eff_spec.schema_id!r}")
+            if prefix_meta.get("spec_sha256") != eff_spec.spec_sha256():
+                raise ValueError(f"Shared prefix {p_rel!r} spec_sha256 mismatch against {eff_spec.schema_id!r}")
+            _validate_prefix_binding(entry, prefix_meta)
+            _validate_shared_tensors(eff_spec, prefix_tensors, source=p_rel, length=entry["prefix_len"])
+            if prefix_tensors.keys() != tensors.keys():
                 raise ValueError(
                     f"Shared prefix tensor keys {sorted(prefix_tensors)} != suffix keys {sorted(tensors)} for {safe!r}"
                 )
