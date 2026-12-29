@@ -208,6 +208,19 @@ The TensorFold Zig patches are split so serving users never need training/dump c
 - **Serving & Recipes:** [TensorFold](https://github.com/ashhart/TensorFold), [`MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks), [vLLM (`#57245`)](https://github.com/vllm-project/vllm/pull/57245), [Bertholomus `deepseek-v41-zig`](https://github.com/bertholomus/TensorFold/tree/deepseek-v41-zig), and [`soumyarupsarkar/deepseek-v4.1-flash-2X-GB10-TensorFold`](https://github.com/soumyarupsarkar/deepseek-v4.1-flash-2X-GB10-TensorFold).
 - **Downstream Case Study:** [Penance](https://github.com/soumyarupsarkar/penance) (`AgentDojo v1.2.1`, `SEP`, `Canary`, `HarmBench`, `JailbreakBench`, `XSTest-Safe`).
 
+## How to Cite
+
+If you use `catpt` in your work, please cite it as:
+
+```bibtex
+@software{sarkar2026catpt,
+  author = {Sarkar, Soumyarup},
+  title = {catpt: Cached-Activation Tail Post-Training for Memory-Constrained LLMs},
+  year = {2026},
+  url = {https://github.com/soumyarupsarkar/catpt}
+}
+```
+
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).
