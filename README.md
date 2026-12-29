@@ -215,7 +215,7 @@ If you use `catpt` in your work, please cite it as:
 ```bibtex
 @software{sarkar2026catpt,
   author = {Sarkar, Soumyarup},
-  title = {catpt: Cached-Activation Tail Post-Training for Memory-Constrained LLMs},
+  title = {{CATPT}: Memory-Efficient {LLM} Post-Training and Online {RL} with {NVMe}-Cached Activations},
   year = {2026},
   url = {https://github.com/soumyarupsarkar/catpt}
 }
