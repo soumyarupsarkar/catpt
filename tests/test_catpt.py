@@ -2424,7 +2424,7 @@ def test_resolve_model_dir_local_and_hf_hub_repo_id(tmp_path: Path, monkeypatch:
     assert rep.estimated_tail_weights_gib > 0.0
     assert rep.extra["weight_estimate_source"] in ("meta_skeleton", "analytical")
     assert calls[-1]["repo_id"] == "MockOrg/TinyLlama-Test"
-    assert calls[-1]["allow_patterns"] == ["config.json", "model.safetensors.index.json"]
+    assert calls[-1]["allow_patterns"] == ["config.json", "model.safetensors.index.json", "*.py"]
 
     # Custom harvester invoked via catpt.harvest() with a Hub org/repo ID MUST receive a resolved local Path!
     seen_custom_dirs: list[Path] = []
